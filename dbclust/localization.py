@@ -19,6 +19,7 @@ import warnings
 from pprint import pprint
 from collections import defaultdict
 from itertools import combinations
+from dataclasses import dataclass
 from math import fabs
 from math import isclose
 from math import isinf
@@ -196,6 +197,32 @@ def read_nll_max_likelihood(hyp_file: str) -> Optional[Tuple[float, float, float
     except (OSError, KeyError, ValueError) as e:
         logger.warning(f"Can't read maximum likelihood hypocenter from {hyp_file}: {e}")
     return None
+
+
+@dataclass
+class NllStatus:
+    """Status reported by NLLoc on a ``ABORTED|IGNORED|REJECTED`` stdout line.
+
+    REJECTED does not mean the computation failed: it means the PDF maximum
+    touches wall ``boundary`` of the search volume (10/11 = x west/east,
+    20/21 = y south/north, 30 = z top, 31 = z bottom).
+    """
+
+    stat: str  # REJECTED | ABORTED | IGNORED
+    boundary: Optional[int]
+    message: str
+
+
+def parse_nll_status(line: str) -> Optional[NllStatus]:
+    """Parse one NLLoc stdout line; None if it carries no failure status."""
+    for stat in ("ABORTED", "IGNORED", "REJECTED"):
+        if stat in line:
+            break
+    else:
+        return None
+    message = " ".join(line.split()[3:]).replace('"', "").replace("WARNING: ", "")
+    m = re.search(r"boundary\s+(\d+)", message)
+    return NllStatus(stat, int(m.group(1)) if m else None, message)
 
 
 class LocalizationError(Exception):
@@ -485,6 +512,7 @@ class NllLoc(object):
         self.pass2_degradation_factor = pass2_degradation_factor
         self.pass2_fallback = pass2_fallback
         self.fixed_depth_km = fixed_depth_km
+        self.last_failure_reason = None  # set when NLLoc reports a failure status
         self.fixed_depth_xy_refine = fixed_depth_xy_refine
         self.fixed_depth_search_thickness_km = fixed_depth_search_thickness_km
         self.enable_time_weight_outlier_filter = enable_time_weight_outlier_filter
@@ -1019,29 +1047,29 @@ class NllLoc(object):
             logger.warning(f"Localization failed: unable to read NLL output ({exc})")
             return None
 
-    def _boundary_hint(self, why: str) -> str:
-        """Explain a NLLoc 'max prob location on grid boundary N' rejection.
+    def _boundary_acceptable(self, s: NllStatus) -> bool:
+        """Is the wall flagged by NLLoc foreseeable given the imposed constraints?
 
-        REJECTED means the PDF maximum touches wall N of the search volume,
-        not that the computation failed. Return a human-readable hint, or ""
-        if ``why`` carries no boundary code.
+        Fixed depth, wall 31 (bottom of the thin slab [D, D+thickness]): the
+        picks prefer a source deeper than the searched interval. The best
+        point under the constraint is kept (depth is forced afterwards).
         """
-        m = re.search(r"boundary\s+(\d+)", why)
-        if not m:
-            return ""
-        code = int(m.group(1))
+        return self.fixed_depth_km is not None and s.boundary == 31
+
+    def _boundary_reason(self, s: NllStatus) -> str:
+        """Precise, reviewer-facing explanation of a non-acceptable wall."""
         fixed = self.fixed_depth_km is not None
-        if code == 30:
+        if s.boundary == 30:
             if fixed:
                 return (
-                    f"Boundary 30: the picks prefer a source shallower than the "
-                    f"forced depth ({self.fixed_depth_km} km) — constraint conflict."
+                    f"boundary 30: the picks prefer a source shallower than the "
+                    f"forced depth ({self.fixed_depth_km} km) — constraint conflict"
                 )
-            return "Boundary 30: the picks prefer a source above the grid top."
-        if code == 31:
+            return "boundary 30: the picks prefer a source above the grid top"
+        if s.boundary == 31:
             return (
-                "Boundary 31: the picks prefer a source deeper than the grid "
-                "depth range — widen the depth interval."
+                "boundary 31: the picks prefer a source deeper than the grid "
+                "depth range — widen the depth interval"
             )
         lateral = {
             10: "west (x min)",
@@ -1049,12 +1077,12 @@ class NllLoc(object):
             20: "south (y min)",
             21: "north (y max)",
         }
-        if code in lateral:
+        if s.boundary in lateral:
             return (
-                f"Boundary {code}: maximum against the {lateral[code]} edge of the "
-                "grid — widen the grid or use another model zone."
+                f"boundary {s.boundary}: maximum against the {lateral[s.boundary]} "
+                "edge of the grid — widen the grid or use another model zone"
             )
-        return ""
+        return s.message
 
     def nll_localisation(
         self,
@@ -1206,8 +1234,8 @@ class NllLoc(object):
                         # and let pass 1 run on the full pick set. If the picks are
                         # truly unusable, pass 1 will fail by itself.
                         logger.warning(
-                            "Pass 0 preloc NLL failed — skipping MAD filter, "
-                            "passing all picks to pass 1."
+                            f"Pass 0 preloc NLL failed ({self.last_failure_reason or 'unknown cause'}) — "
+                            "skipping MAD filter, passing all picks to pass 1."
                         )
                         outlier_arrivals = []
                     else:
@@ -1240,6 +1268,7 @@ class NllLoc(object):
 
         tmp_path = tempfile.mkdtemp(dir=self.tmpdir)
         logger.debug(f"Temporary directory created: {tmp_path}")
+        self.last_failure_reason = None
 
         def _abort_localization(cat: Catalog) -> Catalog:
             # Early-return helper: this per-cluster tmp dir is otherwise never
@@ -1321,7 +1350,7 @@ class NllLoc(object):
             return _abort_localization(Catalog())
 
         # Initialize variables that may be set conditionally in the loop
-        fixed_depth_boundary31 = False
+        accepted_boundary = None
         scatter_volume = None
         expect_lat = None
         expect_lon = None
@@ -1333,32 +1362,25 @@ class NllLoc(object):
                 logger.warning(line.replace("WARNING: ", "", 1))
             elif "WARNING: too few observations to locate" in line:
                 logger.warning(line.replace("WARNING: ", "", 1))
+                self.last_failure_reason = "too few observations to locate"
                 return _abort_localization(Catalog())
             elif any(k in line for k in ("ABORTED", "IGNORED", "REJECTED")):
-                # check if location was rejected
-                why = (
-                    " ".join(line.split()[3:]).replace('"', "").replace("WARNING: ", "")
-                )
-                if self.fixed_depth_km is not None and "boundary 31" in why:
-                    # With a fixed depth LOCGRID is a thin depth interval, and NLLoc rejects
-                    # a maximum on the bottom of that interval (boundary 31) when the
-                    # picks prefer a deeper source. The depth is forced anyway, so
-                    # keep the location (last.hyp is written); the raw NLLoc depth
-                    # is stored in the fixed_depth comment of the origin. The x/y
-                    # are conditioned on the search interval, hence a possible epicentral
-                    # shift w.r.t. the free solution.
+                st = parse_nll_status(line)
+                if self._boundary_acceptable(st):
+                    # See _boundary_acceptable: the location (last.hyp is written)
+                    # is kept, the depth is forced afterwards and the raw NLLoc
+                    # depth is stored in the origin comment. x/y are conditioned
+                    # on the search interval, hence a possible epicentral shift
+                    # w.r.t. the free solution.
                     logger.info(
-                        f"fixed depth {self.fixed_depth_km} km: NLLoc flagged the "
-                        "maximum on the bottom of the depth search interval (boundary 31): "
-                        "the picks prefer a deeper source than the search interval. Location "
-                        "kept, depth forced."
+                        f"fixed depth {self.fixed_depth_km} km: NLLoc flagged "
+                        f"boundary {st.boundary}: location kept, depth forced."
                     )
-                    fixed_depth_boundary31 = True
+                    accepted_boundary = st.boundary
                     continue  # keep scanning: later lines may still hold fatal errors
-                logger.warning(f"Localization was ABORTED|IGNORED|REJECTED: {why}")
-                _hint = self._boundary_hint(why)
-                if _hint:
-                    logger.warning(_hint)
+                reason = self._boundary_reason(st)
+                self.last_failure_reason = f"{st.stat}: {reason}"
+                logger.warning(f"Localization was {self.last_failure_reason}")
                 if self.nll_verbose:
                     print(result.stdout)
                 return _abort_localization(Catalog())
@@ -1511,7 +1533,13 @@ class NllLoc(object):
                             "nll_depth_km": (
                                 None if nll_depth_km is None else round(nll_depth_km, 4)
                             ),
-                            "boundary31_accepted": fixed_depth_boundary31,
+                            "raw_depth_km": (
+                                None if nll_depth_km is None else round(nll_depth_km, 4)
+                            ),
+                            "boundary": accepted_boundary,
+                            "constraint": "fixed_depth",
+                            # kept for backward compatibility
+                            "boundary31_accepted": accepted_boundary == 31,
                         }
                     )
                 )
