@@ -1019,6 +1019,43 @@ class NllLoc(object):
             logger.warning(f"Localization failed: unable to read NLL output ({exc})")
             return None
 
+    def _boundary_hint(self, why: str) -> str:
+        """Explain a NLLoc 'max prob location on grid boundary N' rejection.
+
+        REJECTED means the PDF maximum touches wall N of the search volume,
+        not that the computation failed. Return a human-readable hint, or ""
+        if ``why`` carries no boundary code.
+        """
+        m = re.search(r"boundary\s+(\d+)", why)
+        if not m:
+            return ""
+        code = int(m.group(1))
+        fixed = self.fixed_depth_km is not None
+        if code == 30:
+            if fixed:
+                return (
+                    f"Boundary 30: the picks prefer a source shallower than the "
+                    f"forced depth ({self.fixed_depth_km} km) — constraint conflict."
+                )
+            return "Boundary 30: the picks prefer a source above the grid top."
+        if code == 31:
+            return (
+                "Boundary 31: the picks prefer a source deeper than the grid "
+                "depth range — widen the depth interval."
+            )
+        lateral = {
+            10: "west (x min)",
+            11: "east (x max)",
+            20: "south (y min)",
+            21: "north (y max)",
+        }
+        if code in lateral:
+            return (
+                f"Boundary {code}: maximum against the {lateral[code]} edge of the "
+                "grid — widen the grid or use another model zone."
+            )
+        return ""
+
     def nll_localisation(
         self,
         nll_obs_file: str = None,
@@ -1163,12 +1200,20 @@ class NllLoc(object):
                         _pass_label="Pass 0 (preloc NLL/GAU_ANALYTIC)",
                     )
                     if not cat_preloc:
-                        logger.warning("Pass 0 preloc NLL failed — aborting.")
-                        return Catalog()
-
-                    e_preloc = cat_preloc.events[0]
-                    o_preloc = e_preloc.preferred_origin()
-                    outlier_arrivals = self._detect_mad_outliers(e_preloc, o_preloc)
+                        # Pass 0 only feeds the MAD outlier filter (an optimisation).
+                        # A failure (e.g. REJECTED: max PDF on a grid boundary of the
+                        # default template) must not kill the event: skip the filter
+                        # and let pass 1 run on the full pick set. If the picks are
+                        # truly unusable, pass 1 will fail by itself.
+                        logger.warning(
+                            "Pass 0 preloc NLL failed — skipping MAD filter, "
+                            "passing all picks to pass 1."
+                        )
+                        outlier_arrivals = []
+                    else:
+                        e_preloc = cat_preloc.events[0]
+                        o_preloc = e_preloc.preferred_origin()
+                        outlier_arrivals = self._detect_mad_outliers(e_preloc, o_preloc)
 
                     if outlier_arrivals:
                         if picks is None:
@@ -1311,6 +1356,9 @@ class NllLoc(object):
                     fixed_depth_boundary31 = True
                     continue  # keep scanning: later lines may still hold fatal errors
                 logger.warning(f"Localization was ABORTED|IGNORED|REJECTED: {why}")
+                _hint = self._boundary_hint(why)
+                if _hint:
+                    logger.warning(_hint)
                 if self.nll_verbose:
                     print(result.stdout)
                 return _abort_localization(Catalog())
