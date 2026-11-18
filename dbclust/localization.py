@@ -1550,10 +1550,8 @@ class NllLoc(object):
                                 None if nll_depth_km is None else round(nll_depth_km, 4)
                             ),
                             # wall accepted under the depth constraint (None if
-                            # NLLoc flagged none); boundary31_accepted is kept
-                            # for backward compatibility.
+                            # NLLoc flagged none)
                             "boundary": accepted_boundary,
-                            "boundary31_accepted": accepted_boundary == 31,
                         }
                     )
                 )
