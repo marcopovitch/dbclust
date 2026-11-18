@@ -213,16 +213,30 @@ class NllStatus:
     message: str
 
 
+# NLLoc echoes the hyp header on stdout (GridLib.c, WriteLocation):
+#   NLLOC "<fileroot>" "<locStat>" "<locStatComm>"
+_NLL_STATUS_RE = re.compile(
+    r'NLLOC\s+"[^"]*"\s+"(ABORTED|IGNORED|REJECTED)"\s+"([^"]*)"'
+)
+
+
 def parse_nll_status(line: str) -> Optional[NllStatus]:
     """Parse one NLLoc stdout line; None if it carries no failure status."""
-    for stat in ("ABORTED", "IGNORED", "REJECTED"):
-        if stat in line:
-            break
+    m = _NLL_STATUS_RE.search(line)
+    if m:
+        stat, message = m.group(1), m.group(2)
     else:
-        return None
-    message = " ".join(line.split()[3:]).replace('"', "").replace("WARNING: ", "")
-    m = re.search(r"boundary\s+(\d+)", message)
-    return NllStatus(stat, int(m.group(1)) if m else None, message)
+        # Loose fallback (historical behaviour): any other line mentioning a
+        # failure status, e.g. "... : EVENT IGNORED".
+        for stat in ("ABORTED", "IGNORED", "REJECTED"):
+            if stat in line:
+                break
+        else:
+            return None
+        message = " ".join(line.split()[3:]).replace('"', "")
+    message = message.replace("WARNING: ", "").strip()
+    b = re.search(r"boundary\s+(\d+)", message)
+    return NllStatus(stat, int(b.group(1)) if b else None, message)
 
 
 class LocalizationError(Exception):
@@ -512,7 +526,6 @@ class NllLoc(object):
         self.pass2_degradation_factor = pass2_degradation_factor
         self.pass2_fallback = pass2_fallback
         self.fixed_depth_km = fixed_depth_km
-        self.last_failure_reason = None  # set when NLLoc reports a failure status
         self.fixed_depth_xy_refine = fixed_depth_xy_refine
         self.fixed_depth_search_thickness_km = fixed_depth_search_thickness_km
         self.enable_time_weight_outlier_filter = enable_time_weight_outlier_filter
@@ -1054,10 +1067,14 @@ class NllLoc(object):
         picks prefer a source deeper than the searched interval. The best
         point under the constraint is kept (depth is forced afterwards).
         """
-        return self.fixed_depth_km is not None and s.boundary == 31
+        return (
+            s.stat == "REJECTED"
+            and self.fixed_depth_km is not None
+            and s.boundary == 31
+        )
 
-    def _boundary_reason(self, s: NllStatus) -> str:
-        """Precise, reviewer-facing explanation of a non-acceptable wall."""
+    def _boundary_hint(self, s: NllStatus) -> str:
+        """Reviewer-facing explanation of a non-acceptable wall ("" if none)."""
         fixed = self.fixed_depth_km is not None
         if s.boundary == 30:
             if fixed:
@@ -1082,7 +1099,7 @@ class NllLoc(object):
                 f"boundary {s.boundary}: maximum against the {lateral[s.boundary]} "
                 "edge of the grid — widen the grid or use another model zone"
             )
-        return s.message
+        return ""
 
     def nll_localisation(
         self,
@@ -1232,10 +1249,11 @@ class NllLoc(object):
                         # A failure (e.g. REJECTED: max PDF on a grid boundary of the
                         # default template) must not kill the event: skip the filter
                         # and let pass 1 run on the full pick set. If the picks are
-                        # truly unusable, pass 1 will fail by itself.
+                        # truly unusable, pass 1 will fail by itself. The cause
+                        # was already logged by the nested call just above.
                         logger.warning(
-                            f"Pass 0 preloc NLL failed ({self.last_failure_reason or 'unknown cause'}) — "
-                            "skipping MAD filter, passing all picks to pass 1."
+                            "Pass 0 preloc NLL failed — skipping MAD filter, "
+                            "passing all picks to pass 1."
                         )
                         outlier_arrivals = []
                     else:
@@ -1268,7 +1286,6 @@ class NllLoc(object):
 
         tmp_path = tempfile.mkdtemp(dir=self.tmpdir)
         logger.debug(f"Temporary directory created: {tmp_path}")
-        self.last_failure_reason = None
 
         def _abort_localization(cat: Catalog) -> Catalog:
             # Early-return helper: this per-cluster tmp dir is otherwise never
@@ -1362,10 +1379,8 @@ class NllLoc(object):
                 logger.warning(line.replace("WARNING: ", "", 1))
             elif "WARNING: too few observations to locate" in line:
                 logger.warning(line.replace("WARNING: ", "", 1))
-                self.last_failure_reason = "too few observations to locate"
                 return _abort_localization(Catalog())
-            elif any(k in line for k in ("ABORTED", "IGNORED", "REJECTED")):
-                st = parse_nll_status(line)
+            elif (st := parse_nll_status(line)) is not None:
                 if self._boundary_acceptable(st):
                     # See _boundary_acceptable: the location (last.hyp is written)
                     # is kept, the depth is forced afterwards and the raw NLLoc
@@ -1378,9 +1393,10 @@ class NllLoc(object):
                     )
                     accepted_boundary = st.boundary
                     continue  # keep scanning: later lines may still hold fatal errors
-                reason = self._boundary_reason(st)
-                self.last_failure_reason = f"{st.stat}: {reason}"
-                logger.warning(f"Localization was {self.last_failure_reason}")
+                logger.warning(f"Localization was {st.stat}: {st.message}")
+                hint = self._boundary_hint(st)
+                if hint:
+                    logger.warning(hint)
                 if self.nll_verbose:
                     print(result.stdout)
                 return _abort_localization(Catalog())
@@ -1533,12 +1549,10 @@ class NllLoc(object):
                             "nll_depth_km": (
                                 None if nll_depth_km is None else round(nll_depth_km, 4)
                             ),
-                            "raw_depth_km": (
-                                None if nll_depth_km is None else round(nll_depth_km, 4)
-                            ),
+                            # wall accepted under the depth constraint (None if
+                            # NLLoc flagged none); boundary31_accepted is kept
+                            # for backward compatibility.
                             "boundary": accepted_boundary,
-                            "constraint": "fixed_depth",
-                            # kept for backward compatibility
                             "boundary31_accepted": accepted_boundary == 31,
                         }
                     )
