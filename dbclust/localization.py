@@ -1061,6 +1061,18 @@ class NllLoc(object):
             logger.warning(f"Localization failed: unable to read NLL output ({exc})")
             return None
 
+    @staticmethod
+    def _origin_pass0_failed(origin: Origin) -> bool:
+        """True if the origin carries the ``{"pass0_failed": true}`` comment."""
+        for c in origin.comments:
+            try:
+                meta = json.loads(c.text)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(meta, dict) and meta.get("pass0_failed"):
+                return True
+        return False
+
     def _boundary_acceptable(self, s: NllStatus) -> bool:
         """Is the wall flagged by NLLoc foreseeable given the imposed constraints?
 
@@ -2224,6 +2236,23 @@ class NllLoc(object):
                         _record_rejection(reason)
                         continue
 
+            # Pass 0 preloc failed (MAD filter skipped) AND no P+S station at
+            # all: two cumulated weakness hints. The P-only low-RMS tolerance
+            # below (p_only_max_rms) is not trusted for such an event: with a
+            # handful of P phases a low RMS proves nothing. Batch only: the
+            # relocate path does not go through this accept/reject loop.
+            if ps_with_both == 0 and self._origin_pass0_failed(o):
+                if event_ids_in_picks:
+                    logger.warning(
+                        f"Passed (override) | {summary} | "
+                        f"reason: pass 0 preloc failed and no P+S station, "
+                        f"overridden by known event_id support — next filters still apply"
+                    )
+                else:
+                    reason = "pass 0 preloc failed and no P+S station"
+                    logger.warning(f"Rejected | {summary} | reason: {reason}")
+                    _record_rejection(reason)
+                    continue
 
             accepted_with_warning = False
             if self.min_station_with_P_and_S and ps_with_both < self.min_station_with_P_and_S:

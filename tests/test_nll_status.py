@@ -86,3 +86,13 @@ def test_pass0_failure_does_not_abort_event(tmp_path, monkeypatch):
     stub._detect_mad_outliers.assert_not_called()
     assert len(runs) == 1, "pass 1 must run NLLoc after a failed pass 0"
     assert stub._pass0_failed is True, "origins of this event must be flagged"
+
+
+def test_origin_pass0_failed_flag():
+    from obspy.core.event import Comment, Origin
+
+    f = NllLoc._origin_pass0_failed
+    assert not f(Origin())
+    assert not f(Origin(comments=[Comment(text="free text"), Comment(text='{"scatter_volume": 1}')]))
+    assert not f(Origin(comments=[Comment(text="[1, 2]")]))
+    assert f(Origin(comments=[Comment(text='{"x": 1}'), Comment(text='{"pass0_failed": true}')]))
