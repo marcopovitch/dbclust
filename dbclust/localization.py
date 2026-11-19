@@ -199,6 +199,17 @@ def read_nll_max_likelihood(hyp_file: str) -> Optional[Tuple[float, float, float
     return None
 
 
+# NLLoc grid-boundary codes (GridLib.c, isOnGridBoundary) -> readable names.
+BOUNDARY_NAMES = {
+    10: "west",
+    11: "east",
+    20: "south",
+    21: "north",
+    30: "depth_top",
+    31: "depth_bottom",
+}
+
+
 @dataclass
 class NllStatus:
     """Status reported by NLLoc on a ``ABORTED|IGNORED|REJECTED`` stdout line.
@@ -211,6 +222,11 @@ class NllStatus:
     stat: str  # REJECTED | ABORTED | IGNORED
     boundary: Optional[int]
     message: str
+
+    @property
+    def wall(self) -> Optional[str]:
+        """Readable wall name (see BOUNDARY_NAMES), None if no wall."""
+        return BOUNDARY_NAMES.get(self.boundary)
 
 
 # NLLoc echoes the hyp header on stdout (GridLib.c, WriteLocation):
@@ -513,6 +529,8 @@ class NllLoc(object):
         self.scat_files = []
         self._origin_tmp_dirs = {}  # origin resource id -> NLLoc output dir
         self._pass0_failed = False  # pass 0 preloc failed for the current event
+        self._pass0_wall = None  # wall name flagged by the failed pass 0 (or None)
+        self._last_nll_wall = None  # wall of the last NLLoc failure (nested calls)
         self.zones = zones
         self.force_zone_name = force_zone_name
         self.min_score_threshold_pick_zone = min_score_threshold_pick_zone
@@ -1162,6 +1180,8 @@ class NllLoc(object):
             # localization that was rejected before reaching the final step.
             self._origin_tmp_dirs.clear()
             self._pass0_failed = False
+            self._pass0_wall = None
+        self._last_nll_wall = None
 
         if not nll_obs_file:
             nll_obs_file = self.nll_obs_file
@@ -1273,6 +1293,7 @@ class NllLoc(object):
                         # Flag every origin of this event (passes 1 to 3): the
                         # MAD filter did not run, a hint of a doubtful cluster.
                         self._pass0_failed = True
+                        self._pass0_wall = self._last_nll_wall
                     else:
                         e_preloc = cat_preloc.events[0]
                         o_preloc = e_preloc.preferred_origin()
@@ -1406,11 +1427,13 @@ class NllLoc(object):
                     # w.r.t. the free solution.
                     logger.info(
                         f"fixed depth {self.fixed_depth_km} km: NLLoc flagged "
-                        f"boundary {st.boundary}: location kept, depth forced."
+                        f"boundary {st.boundary} ({st.wall}): location kept, depth forced."
                     )
                     accepted_boundary = st.boundary
                     continue  # keep scanning: later lines may still hold fatal errors
-                logger.warning(f"Localization was {st.stat}: {st.message}")
+                self._last_nll_wall = st.wall
+                wall_txt = f" [{st.wall}]" if st.wall else ""
+                logger.warning(f"Localization was {st.stat}{wall_txt}: {st.message}")
                 hint = self._boundary_hint(st)
                 if hint:
                     logger.warning(hint)
@@ -1568,7 +1591,7 @@ class NllLoc(object):
                             ),
                             # wall accepted under the depth constraint (None if
                             # NLLoc flagged none)
-                            "boundary": accepted_boundary,
+                            "wall": BOUNDARY_NAMES.get(accepted_boundary),
                         }
                     )
                 )
@@ -1606,7 +1629,11 @@ class NllLoc(object):
 
         # store into comment that the pass 0 preloc failed for this event
         if self._pass0_failed:
-            o.comments.append(Comment(text=json.dumps({"pass0_failed": True})))
+            o.comments.append(Comment(
+                    text=json.dumps(
+                        {"pass0_failed": True, "pass0_wall": self._pass0_wall}
+                    )
+                ))
 
         # store into comment scatter volume
         if scatter_volume is not None:

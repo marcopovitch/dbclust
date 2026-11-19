@@ -96,3 +96,14 @@ def test_origin_pass0_failed_flag():
     assert not f(Origin(comments=[Comment(text="free text"), Comment(text='{"scatter_volume": 1}')]))
     assert not f(Origin(comments=[Comment(text="[1, 2]")]))
     assert f(Origin(comments=[Comment(text='{"x": 1}'), Comment(text='{"pass0_failed": true}')]))
+
+
+def test_wall_names():
+    from dbclust.localization import BOUNDARY_NAMES
+
+    assert BOUNDARY_NAMES == {
+        10: "west", 11: "east", 20: "south", 21: "north",
+        30: "depth_top", 31: "depth_bottom",
+    }
+    assert parse_nll_status(REAL_REJECTED).wall == "depth_bottom"
+    assert parse_nll_status('NLLOC "f" "IGNORED" "no wall"').wall is None
