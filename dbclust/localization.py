@@ -512,6 +512,7 @@ class NllLoc(object):
         self.hypout = hypout
         self.scat_files = []
         self._origin_tmp_dirs = {}  # origin resource id -> NLLoc output dir
+        self._pass0_failed = False  # pass 0 preloc failed for the current event
         self.zones = zones
         self.force_zone_name = force_zone_name
         self.min_score_threshold_pick_zone = min_score_threshold_pick_zone
@@ -1148,6 +1149,7 @@ class NllLoc(object):
             # Top-level call: forget the output directories of a previous
             # localization that was rejected before reaching the final step.
             self._origin_tmp_dirs.clear()
+            self._pass0_failed = False
 
         if not nll_obs_file:
             nll_obs_file = self.nll_obs_file
@@ -1256,6 +1258,9 @@ class NllLoc(object):
                             "passing all picks to pass 1."
                         )
                         outlier_arrivals = []
+                        # Flag every origin of this event (passes 1 to 3): the
+                        # MAD filter did not run, a hint of a doubtful cluster.
+                        self._pass0_failed = True
                     else:
                         e_preloc = cat_preloc.events[0]
                         o_preloc = e_preloc.preferred_origin()
@@ -1586,6 +1591,10 @@ class NllLoc(object):
         o.method_id = f"{o.method_id}+{loc_method_used}+{origin_type}"
         # to keep track of different origins
         o.creation_info.version = pass_count + 1
+
+        # store into comment that the pass 0 preloc failed for this event
+        if self._pass0_failed:
+            o.comments.append(Comment(text=json.dumps({"pass0_failed": True})))
 
         # store into comment scatter volume
         if scatter_volume is not None:

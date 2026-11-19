@@ -85,3 +85,4 @@ def test_pass0_failure_does_not_abort_event(tmp_path, monkeypatch):
     assert stub.nll_localisation.call_args.kwargs["force_loc_method"] == "GAU_ANALYTIC"
     stub._detect_mad_outliers.assert_not_called()
     assert len(runs) == 1, "pass 1 must run NLLoc after a failed pass 0"
+    assert stub._pass0_failed is True, "origins of this event must be flagged"
