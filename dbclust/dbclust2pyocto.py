@@ -52,6 +52,9 @@ Use PyOcto to speed up and better constrain clustering
 reference: https://pyocto.readthedocs.io
 """
 # default logger (uses hierarchical name for selective level control)
+# Stability given to PyOcto clusters with no Leiden/HDBSCAN parent.
+ORPHAN_STABILITY = 0.0
+
 logger = logging.getLogger("dbclust.pyocto")
 
 
@@ -782,7 +785,7 @@ def dbclust2pyocto(
             # index does not silently read mismatched data.
             newclust.n_clusters = len(newclust.clusters)
             newclust.clusters_stability = np.array(
-                [1.0] * newclust.n_clusters, dtype=float
+                [ORPHAN_STABILITY] * newclust.n_clusters, dtype=float
             )
             newclust.clusters_pyocto_ops = [
                 {"op": "passthrough", "parent_stabilities": []}
@@ -807,7 +810,7 @@ def dbclust2pyocto(
     hdbscan_stabs = list(myclust.clusters_stability)
     pick_key_to_hdbscan: dict = {}
     for hi, hc in enumerate(myclust.clusters):
-        stab = float(hdbscan_stabs[hi]) if hi < len(hdbscan_stabs) else 1.0
+        stab = float(hdbscan_stabs[hi]) if hi < len(hdbscan_stabs) else ORPHAN_STABILITY
         for p in hc:
             pick_key_to_hdbscan[(p.station, p.time.datetime, p.phase)] = (hi, stab)
 
@@ -832,7 +835,11 @@ def dbclust2pyocto(
                 hi, stab = pick_key_to_hdbscan[k]
                 parent_info[hi] = stab
         parent_stabs = list(parent_info.values())
-        avg_stab = float(np.mean(parent_stabs)) if parent_stabs else 1.0
+        # A PyOcto cluster with no Leiden/HDBSCAN parent (made of picks that
+        # were clustering noise) carries no stability evidence: use 0.0, not
+        # 1.0, otherwise it silently bypasses the P+S override
+        # (min_station_with_P_and_S_stability_override).
+        avg_stab = float(np.mean(parent_stabs)) if parent_stabs else ORPHAN_STABILITY
         inherited_stabs.append(avg_stab)
 
         parents = set(parent_info.keys())
