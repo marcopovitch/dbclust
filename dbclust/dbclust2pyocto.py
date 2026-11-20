@@ -699,6 +699,7 @@ def dbclust2pyocto(
                 leiden_min_edge_weight=myclust.leiden_min_edge_weight,
                 leiden_vp=myclust.leiden_vp,
                 leiden_vs=myclust.leiden_vs,
+                leiden_moveout_dt_tol=getattr(myclust, "leiden_moveout_dt_tol", 0.0),
 
 
                 mega_cluster_fallback_leiden=myclust.mega_cluster_fallback_leiden,

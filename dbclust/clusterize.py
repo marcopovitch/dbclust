@@ -461,6 +461,7 @@ class Clusterize(object):
         leiden_min_edge_weight=0.0,          # drop edges below this weight (0 = disabled)
         leiden_vp=6.0,                       # P-wave velocity for moveout compatibility filter
         leiden_vs=3.5,                       # S-wave velocity for moveout compatibility filter
+        leiden_moveout_dt_tol=0.0,           # tolerance (s) added to the moveout bounds
         mega_cluster_fallback_leiden=False,  # re-cluster mega-clusters with Leiden
         mega_cluster_threshold=0.8,          # fraction of picks to trigger mega-cluster
         mega_cluster_min_size=150,           # minimum absolute size to trigger
@@ -535,6 +536,7 @@ class Clusterize(object):
         self.leiden_min_edge_weight = leiden_min_edge_weight
         self.leiden_vp = leiden_vp
         self.leiden_vs = leiden_vs
+        self.leiden_moveout_dt_tol = leiden_moveout_dt_tol
         self.mega_cluster_fallback_leiden = mega_cluster_fallback_leiden
         self.mega_cluster_threshold = mega_cluster_threshold
         self.mega_cluster_min_size = mega_cluster_min_size
@@ -617,6 +619,7 @@ class Clusterize(object):
             leiden_min_edge_weight=leiden_min_edge_weight,
             leiden_vp=leiden_vp,
             leiden_vs=leiden_vs,
+            leiden_moveout_dt_tol=leiden_moveout_dt_tol,
             mega_cluster_fallback_leiden=mega_cluster_fallback_leiden,
             mega_cluster_threshold=mega_cluster_threshold,
             mega_cluster_min_size=mega_cluster_min_size,
@@ -832,6 +835,7 @@ class Clusterize(object):
                 leiden_min_edge_weight=self.leiden_min_edge_weight,
                 leiden_vp=self.leiden_vp,
                 leiden_vs=self.leiden_vs,
+                leiden_moveout_dt_tol=self.leiden_moveout_dt_tol,
                 mega_cluster_fallback_leiden=self.mega_cluster_fallback_leiden,
                 mega_cluster_threshold=self.mega_cluster_threshold,
                 mega_cluster_min_size=self.mega_cluster_min_size,
@@ -1087,6 +1091,7 @@ class Clusterize(object):
         leiden_min_edge_weight=0.0,
         leiden_vp=6.0,
         leiden_vs=3.5,
+        leiden_moveout_dt_tol=0.0,
         mega_cluster_fallback_leiden=False,
         mega_cluster_threshold=0.8,
         mega_cluster_min_size=150,
@@ -1106,6 +1111,7 @@ class Clusterize(object):
                 min_edge_weight=leiden_min_edge_weight,
                 vp=leiden_vp,
                 vs=leiden_vs,
+                moveout_dt_tol=leiden_moveout_dt_tol,
             )
             if leiden_hdbscan_fallback:
                 # Separate stable clusters from unstable ones
@@ -1233,6 +1239,7 @@ class Clusterize(object):
                     mega_cluster_leiden_resolution, leiden_edge_weight_scale,
                     leiden_ps_boost_factor, leiden_min_edge_weight,
                     vp=leiden_vp, vs=leiden_vs,
+                    moveout_dt_tol=leiden_moveout_dt_tol,
                 )
 
         clusters, clusters_stability = Clusterize._merge_ps_split_clusters(
