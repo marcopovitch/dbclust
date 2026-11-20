@@ -19,6 +19,7 @@ import warnings
 from pprint import pprint
 from collections import defaultdict
 from itertools import combinations
+from dataclasses import dataclass
 from math import fabs
 from math import isclose
 from math import isinf
@@ -196,6 +197,62 @@ def read_nll_max_likelihood(hyp_file: str) -> Optional[Tuple[float, float, float
     except (OSError, KeyError, ValueError) as e:
         logger.warning(f"Can't read maximum likelihood hypocenter from {hyp_file}: {e}")
     return None
+
+
+# NLLoc grid-boundary codes (GridLib.c, isOnGridBoundary) -> readable names.
+BOUNDARY_NAMES = {
+    10: "west",
+    11: "east",
+    20: "south",
+    21: "north",
+    30: "depth_top",
+    31: "depth_bottom",
+}
+
+
+@dataclass
+class NllStatus:
+    """Status reported by NLLoc on a ``ABORTED|IGNORED|REJECTED`` stdout line.
+
+    REJECTED does not mean the computation failed: it means the PDF maximum
+    touches wall ``boundary`` of the search volume (10/11 = x west/east,
+    20/21 = y south/north, 30 = z top, 31 = z bottom).
+    """
+
+    stat: str  # REJECTED | ABORTED | IGNORED
+    boundary: Optional[int]
+    message: str
+
+    @property
+    def wall(self) -> Optional[str]:
+        """Readable wall name (see BOUNDARY_NAMES), None if no wall."""
+        return BOUNDARY_NAMES.get(self.boundary)
+
+
+# NLLoc echoes the hyp header on stdout (GridLib.c, WriteLocation):
+#   NLLOC "<fileroot>" "<locStat>" "<locStatComm>"
+_NLL_STATUS_RE = re.compile(
+    r'NLLOC\s+"[^"]*"\s+"(ABORTED|IGNORED|REJECTED)"\s+"([^"]*)"'
+)
+
+
+def parse_nll_status(line: str) -> Optional[NllStatus]:
+    """Parse one NLLoc stdout line; None if it carries no failure status."""
+    m = _NLL_STATUS_RE.search(line)
+    if m:
+        stat, message = m.group(1), m.group(2)
+    else:
+        # Loose fallback (historical behaviour): any other line mentioning a
+        # failure status, e.g. "... : EVENT IGNORED".
+        for stat in ("ABORTED", "IGNORED", "REJECTED"):
+            if stat in line:
+                break
+        else:
+            return None
+        message = " ".join(line.split()[3:]).replace('"', "")
+    message = message.replace("WARNING: ", "").strip()
+    b = re.search(r"boundary\s+(\d+)", message)
+    return NllStatus(stat, int(b.group(1)) if b else None, message)
 
 
 class LocalizationError(Exception):
@@ -471,6 +528,9 @@ class NllLoc(object):
         self.hypout = hypout
         self.scat_files = []
         self._origin_tmp_dirs = {}  # origin resource id -> NLLoc output dir
+        self._pass0_failed = False  # pass 0 preloc failed for the current event
+        self._pass0_wall = None  # wall name flagged by the failed pass 0 (or None)
+        self._last_nll_wall = None  # wall of the last NLLoc failure (nested calls)
         self.zones = zones
         self.force_zone_name = force_zone_name
         self.min_score_threshold_pick_zone = min_score_threshold_pick_zone
@@ -1019,6 +1079,59 @@ class NllLoc(object):
             logger.warning(f"Localization failed: unable to read NLL output ({exc})")
             return None
 
+    @staticmethod
+    def _origin_pass0_failed(origin: Origin) -> bool:
+        """True if the origin carries the ``{"pass0_failed": true}`` comment."""
+        for c in origin.comments:
+            try:
+                meta = json.loads(c.text)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(meta, dict) and meta.get("pass0_failed"):
+                return True
+        return False
+
+    def _boundary_acceptable(self, s: NllStatus) -> bool:
+        """Is the wall flagged by NLLoc foreseeable given the imposed constraints?
+
+        Fixed depth, wall 31 (bottom of the thin slab [D, D+thickness]): the
+        picks prefer a source deeper than the searched interval. The best
+        point under the constraint is kept (depth is forced afterwards).
+        """
+        return (
+            s.stat == "REJECTED"
+            and self.fixed_depth_km is not None
+            and s.boundary == 31
+        )
+
+    def _boundary_hint(self, s: NllStatus) -> str:
+        """Reviewer-facing explanation of a non-acceptable wall ("" if none)."""
+        fixed = self.fixed_depth_km is not None
+        if s.boundary == 30:
+            if fixed:
+                return (
+                    f"boundary 30: the picks prefer a source shallower than the "
+                    f"forced depth ({self.fixed_depth_km} km) — constraint conflict"
+                )
+            return "boundary 30: the picks prefer a source above the grid top"
+        if s.boundary == 31:
+            return (
+                "boundary 31: the picks prefer a source deeper than the grid "
+                "depth range — widen the depth interval"
+            )
+        lateral = {
+            10: "west (x min)",
+            11: "east (x max)",
+            20: "south (y min)",
+            21: "north (y max)",
+        }
+        if s.boundary in lateral:
+            return (
+                f"boundary {s.boundary}: maximum against the {lateral[s.boundary]} "
+                "edge of the grid — widen the grid or use another model zone"
+            )
+        return ""
+
     def nll_localisation(
         self,
         nll_obs_file: str = None,
@@ -1066,6 +1179,9 @@ class NllLoc(object):
             # Top-level call: forget the output directories of a previous
             # localization that was rejected before reaching the final step.
             self._origin_tmp_dirs.clear()
+            self._pass0_failed = False
+            self._pass0_wall = None
+        self._last_nll_wall = None
 
         if not nll_obs_file:
             nll_obs_file = self.nll_obs_file
@@ -1163,12 +1279,25 @@ class NllLoc(object):
                         _pass_label="Pass 0 (preloc NLL/GAU_ANALYTIC)",
                     )
                     if not cat_preloc:
-                        logger.warning("Pass 0 preloc NLL failed — aborting.")
-                        return Catalog()
-
-                    e_preloc = cat_preloc.events[0]
-                    o_preloc = e_preloc.preferred_origin()
-                    outlier_arrivals = self._detect_mad_outliers(e_preloc, o_preloc)
+                        # Pass 0 only feeds the MAD outlier filter (an optimisation).
+                        # A failure (e.g. REJECTED: max PDF on a grid boundary of the
+                        # default template) must not kill the event: skip the filter
+                        # and let pass 1 run on the full pick set. If the picks are
+                        # truly unusable, pass 1 will fail by itself. The cause
+                        # was already logged by the nested call just above.
+                        logger.warning(
+                            "Pass 0 preloc NLL failed — skipping MAD filter, "
+                            "passing all picks to pass 1."
+                        )
+                        outlier_arrivals = []
+                        # Flag every origin of this event (passes 1 to 3): the
+                        # MAD filter did not run, a hint of a doubtful cluster.
+                        self._pass0_failed = True
+                        self._pass0_wall = self._last_nll_wall
+                    else:
+                        e_preloc = cat_preloc.events[0]
+                        o_preloc = e_preloc.preferred_origin()
+                        outlier_arrivals = self._detect_mad_outliers(e_preloc, o_preloc)
 
                     if outlier_arrivals:
                         if picks is None:
@@ -1276,7 +1405,7 @@ class NllLoc(object):
             return _abort_localization(Catalog())
 
         # Initialize variables that may be set conditionally in the loop
-        fixed_depth_boundary31 = False
+        accepted_boundary = None
         scatter_volume = None
         expect_lat = None
         expect_lon = None
@@ -1289,28 +1418,25 @@ class NllLoc(object):
             elif "WARNING: too few observations to locate" in line:
                 logger.warning(line.replace("WARNING: ", "", 1))
                 return _abort_localization(Catalog())
-            elif any(k in line for k in ("ABORTED", "IGNORED", "REJECTED")):
-                # check if location was rejected
-                why = (
-                    " ".join(line.split()[3:]).replace('"', "").replace("WARNING: ", "")
-                )
-                if self.fixed_depth_km is not None and "boundary 31" in why:
-                    # With a fixed depth LOCGRID is a thin depth interval, and NLLoc rejects
-                    # a maximum on the bottom of that interval (boundary 31) when the
-                    # picks prefer a deeper source. The depth is forced anyway, so
-                    # keep the location (last.hyp is written); the raw NLLoc depth
-                    # is stored in the fixed_depth comment of the origin. The x/y
-                    # are conditioned on the search interval, hence a possible epicentral
-                    # shift w.r.t. the free solution.
+            elif (st := parse_nll_status(line)) is not None:
+                if self._boundary_acceptable(st):
+                    # See _boundary_acceptable: the location (last.hyp is written)
+                    # is kept, the depth is forced afterwards and the raw NLLoc
+                    # depth is stored in the origin comment. x/y are conditioned
+                    # on the search interval, hence a possible epicentral shift
+                    # w.r.t. the free solution.
                     logger.info(
-                        f"fixed depth {self.fixed_depth_km} km: NLLoc flagged the "
-                        "maximum on the bottom of the depth search interval (boundary 31): "
-                        "the picks prefer a deeper source than the search interval. Location "
-                        "kept, depth forced."
+                        f"fixed depth {self.fixed_depth_km} km: NLLoc flagged "
+                        f"boundary {st.boundary} ({st.wall}): location kept, depth forced."
                     )
-                    fixed_depth_boundary31 = True
+                    accepted_boundary = st.boundary
                     continue  # keep scanning: later lines may still hold fatal errors
-                logger.warning(f"Localization was ABORTED|IGNORED|REJECTED: {why}")
+                self._last_nll_wall = st.wall
+                wall_txt = f" [{st.wall}]" if st.wall else ""
+                logger.warning(f"Localization was {st.stat}{wall_txt}: {st.message}")
+                hint = self._boundary_hint(st)
+                if hint:
+                    logger.warning(hint)
                 if self.nll_verbose:
                     print(result.stdout)
                 return _abort_localization(Catalog())
@@ -1463,7 +1589,9 @@ class NllLoc(object):
                             "nll_depth_km": (
                                 None if nll_depth_km is None else round(nll_depth_km, 4)
                             ),
-                            "boundary31_accepted": fixed_depth_boundary31,
+                            # wall accepted under the depth constraint (None if
+                            # NLLoc flagged none)
+                            "wall": BOUNDARY_NAMES.get(accepted_boundary),
                         }
                     )
                 )
@@ -1498,6 +1626,14 @@ class NllLoc(object):
         o.method_id = f"{o.method_id}+{loc_method_used}+{origin_type}"
         # to keep track of different origins
         o.creation_info.version = pass_count + 1
+
+        # store into comment that the pass 0 preloc failed for this event
+        if self._pass0_failed:
+            o.comments.append(Comment(
+                    text=json.dumps(
+                        {"pass0_failed": True, "pass0_wall": self._pass0_wall}
+                    )
+                ))
 
         # store into comment scatter volume
         if scatter_volume is not None:
@@ -2127,6 +2263,23 @@ class NllLoc(object):
                         _record_rejection(reason)
                         continue
 
+            # Pass 0 preloc failed (MAD filter skipped) AND no P+S station at
+            # all: two cumulated weakness hints. The P-only low-RMS tolerance
+            # below (p_only_max_rms) is not trusted for such an event: with a
+            # handful of P phases a low RMS proves nothing. Batch only: the
+            # relocate path does not go through this accept/reject loop.
+            if ps_with_both == 0 and self._origin_pass0_failed(o):
+                if event_ids_in_picks:
+                    logger.warning(
+                        f"Passed (override) | {summary} | "
+                        f"reason: pass 0 preloc failed and no P+S station, "
+                        f"overridden by known event_id support — next filters still apply"
+                    )
+                else:
+                    reason = "pass 0 preloc failed and no P+S station"
+                    logger.warning(f"Rejected | {summary} | reason: {reason}")
+                    _record_rejection(reason)
+                    continue
 
             accepted_with_warning = False
             if self.min_station_with_P_and_S and ps_with_both < self.min_station_with_P_and_S:
