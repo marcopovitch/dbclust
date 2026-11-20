@@ -546,6 +546,11 @@ class ClusterConfig:
     # that are nearly simultaneous but geographically distant. 0.0 = disabled.
     leiden_vp: float = 6.0  # P-wave velocity for moveout compatibility filter (km/s)
     leiden_vs: float = 3.5  # S-wave velocity for moveout compatibility filter (km/s)
+    # Tolerance (s) added to both moveout bounds: |dt| <= dist / v + tol.
+    # Absorbs pick-time uncertainty and velocities slower than leiden_vp/vs;
+    # with 0.0, two P (or S) picks at the same station are incompatible as soon
+    # as their times differ. 0.0 = legacy behaviour.
+    leiden_moveout_dt_tol: float = 0.0
 
 
     # Re-cluster oversized HDBSCAN clusters with Leiden as a fallback.
@@ -587,6 +592,12 @@ class ClusterConfig:
                 )
         else:
             self.tt_matrix_save = False
+
+        if self.leiden_moveout_dt_tol < 0:
+            raise ValueError(
+                "cluster.leiden_moveout_dt_tol must be >= 0 "
+                f"(got {self.leiden_moveout_dt_tol})."
+            )
 
 
 @dataclass
