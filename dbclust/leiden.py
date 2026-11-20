@@ -55,7 +55,6 @@ def _build_edges(
     dist_km: np.ndarray = None,
     vp: float = 6.0,
     vs: float = 3.5,
-    moveout_dt_tol: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return edge arrays for the TT graph with P-S boost applied.
 
@@ -75,11 +74,8 @@ def _build_edges(
     # Phase-aware moveout compatibility filter.
     # For a pair (i, j), the observed Δt must be compatible with at least one
     # physical source location.  By the triangle inequality on travel times:
-    #   PP: |t_i - t_j| ≤ dist(s_i, s_j) / vp + moveout_dt_tol
-    #   SS: |t_i - t_j| ≤ dist(s_i, s_j) / vs + moveout_dt_tol
-    # moveout_dt_tol (s) absorbs pick-time uncertainty and velocities slower
-    # than vp/vs; without it, two picks of the same phase at the same station
-    # (d = 0, e.g. manual + automatic) are incompatible as soon as dt > 0.
+    #   PP: |t_i - t_j| ≤ dist(s_i, s_j) / vp
+    #   SS: |t_i - t_j| ≤ dist(s_i, s_j) / vs
     #   PS/SP: no moveout bound — the valid Δt range depends on source position
     #     relative to both stations, making a station-pair bound too restrictive.
     #     Same-station PS is gated by max_search_dist; cross-station PS by the
@@ -91,7 +87,7 @@ def _build_edges(
         pp = is_p[rows] & is_p[cols]
         ss = is_s[rows] & is_s[cols]
         # PP: |Δt| ≤ d/vp — SS: |Δt| ≤ d/vs — PS: no bound (geometry too complex)
-        dt_max = np.where(pp, d / vp, np.where(ss, d / vs, np.inf)) + moveout_dt_tol
+        dt_max = np.where(pp, d / vp, np.where(ss, d / vs, np.inf))
         incompatible = abs_dt > dt_max
         n_incompatible = int(np.sum(incompatible))
         n_total_edges = len(rows)
@@ -102,8 +98,7 @@ def _build_edges(
             msg = (
                 f"Leiden moveout filter: removed {n_incompatible}/{n_total_edges} "
                 f"incompatible edge(s) ({frac:.0%}) "
-                f"(PP>dist/vp or SS>dist/vs, tol={moveout_dt_tol:.1f}s; "
-                f"PS pairs unfiltered)."
+                f"(PP>dist/vp or SS>dist/vs; PS pairs unfiltered)."
             )
             if frac > 0.5:
                 logger.warning(
@@ -302,7 +297,6 @@ def leiden_cluster(
     min_edge_weight: float = 0.0,
     vp: float = 6.0,   # P-wave velocity (km/s) for moveout compatibility filter
     vs: float = 3.5,   # S-wave velocity (km/s) for moveout compatibility filter
-    moveout_dt_tol: float = 0.0,  # tolerance (s) added to the moveout bounds
 ) -> tuple:
     """Cluster picks using Leiden community detection on the TT graph.
 
@@ -391,7 +385,6 @@ def leiden_cluster(
         dist_km=dist_km_matrix,
         vp=vp,
         vs=vs,
-        moveout_dt_tol=moveout_dt_tol,
     )
     if len(rows) == 0:
         logger.info("Leiden: no edges within max_search_dist — all picks are noise.")
@@ -479,7 +472,6 @@ def recluster_mega_with_leiden(
     leiden_resolution: float, leiden_edge_weight_scale,
     leiden_ps_boost_factor: float, leiden_min_edge_weight: float,
     vp: float = 6.0, vs: float = 3.5,
-    moveout_dt_tol: float = 0.0,
 ) -> tuple[list, list, list]:
     """Replace a mega-cluster with Leiden sub-communities.
 
@@ -506,7 +498,6 @@ def recluster_mega_with_leiden(
         ps_boost_factor=leiden_ps_boost_factor,
         min_edge_weight=leiden_min_edge_weight,
         vp=vp, vs=vs,
-        moveout_dt_tol=moveout_dt_tol,
     )
 
     logger.info(

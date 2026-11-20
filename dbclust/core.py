@@ -669,7 +669,6 @@ def get_clusterize_from_config(cfg: DBClustConfig, phases=None) -> Clusterize:
         leiden_min_edge_weight=cfg.cluster.leiden_min_edge_weight,
         leiden_vp=cfg.cluster.leiden_vp,
         leiden_vs=cfg.cluster.leiden_vs,
-        leiden_moveout_dt_tol=cfg.cluster.leiden_moveout_dt_tol,
         mega_cluster_fallback_leiden=cfg.cluster.mega_cluster_fallback_leiden,
         mega_cluster_threshold=cfg.cluster.mega_cluster_threshold,
         mega_cluster_min_size=cfg.cluster.mega_cluster_min_size,
