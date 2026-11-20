@@ -709,6 +709,8 @@ def dbclust2pyocto(
                 mega_cluster_min_size=myclust.mega_cluster_min_size,
                 mega_cluster_leiden_resolution=myclust.mega_cluster_leiden_resolution,
                 leiden_hdbscan_fallback=myclust.leiden_hdbscan_fallback,
+                fallback_sp_vp=myclust.apparent_vp if getattr(myclust, 'leiden_fallback_sp_guard', False) else None,
+                fallback_sp_vs=myclust.apparent_vs if getattr(myclust, 'leiden_fallback_sp_guard', False) else None,
                 leiden_min_stability=myclust.leiden_min_stability,
             )
             for sp_cluster in sp_clusters:
