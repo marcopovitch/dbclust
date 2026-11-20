@@ -150,6 +150,9 @@ EVENT_COORDINATES_VIEW = """
         COALESCE(o.median_prob_s, 0.0) AS median_prob_s,
         COALESCE(o.median_prob_total, 0.0) AS median_prob_total,
         ROUND(ss.score, 2) AS silence_score,
+        ss.search_radius_km AS silence_search_radius_km,
+        ss.n_active AS silence_n_active,
+        ss.effective_radius_km AS silence_effective_radius_km,
         o.geometry
     FROM
         events AS e
@@ -2043,7 +2046,14 @@ def create_tables(cursor: sqlite3.Cursor, create_indexes: bool = False) -> None:
                 reason TEXT,
                 radius_km DOUBLE,
                 threshold DOUBLE,
-                decay_factor DOUBLE
+                decay_factor DOUBLE,
+                search_radius_km DOUBLE,
+                min_active_stations INTEGER,
+                max_radius_km DOUBLE,
+                cache_fingerprint TEXT,
+                scored_at TEXT,
+                exclude_networks TEXT,
+                exclude_stations TEXT
             );
             """,
         ]
@@ -2201,6 +2211,8 @@ def refresh_event_coordinates_view(conn: sqlite3.Connection):
 
         # Ensure all required columns exist
         ensure_required_columns_exist(conn)
+        # The view reads silence_scores.search_radius_km: migrate older tables
+        _ensure_silence_scores_schema(conn, must_exist=False)
 
         # Drop the view if it exists
         cursor.execute("DROP VIEW IF EXISTS event_coordinates;")
@@ -3053,7 +3065,66 @@ def add_event_type_enrichment(conn: sqlite3.Connection, csv_file: str) -> None:
         raise
 
 
-def add_silence_score(conn: sqlite3.Connection, csv_file: str) -> None:
+SILENCE_SCORE_BASE_COLUMNS = [
+    "score",
+    "n_candidates",
+    "n_excluded",
+    "n_used",
+    "n_used_outside_radius",
+    "n_active",
+    "n_active_missing",
+    "expected_weight",
+    "missing_weight",
+    "effective_radius_km",
+    "reason",
+    "radius_km",
+    "threshold",
+    "decay_factor",
+]
+
+# Optional columns (provenance + adaptive-radius parameters): NULL when absent
+# from the CSV, added by ALTER TABLE on older databases.
+SILENCE_SCORE_PROVENANCE_COLUMNS = {
+    "search_radius_km": "DOUBLE",
+    "min_active_stations": "INTEGER",
+    "max_radius_km": "DOUBLE",
+    "cache_fingerprint": "TEXT",
+    "scored_at": "TEXT",
+    "exclude_networks": "TEXT",
+    "exclude_stations": "TEXT",
+}
+
+
+def _ensure_silence_scores_schema(
+    conn: sqlite3.Connection, must_exist: bool = True
+) -> None:
+    """Add missing optional columns to silence_scores.
+
+    Makes the import and the event_coordinates view idempotent on databases
+    created before these columns existed (ALTER TABLE ... ADD COLUMN, no data
+    rewrite). When the table is absent: raise if `must_exist`, else do nothing.
+    """
+    cursor = conn.cursor()
+    exists = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='silence_scores'"
+    ).fetchone()
+    if not exists:
+        if must_exist:
+            raise sqlite3.OperationalError(
+                "table silence_scores does not exist (run injectdb table creation first)"
+            )
+        return
+    present = {r[1] for r in cursor.execute("PRAGMA table_info(silence_scores)")}
+    for col, coltype in SILENCE_SCORE_PROVENANCE_COLUMNS.items():
+        if col not in present:
+            cursor.execute(f"ALTER TABLE silence_scores ADD COLUMN {col} {coltype}")
+            logger.info(f"silence_scores: added column {col}")
+    conn.commit()
+
+
+def add_silence_score(
+    conn: sqlite3.Connection, csv_file: str, replace: bool = False
+) -> None:
     """
     Import silence scores from a CSV file into the silence_scores table.
 
@@ -3061,39 +3132,48 @@ def add_silence_score(conn: sqlite3.Connection, csv_file: str) -> None:
     origin via the optional `origin_id` column; when absent, the preferred origin
     for the event is used.
 
+    Provenance columns (`cache_fingerprint`, `scored_at`, `exclude_networks`,
+    `exclude_stations`) are optional; they are stored as NULL when missing.
+    Existing databases are migrated automatically.
+
+    By default rows are upserted (INSERT OR REPLACE on origin_id). To avoid
+    mixing scores computed from different activity caches, the import is
+    refused when the table already holds a cache_fingerprint different from
+    the incoming one, unless `replace` is True, in which case the table is
+    emptied first (same transaction).
+
     Args:
         conn: SQLite database connection
         csv_file: Path to the silence score CSV file
+        replace: Empty silence_scores before importing
+
+    Raises:
+        ValueError: CSV unreadable, missing required columns, or fingerprint
+            conflict without `replace`.
     """
     try:
         df = pd.read_csv(csv_file, low_memory=False)
     except Exception as e:
-        logger.error(f"Error reading CSV file '{csv_file}': {e}")
-        return
+        raise ValueError(f"Error reading CSV file '{csv_file}': {e}") from e
 
-    required_columns = [
-        "event_id",
-        "score",
-        "n_candidates",
-        "n_excluded",
-        "n_used",
-        "n_used_outside_radius",
-        "n_active",
-        "n_active_missing",
-        "expected_weight",
-        "missing_weight",
-        "effective_radius_km",
-        "reason",
-        "radius_km",
-        "threshold",
-        "decay_factor",
-    ]
+    required_columns = ["event_id"] + SILENCE_SCORE_BASE_COLUMNS
     missing_columns = [c for c in required_columns if c not in df.columns]
     if missing_columns:
-        logger.error(
-            f"CSV file '{csv_file}' is missing required columns: {', '.join(missing_columns)}"
+        raise ValueError(
+            f"CSV file '{csv_file}' is missing required columns: "
+            f"{', '.join(missing_columns)}"
         )
-        return
+
+    provenance_cols = list(SILENCE_SCORE_PROVENANCE_COLUMNS)
+    missing_prov = [c for c in provenance_cols if c not in df.columns]
+    if missing_prov:
+        logger.warning(
+            f"CSV has no provenance columns {missing_prov}; stored as NULL"
+        )
+        for c in missing_prov:
+            df[c] = None
+
+    _ensure_silence_scores_schema(conn)
 
     # Load preferred origins from DB into memory for fast lookup (event_id → origin_id)
     cursor = conn.cursor()
@@ -3116,61 +3196,44 @@ def add_silence_score(conn: sqlite3.Connection, csv_file: str) -> None:
         skipped_no_origin = 0
         df_matched = df_matched[df_matched["origin_id"].notna()]
 
-    score_cols = [
-        "score", "n_candidates", "n_excluded", "n_used", "n_used_outside_radius",
-        "n_active", "n_active_missing", "expected_weight", "missing_weight",
-        "effective_radius_km", "reason", "radius_km", "threshold", "decay_factor",
-    ]
-    # Replace NaN with None for SQLite
-    df_matched = df_matched.where(pd.notna(df_matched), None)
+    insert_cols = (
+        ["origin_id", "event_id"] + SILENCE_SCORE_BASE_COLUMNS + provenance_cols
+    )
+    # Replace NaN with None for SQLite (object dtype so None survives)
+    data = df_matched[insert_cols].astype(object)
+    data = data.where(pd.notna(data), None)
+    rows = [tuple(r) for r in data.itertuples(index=False, name=None)]
 
-    rows = [
-        (
-            row["origin_id"],
-            row["event_id"],
-            row["score"],
-            row["n_candidates"],
-            row["n_excluded"],
-            row["n_used"],
-            row["n_used_outside_radius"],
-            row["n_active"],
-            row["n_active_missing"],
-            row["expected_weight"],
-            row["missing_weight"],
-            row["effective_radius_km"],
-            row["reason"],
-            row["radius_km"],
-            row["threshold"],
-            row["decay_factor"],
-        )
-        for _, row in df_matched[["origin_id", "event_id"] + score_cols].iterrows()
-    ]
+    # Guard against mixing scores from different activity caches
+    incoming_fps = {r for r in data["cache_fingerprint"].tolist() if r is not None}
+    if not replace and incoming_fps:
+        existing_fps = {
+            r[0]
+            for r in cursor.execute(
+                "SELECT DISTINCT cache_fingerprint FROM silence_scores "
+                "WHERE cache_fingerprint IS NOT NULL"
+            )
+        }
+        conflict = existing_fps - incoming_fps
+        if conflict:
+            raise ValueError(
+                "silence_scores already contains scores with cache_fingerprint "
+                f"{sorted(conflict)} different from the CSV's {sorted(incoming_fps)}; "
+                "use --replace-silence-scores to replace them"
+            )
 
     try:
         cursor.execute("BEGIN TRANSACTION")
+        if replace:
+            cursor.execute("DELETE FROM silence_scores")
         cursor.executemany(
-            """
-            INSERT OR REPLACE INTO silence_scores (
-                origin_id, event_id,
-                score, n_candidates, n_excluded, n_used, n_used_outside_radius,
-                n_active, n_active_missing, expected_weight, missing_weight,
-                effective_radius_km, reason, radius_km, threshold, decay_factor
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            f"""
+            INSERT OR REPLACE INTO silence_scores ({', '.join(insert_cols)})
+            VALUES ({', '.join('?' * len(insert_cols))})
             """,
             rows,
         )
         conn.commit()
-
-        total = len(df)
-        inserted_count = len(rows)
-        msg = (
-            f"Silence scores: {inserted_count}/{total} inserted"
-            + (f", {skipped_no_event} event not found" if skipped_no_event else "")
-            + (f", {skipped_no_origin} origin not found" if skipped_no_origin else "")
-        )
-        logger.info(msg)
-        print(f"  {msg}")
-
     except Exception as e:
         logger.error(f"Unexpected error in add_silence_score: {e}")
         try:
@@ -3178,6 +3241,25 @@ def add_silence_score(conn: sqlite3.Connection, csv_file: str) -> None:
         except Exception as rollback_error:
             logger.error(f"Error during rollback: {rollback_error}")
         raise
+
+    total = len(df)
+    n_null = int(data["score"].isna().sum())
+    msg = (
+        f"Silence scores: {len(rows)}/{total} inserted"
+        + (" (table replaced)" if replace else "")
+        + f", {n_null} with NULL score"
+        + (f", {skipped_no_event} event not found" if skipped_no_event else "")
+        + (f", {skipped_no_origin} origin not found" if skipped_no_origin else "")
+    )
+    logger.info(msg)
+    print(f"  {msg}")
+    if incoming_fps:
+        print(f"  cache_fingerprint: {', '.join(sorted(incoming_fps))}")
+    n_fp = cursor.execute(
+        "SELECT COUNT(DISTINCT cache_fingerprint) FROM silence_scores"
+    ).fetchone()[0]
+    if n_fp > 1:
+        logger.warning(f"silence_scores holds {n_fp} distinct cache_fingerprint values")
 
 
 def add_compute_localization_quality(conn: sqlite3.Connection) -> None:
@@ -3850,7 +3932,11 @@ def apply_database_enhancements(args) -> None:
 
             if args.add_silence_score:
                 print("Adding silence scores...")
-                add_silence_score(conn, args.add_silence_score)
+                add_silence_score(
+                    conn,
+                    args.add_silence_score,
+                    replace=args.replace_silence_scores,
+                )
 
             if any(
                 [
@@ -4247,6 +4333,12 @@ def parse_arguments() -> argparse.Namespace:
         "--add-silence-score",
         type=validate_file_exists,
         help="Import silence scores from CSV file (output of silence-score tool).",
+    )
+    enhancement_group.add_argument(
+        "--replace-silence-scores",
+        action="store_true",
+        help="With --add-silence-score: empty silence_scores before importing "
+        "(required when the table holds scores from another cache_fingerprint).",
     )
     enhancement_group.add_argument(
         "--refresh-view",

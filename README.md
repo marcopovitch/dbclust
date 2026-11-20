@@ -351,9 +351,25 @@ The CSV must contain at least: `event_id`, `score`, `n_candidates`, `n_excluded`
 `expected_weight`, `missing_weight`, `effective_radius_km`, `reason`,
 `radius_km`, `threshold`, `decay_factor`.
 
+Optional columns: `search_radius_km`, `min_active_stations`, `max_radius_km`
+(adaptive-radius parameters) and the provenance columns `cache_fingerprint`,
+`scored_at`, `exclude_networks`, `exclude_stations` (stored as NULL when
+absent). Databases created before these columns existed are migrated automatically
+(`ALTER TABLE ... ADD COLUMN`).
+
 When `origin_id` is absent from the CSV, the preferred origin of each event is
 used. Results are stored in a dedicated `silence_scores` table (keyed on
-`origin_id`) and exposed as `silence_score` in `event_coordinates`.
+`origin_id`) and exposed as `silence_score`, `silence_search_radius_km`,
+`silence_n_active` and `silence_effective_radius_km` in `event_coordinates`.
+
+By default rows are upserted. If the table already holds scores with a
+`cache_fingerprint` different from the CSV's, the import is refused (exit code
+1) to avoid mixing scores from different activity caches; pass
+`--replace-silence-scores` to empty the table before importing:
+
+```bash
+injectdb -d events.db --add-silence-score silence.csv --replace-silence-scores
+```
 
 #### NLL epicenters offset (`nll_epicenters_diff_km`)
 
