@@ -466,7 +466,6 @@ class Clusterize(object):
         mega_cluster_min_size=150,           # minimum absolute size to trigger
         mega_cluster_leiden_resolution=0.1,  # Leiden resolution for mega-cluster fallback
         leiden_hdbscan_fallback=False,       # run HDBSCAN on Leiden noise + unstable clusters
-        leiden_fallback_sp_guard=False,      # S-P guard on the fallback TT matrix
         leiden_min_stability=0.0,            # clusters below this stability go to HDBSCAN pool
         min_station_with_P_and_S_stability_override=0.0,  # bypass P+S check if stability > this
         min_station_with_P_and_S_score_override=0.0,      # bypass P+S check if station_score >= this
@@ -541,7 +540,6 @@ class Clusterize(object):
         self.mega_cluster_min_size = mega_cluster_min_size
         self.mega_cluster_leiden_resolution = mega_cluster_leiden_resolution
         self.leiden_hdbscan_fallback = leiden_hdbscan_fallback
-        self.leiden_fallback_sp_guard = leiden_fallback_sp_guard
         self.leiden_min_stability = leiden_min_stability
         self.min_station_with_P_and_S_stability_override = min_station_with_P_and_S_stability_override
         self.min_station_with_P_and_S_score_override = min_station_with_P_and_S_score_override
@@ -625,8 +623,6 @@ class Clusterize(object):
             mega_cluster_leiden_resolution=mega_cluster_leiden_resolution,
             leiden_hdbscan_fallback=leiden_hdbscan_fallback,
             leiden_min_stability=leiden_min_stability,
-            fallback_sp_vp=apparent_vp if leiden_fallback_sp_guard else None,
-            fallback_sp_vs=apparent_vs if leiden_fallback_sp_guard else None,
         )
         self.n_clusters = len(self.clusters)
         self.n_noise = len(self.noise)
@@ -842,8 +838,6 @@ class Clusterize(object):
                 mega_cluster_leiden_resolution=self.mega_cluster_leiden_resolution,
                 leiden_hdbscan_fallback=self.leiden_hdbscan_fallback,
                 leiden_min_stability=self.leiden_min_stability,
-                fallback_sp_vp=self.apparent_vp if self.leiden_fallback_sp_guard else None,
-                fallback_sp_vs=self.apparent_vs if self.leiden_fallback_sp_guard else None,
             )
             self.clusters_stability = (
                 np.array(stab, dtype=float) if len(stab) > 0
@@ -859,33 +853,6 @@ class Clusterize(object):
         else:
             self.noise = list(all_phases)
             self.n_noise = len(self.noise)
-
-    @staticmethod
-    def _push_apart_impossible_sp(tt, phases, dt, vmean, vp, vs, max_search_dist):
-        """In place: set TT_FAR on same-station P-S pairs with impossible S-P.
-
-        dt[i, j] = t_i - t_j.  Shared by the HDBSCAN TT matrix and the
-        Leiden->HDBSCAN fallback (whose matrix is built without this guard).
-        """
-        sp_max = max_search_dist * vmean * (1.0 / vs - 1.0 / vp)
-        stations = np.array([f"{p.network}.{p.station}" for p in phases])
-        is_p = np.array([p.is_p() for p in phases])
-        is_s = np.array([p.is_s() for p in phases])
-        p_then_s = (
-            (stations[:, None] == stations[None, :]) & is_p[:, None] & is_s[None, :]
-        )
-        s_minus_p = -dt
-        impossible = p_then_s & ((s_minus_p <= 0) | (s_minus_p > sp_max))
-        impossible |= impossible.T
-        tt[impossible] = TT_FAR
-        n_impossible = int(np.sum(np.triu(impossible, k=1)))
-        if n_impossible:
-            logger.debug(
-                "TT matrix: %d same-station P-S pair(s) with impossible S-P "
-                "(> %.1fs or negative) pushed apart.",
-                n_impossible,
-                sp_max,
-            )
 
     @staticmethod
     def numpy_compute_tt_matrix_vectorized(
@@ -923,9 +890,26 @@ class Clusterize(object):
         tt = np.sqrt(dt**2 + dd**2)
 
         if vp is not None and vs is not None and max_search_dist:
-            Clusterize._push_apart_impossible_sp(
-                tt, phases, dt, vmean, vp, vs, max_search_dist
+            sp_max = max_search_dist * vmean * (1.0 / vs - 1.0 / vp)
+            stations = np.array([f"{p.network}.{p.station}" for p in phases])
+            is_p = np.array([p.is_p() for p in phases])
+            is_s = np.array([p.is_s() for p in phases])
+            # [i, j]: P pick i and S pick j on the same station, S-P = t_j - t_i
+            p_then_s = (
+                (stations[:, None] == stations[None, :]) & is_p[:, None] & is_s[None, :]
             )
+            s_minus_p = -dt
+            impossible = p_then_s & ((s_minus_p <= 0) | (s_minus_p > sp_max))
+            impossible |= impossible.T
+            tt[impossible] = TT_FAR
+            n_impossible = int(np.sum(np.triu(impossible, k=1)))
+            if n_impossible:
+                logger.debug(
+                    "TT matrix: %d same-station P-S pair(s) with impossible S-P "
+                    "(> %.1fs or negative) pushed apart.",
+                    n_impossible,
+                    sp_max,
+                )
 
         return tt
 
@@ -1109,8 +1093,6 @@ class Clusterize(object):
         mega_cluster_leiden_resolution=0.1,
         leiden_hdbscan_fallback=False,      # run HDBSCAN on Leiden noise + unstable clusters
         leiden_min_stability=0.0,           # clusters below this stability are re-tried with HDBSCAN
-        fallback_sp_vp=None,                # apparent vp/vs: S-P guard on the HDBSCAN fallback TT matrix
-        fallback_sp_vs=None,
     ):
         # pseudo_tt is a square travel-time distance matrix (metric="precomputed")
 
@@ -1148,15 +1130,6 @@ class Clusterize(object):
                     phase_to_idx = {id(p): i for i, p in enumerate(phases)}
                     pool_indices = [phase_to_idx[id(p)] for p in hdbscan_pool if id(p) in phase_to_idx]
                     sub_tt = pseudo_tt[np.ix_(pool_indices, pool_indices)]
-                    if fallback_sp_vp is not None and fallback_sp_vs is not None:
-                        pool = [phases[i] for i in pool_indices]
-                        times = np.array([float(p.time) for p in pool])
-                        sub_tt = sub_tt.copy()
-                        Clusterize._push_apart_impossible_sp(
-                            sub_tt, pool, times[:, None] - times[None, :],
-                            average_velocity, fallback_sp_vp, fallback_sp_vs,
-                            max_search_dist,
-                        )
                     hdb_clusters, hdb_stab, hdb_noise = Clusterize.get_clusters(
                         hdbscan_pool, sub_tt, max_search_dist, min_cluster_size,
                         cluster_selection_method=cluster_selection_method,

@@ -559,9 +559,6 @@ class ClusterConfig:
     mega_cluster_leiden_resolution: float = 0.1
     # After Leiden clustering, run HDBSCAN on Leiden noise picks to recover missed events.
     leiden_hdbscan_fallback: bool = False
-    # Apply the same-station S-P guard (apparent_vp/vs) to the fallback HDBSCAN TT matrix
-    # (the Leiden matrix is built without it, so P and S of different events can link).
-    leiden_fallback_sp_guard: bool = False
     # Leiden clusters with stability below this threshold are dissolved into the HDBSCAN pool.
     # 0.0 = only noise goes to HDBSCAN (no unstable cluster dissolution).
     leiden_min_stability: float = 0.0

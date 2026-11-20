@@ -674,7 +674,6 @@ def get_clusterize_from_config(cfg: DBClustConfig, phases=None) -> Clusterize:
         mega_cluster_min_size=cfg.cluster.mega_cluster_min_size,
         mega_cluster_leiden_resolution=cfg.cluster.mega_cluster_leiden_resolution,
         leiden_hdbscan_fallback=cfg.cluster.leiden_hdbscan_fallback,
-        leiden_fallback_sp_guard=cfg.cluster.leiden_fallback_sp_guard,
         leiden_min_stability=cfg.cluster.leiden_min_stability,
         tt_matrix_fname=tt_matrix_fname,
         tt_matrix_save=cfg.cluster.tt_matrix_save,
