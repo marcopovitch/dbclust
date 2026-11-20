@@ -482,9 +482,13 @@ def recluster_mega_with_leiden(
     """
     import numpy as np
 
-    mega_picks = list(clusters[mega_idx])
     phase_to_idx = {id(p): i for i, p in enumerate(phases)}
-    mega_indices = [phase_to_idx[id(p)] for p in mega_picks if id(p) in phase_to_idx]
+    # Keep picks and matrix rows aligned: a pick missing from `phases` has no
+    # row in pseudo_tt, so it is set aside (returned to the noise pool) instead
+    # of being passed to Leiden with a shifted index.
+    mega_picks = [p for p in clusters[mega_idx] if id(p) in phase_to_idx]
+    dropped = [p for p in clusters[mega_idx] if id(p) not in phase_to_idx]
+    mega_indices = [phase_to_idx[id(p)] for p in mega_picks]
     sub_tt = pseudo_tt[np.ix_(mega_indices, mega_indices)]
 
     leiden_clusters, leiden_stab, leiden_noise = leiden_cluster(
@@ -506,4 +510,4 @@ def recluster_mega_with_leiden(
     new_clusters.extend(leiden_clusters)
     new_stability.extend(leiden_stab)
 
-    return new_clusters, new_stability, noise + leiden_noise
+    return new_clusters, new_stability, noise + leiden_noise + dropped
