@@ -791,6 +791,11 @@ def dbclust2pyocto(
                 {"op": "passthrough", "parent_stabilities": []}
                 for _ in range(newclust.n_clusters)
             ]
+        else:
+            # No fusion: clusters_stability still holds the 1.0 placeholders,
+            # which would read as maximum confidence downstream (P+S stability
+            # override). Inherit the parent stabilities as on the success path.
+            _inherit_parent_stability_and_ops(myclust, newclust)
         e.partial_result = newclust
         raise
 
@@ -803,10 +808,23 @@ def dbclust2pyocto(
 
     newclust.clusters = pyocto_clusters
     newclust.n_clusters = len(newclust.clusters)
+    _inherit_parent_stability_and_ops(myclust, newclust)
 
-    # Inherit HDBSCAN stability into PyOcto clusters and annotate the operation
-    # (split / merge / passthrough) by tracking which HDBSCAN parent(s) contributed
-    # picks to each PyOcto cluster.
+    # Clean up the original cluster object only after successful processing
+    for attr in ["clusters", "clusters_stability", "noise", "zones", "preloc"]:
+        if hasattr(myclust, attr):
+            delattr(myclust, attr)
+
+    return newclust
+
+
+def _inherit_parent_stability_and_ops(myclust, newclust) -> None:
+    """Set newclust.clusters_stability / clusters_pyocto_ops from the parents.
+
+    Inherit HDBSCAN/Leiden stability into each PyOcto cluster and annotate the
+    operation (split / merge / passthrough) by tracking which parent(s)
+    contributed picks to it.
+    """
     hdbscan_stabs = list(myclust.clusters_stability)
     pick_key_to_hdbscan: dict = {}
     for hi, hc in enumerate(myclust.clusters):
@@ -853,13 +871,6 @@ def dbclust2pyocto(
 
     newclust.clusters_stability = np.array(inherited_stabs, dtype=float)
     newclust.clusters_pyocto_ops = cluster_ops
-
-    # Clean up the original cluster object only after successful processing
-    for attr in ["clusters", "clusters_stability", "noise", "zones", "preloc"]:
-        if hasattr(myclust, attr):
-            delattr(myclust, attr)
-
-    return newclust
 
 
 def _apply_moveout_refusion(
