@@ -79,3 +79,17 @@ docker-compose up -d dbclust
 - The main processing pipeline follows: Data Loading → Pick Preprocessing → Station Processing → Time Window Processing → Clustering → Association (PyOcto, event_id merges) → First Pass Localization → Pick Filtering → Pick Relabeling → Second Pass Location → Third Pass Location (outlier removal) → Output Generation
 - Configuration is managed through YAML files with extensive options for parallel processing
 - The system requires specific patches for NonLinLoc and ObsPy to work correctly with the processing pipeline
+
+## Known tuning decisions (Leiden)
+
+- `leiden_fallback_sp_guard` and `leiden_moveout_dt_tol` were implemented and
+  reverted (bf761ec, f8e6e78, 2026-11-20): both measured neutral on
+  2014-07-09 and the close_in_time_not_in_space batch. Re-adding them is not
+  a regression fix.
+- The Leiden PS-boost intentionally has no upper S-P delay bound: a cap was
+  tested ("cap" mode) and degrades dense swarms — large coarse communities
+  help PyOcto.
+- `cluster_stability` mixes two scales (Leiden mean internal edge weight in
+  [0,1] vs HDBSCAN persistence, window-normalized). Neither is a probability;
+  values default to ORPHAN_STABILITY (0.0) when the parent is unknown —
+  never default to 1.0.
