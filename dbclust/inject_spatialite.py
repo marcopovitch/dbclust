@@ -115,14 +115,24 @@ SPECTROCNN_CLASS_EVENT_TYPE = {
     "NO": NOISE_EVENT_TYPE,
 }
 
-NOISE_RULES = ("api", "ge75_le1", "ge75_le2")
+TRACE_NOISE_RULES = ("api", "ge75_le1", "ge75_le2")  # decided from the trace counts alone
+# fake_silence: trace counts + silence score (see fake_reason); the rule studied on Alceste 2010-2023
+FAKE_SILENCE_RULE = "fake_silence"
+NOISE_RULES = TRACE_NOISE_RULES + (FAKE_SILENCE_RULE,)
 DEFAULT_NOISE_RULE = "ge75_le1"
+
+# fake_silence thresholds
+FAKE_SILENCE_MIN = 0.4                 # noise_silent and no_usable_trace_silent
+FAKE_MASS_MOVEMENT_SILENCE_MIN = 0.6   # mass_movement_noise
+FAKE_MASS_MOVEMENT_MAX_NON_NO = 2      # usable traces not labelled NO
+FAKE_REASONS = ("noise_silent", "no_usable_trace_silent", "mass_movement_noise")
 
 # New events columns (added by ALTER TABLE on older databases)
 SPECTROCNN_EVENT_COLUMNS = {
     "spectrocnn_run_id": "TEXT",
     "spectrocnn_class": "TEXT",
     "spectrocnn_noise_rule": "TEXT",
+    "spectrocnn_fake_reason": "TEXT",
 }
 
 SPECTROCNN_TABLES_SQL = [
@@ -2010,6 +2020,7 @@ def create_tables(cursor: sqlite3.Cursor, create_indexes: bool = False) -> None:
                 spectrocnn_run_id TEXT,
                 spectrocnn_class TEXT,
                 spectrocnn_noise_rule TEXT,
+                spectrocnn_fake_reason TEXT,
                 nb_agencies INTEGER,
                 agencies_list JSON,
                 agency_names TEXT,
@@ -3401,8 +3412,8 @@ def is_noise(n: int, k: int, rule: str) -> bool:
     Shared by the import report and the event-type application (see
     PLAN_spectrocnn_v20_injection.md section 5).
     """
-    if rule not in NOISE_RULES:
-        raise ValueError(f"unknown noise rule {rule!r}; choose one of {NOISE_RULES}")
+    if rule not in TRACE_NOISE_RULES:
+        raise ValueError(f"unknown trace noise rule {rule!r}; choose one of {TRACE_NOISE_RULES}")
     if n <= 0:
         return False
     if k == n:
@@ -3411,6 +3422,41 @@ def is_noise(n: int, k: int, rule: str) -> bool:
         return False
     max_other = {"ge75_le1": 1, "ge75_le2": 2}[rule]
     return (n - k) <= max_other and k / n >= 0.75
+
+
+def fake_reason(status, skip_reason, pred_class, n, k, n_ok, n_ok_NO, silence) -> Optional[str]:
+    """Fake-event rule `fake_silence`: the reason an event is fake, or None.
+
+    silence is the silence score of the preferred origin (fraction, weighted by station
+    activity, of the active nearby stations that did not pick the event). None/NaN: not fake.
+
+    - noise_silent: classified, >= 75 % of the traces NO and <= 1 other (ge75_le1), silence >= 0.4
+    - no_usable_trace_silent: skipped for "no usable trace", silence >= 0.4
+    - mass_movement_noise: class RS or LS, <= 2 usable traces not NO (n_ok - n_ok_NO),
+      silence >= 0.6 (v20 puts noise in RS/LS)
+    """
+    def _num(v):
+        return None if v is None or (isinstance(v, float) and math.isnan(v)) else v
+
+    silence = _num(silence)
+    if silence is None:
+        return None
+    if status == "skipped":
+        if str(skip_reason or "").startswith("no usable trace") and silence >= FAKE_SILENCE_MIN:
+            return "no_usable_trace_silent"
+        return None
+    if status != "classified":
+        return None
+    n, k = _num(n), _num(k)
+    if n is not None and k is not None and is_noise(int(n), int(k), "ge75_le1") \
+            and silence >= FAKE_SILENCE_MIN:
+        return "noise_silent"
+    n_ok, n_ok_NO = _num(n_ok), _num(n_ok_NO)
+    if pred_class in ("RS", "LS") and n_ok is not None and n_ok_NO is not None \
+            and (n_ok - n_ok_NO) <= FAKE_MASS_MOVEMENT_MAX_NON_NO \
+            and silence >= FAKE_MASS_MOVEMENT_SILENCE_MIN:
+        return "mass_movement_noise"
+    return None
 
 
 def _file_sha256(path: str) -> str:
@@ -3469,6 +3515,16 @@ def add_spectrocnn_run(
         ev = pd.read_csv(events_csv, low_memory=False)
     except Exception as e:
         raise ValueError(f"Error reading CSV file '{events_csv}': {e}") from e
+    # Merged form: one row per event with status classified / skipped (+ skip_reason)
+    sk_inline = None
+    if "status" in ev.columns:
+        bad = set(ev["status"].dropna().unique()) - {"classified", "skipped"}
+        if bad or ev["status"].isna().any():
+            raise ValueError(f"column 'status' of '{events_csv}' must be classified or skipped")
+        sk_inline = ev.loc[ev["status"] == "skipped", ["event_id"]].copy()
+        sk_inline["reason"] = (ev.loc[ev["status"] == "skipped", "skip_reason"]
+                               if "skip_reason" in ev.columns else None)
+        ev = ev[ev["status"] == "classified"].drop(columns=["status"])
     missing = [c for c in SPECTROCNN_EVENTS_REQUIRED if c not in ev.columns]
     if missing:
         raise ValueError(
@@ -3498,6 +3554,8 @@ def add_spectrocnn_run(
             raise ValueError(f"Error reading CSV file '{skipped_csv}': {e}") from e
         if "event_id" not in sk.columns:
             raise ValueError(f"CSV file '{skipped_csv}' has no event_id column")
+    if sk_inline is not None:
+        sk = sk_inline if sk is None else pd.concat([sk, sk_inline], ignore_index=True)
 
     cursor = conn.cursor()
     _ensure_spectrocnn_schema(conn)
@@ -3658,6 +3716,9 @@ def apply_spectrocnn_event_type(
     spectrocnn_* columns are always written for classified events; event_type only for
     events with no type, or typed by the old 2-class model when `overwrite_spectrocnn`.
     Agency-typed events never change type (only their SPECTROCNN JSON key / agency row).
+    With noise_rule='fake_silence' the decision uses the silence score too (see fake_reason):
+    fake events (skipped ones included) get class NO and type 'not existing', v20 NO events
+    that are not fake keep their previous type, and events.spectrocnn_fake_reason is written.
     With `dry_run` everything is rolled back and only the report is returned.
     """
     if noise_rule not in NOISE_RULES:
@@ -3668,35 +3729,68 @@ def apply_spectrocnn_event_type(
     ).fetchone():
         raise ValueError(f"spectrocnn run '{run_id}' not found (import it with --add-spectrocnn-run)")
 
+    fake_rule = noise_rule == FAKE_SILENCE_RULE
+    silence_sql = "NULL"
+    silence_join = ""
+    if fake_rule:
+        if not cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='silence_scores'"
+        ).fetchone():
+            raise ValueError("noise rule fake_silence needs the silence_scores table (--add-silence-score)")
+        # raw score of the preferred origin (the event_coordinates view rounds it to 2 decimals)
+        silence_sql = "ss.score"
+        silence_join = """LEFT JOIN origins o ON o.event_id = e.event_id AND o.preferred = 1
+                          LEFT JOIN silence_scores ss ON ss.origin_id = o.id"""
     df = pd.read_sql_query(
-        """SELECT se.event_id, se.status, se.pred_class, se.hdq50, se.hdq50mad, se.p_NO_median,
-                  se.n_traces, se.n_traces_NO,
+        f"""SELECT se.event_id, se.status, se.skip_reason, se.pred_class, se.hdq50, se.hdq50mad,
+                  se.p_NO_median, se.n_traces, se.n_traces_NO, se.n_ok, se.n_ok_NO,
                   e.event_type AS old_event_type, e.event_type_source AS old_source,
-                  e.nb_agencies
+                  e.nb_agencies, {silence_sql} AS silence
            FROM spectrocnn_events se JOIN events e ON e.event_id = se.event_id
+           {silence_join}
            WHERE se.run_id = ?""",
         conn,
         params=(run_id,),
     )
-    cls = df[df["status"] == "classified"].copy()
-    skipped = df[df["status"] == "skipped"]
+    if df["event_id"].duplicated().any():
+        raise ValueError("several preferred origins for some events: silence score ambiguous")
+
+    if fake_rule:
+        df["fake_reason"] = [
+            fake_reason(*r) for r in df[["status", "skip_reason", "pred_class", "n_traces",
+                                         "n_traces_NO", "n_ok", "n_ok_NO", "silence"]]
+            .itertuples(index=False, name=None)
+        ]
+    else:
+        df["fake_reason"] = None
+    df["fake"] = df["fake_reason"].notna()
+    df["category"] = [
+        _spectrocnn_category(t, s) for t, s in zip(df["old_event_type"], df["old_source"])
+    ]
+    # fake_silence also types the skipped events it calls fake; other skipped rows only get the run id
+    cls = df[(df["status"] == "classified") | df["fake"]].copy()
+    skipped = df[(df["status"] == "skipped") & ~df["fake"]]
 
     n = cls["n_traces"].fillna(0).astype(int)
     k = cls["n_traces_NO"].fillna(0).astype(int)
-    noise = pd.Series(
-        [is_noise(int(a), int(b), noise_rule) for a, b in zip(n, k)], index=cls.index, dtype=bool
-    )
+    if fake_rule:
+        noise = cls["fake"].astype(bool)
+    else:
+        noise = pd.Series(
+            [is_noise(int(a), int(b), noise_rule) for a, b in zip(n, k)], index=cls.index, dtype=bool
+        )
     cls["spectrocnn_class"] = cls["pred_class"].where(~noise, "NO")
     cls["turned_noise"] = noise & (cls["pred_class"] != "NO")
     cls["new_event_type"] = cls["spectrocnn_class"].map(SPECTROCNN_CLASS_EVENT_TYPE)
+    if fake_rule:
+        # v20 NO that the silence score does not confirm: no v20 type, the previous one stays
+        cls.loc[(cls["spectrocnn_class"] == "NO") & ~cls["fake"], "new_event_type"] = None
     cls["probability"] = cls["hdq50"].where(~cls["turned_noise"], cls["p_NO_median"])
     cls["certainty"] = cls["hdq50mad"].where(~cls["turned_noise"], None)
-    cls["category"] = [
-        _spectrocnn_category(t, s) for t, s in zip(cls["old_event_type"], cls["old_source"])
-    ]
-    cls["write_type"] = (cls["category"] == "null") | (
+    has_type = cls["new_event_type"].notna()
+    cls["write_type"] = has_type & ((cls["category"] == "null") | (
         (cls["category"] == "spectrocnn") & bool(overwrite_spectrocnn)
-    )
+    ))
     changed = cls[cls["write_type"] & (cls["new_event_type"] != cls["old_event_type"])]
 
     def counts(where: str = "") -> dict:
@@ -3722,18 +3816,22 @@ def apply_spectrocnn_event_type(
                    PRIMARY KEY (event_id, agency_name))"""
         )
         cursor.executemany(
-            "UPDATE events SET spectrocnn_run_id = ? WHERE event_id = ?",
+            "UPDATE events SET spectrocnn_run_id = ?, spectrocnn_fake_reason = NULL WHERE event_id = ?",
             [(run_id, e) for e in skipped["event_id"]],
         )
+        station_count = [
+            None if st == "skipped" else int(nt) for st, nt in zip(cls["status"], n)
+        ]
         cursor.executemany(
             """UPDATE events SET spectrocnn_probability = ?, spectrocnn_station_count = ?,
                       spectrocnn_certainty = ?, spectrocnn_class = ?, spectrocnn_run_id = ?,
-                      spectrocnn_noise_rule = ?
+                      spectrocnn_noise_rule = ?, spectrocnn_fake_reason = ?
                WHERE event_id = ?""",
             [
-                (_nan_none(p), int(nt), _nan_none(c), sc, run_id, noise_rule, e)
-                for e, p, nt, c, sc in zip(
-                    cls["event_id"], cls["probability"], n, cls["certainty"], cls["spectrocnn_class"]
+                (_nan_none(p), nt, _nan_none(c), sc, run_id, noise_rule, _nan_none(fr), e)
+                for e, p, nt, c, sc, fr in zip(
+                    cls["event_id"], cls["probability"], station_count, cls["certainty"],
+                    cls["spectrocnn_class"], cls["fake_reason"]
                 )
             ],
         )
@@ -3744,7 +3842,7 @@ def apply_spectrocnn_event_type(
                WHERE event_id = ?""",
             [(t, json.dumps({"SPECTROCNN": t}), e) for e, t in zip(w["event_id"], w["new_event_type"])],
         )
-        a = cls[cls["category"] == "agency"]
+        a = cls[(cls["category"] == "agency") & has_type]
         cursor.executemany(
             """UPDATE events SET event_type_agencies_json = CASE
                       WHEN json_valid(event_type_agencies_json)
@@ -3753,7 +3851,7 @@ def apply_spectrocnn_event_type(
                WHERE event_id = ?""",
             [(t, t, e) for e, t in zip(a["event_id"], a["new_event_type"])],
         )
-        up = cls[cls["write_type"] | (cls["category"] == "agency")]
+        up = cls[cls["write_type"] | ((cls["category"] == "agency") & has_type)]
         cursor.executemany(
             """INSERT INTO event_type_agencies (event_id, agency_name, event_type)
                VALUES (?, 'SPECTROCNN', ?)
@@ -3786,7 +3884,7 @@ def apply_spectrocnn_event_type(
     if report_csv:
         rep = changed[
             ["event_id", "old_event_type", "old_source", "new_event_type", "pred_class",
-             "spectrocnn_class", "n_traces", "n_traces_NO", "nb_agencies"]
+             "spectrocnn_class", "fake_reason", "n_traces", "n_traces_NO", "nb_agencies"]
         ].copy()
         for c in ("n_traces", "n_traces_NO", "nb_agencies"):
             rep[c] = rep[c].astype("Int64")
@@ -3805,6 +3903,14 @@ def apply_spectrocnn_event_type(
         "turned_noise_by_nb_agencies": noise_by_agencies,
         "class_counts": cls["spectrocnn_class"].value_counts().to_dict(),
     }
+    if fake_rule:
+        fk = df[df["fake"]]
+        nbf = fk["nb_agencies"].fillna(0)
+        result["fake_by_reason"] = fk["fake_reason"].value_counts().to_dict()
+        result["fake_by_nb_agencies"] = {
+            "0": int((nbf == 0).sum()), "1": int((nbf == 1).sum()), ">=2": int((nbf >= 2).sum()),
+        }
+        result["silence_missing"] = int(df["silence"].isna().sum())
     print(
         f"  spectrocnn event_type ({'DRY RUN, nothing written' if dry_run else 'committed'}), "
         f"run '{run_id}', rule {noise_rule}:"
@@ -3812,6 +3918,9 @@ def apply_spectrocnn_event_type(
     print(f"    classified {len(cls)}, skipped {len(skipped)}, category {before_cat}")
     print(f"    event_type changes: {len(changed)}; class counts {result['class_counts']}")
     print(f"    turned 'not existing' by nb_agencies: {noise_by_agencies}")
+    if fake_rule:
+        print(f"    fake by reason: {result['fake_by_reason']}; by nb_agencies (agency type kept): "
+              f"{result['fake_by_nb_agencies']}; events without silence score: {result['silence_missing']}")
     for (old, new), c in sorted(crosstab.items(), key=lambda x: -x[1]):
         print(f"      {old} -> {new}: {c}")
     return result
@@ -4976,7 +5085,11 @@ def parse_arguments() -> argparse.Namespace:
     )
     enhancement_group.add_argument(
         "--noise-rule", choices=list(NOISE_RULES), default=DEFAULT_NOISE_RULE,
-        help="With --apply-spectrocnn-event-type: noise rule (default %(default)s).",
+        help="With --apply-spectrocnn-event-type: noise rule (default %(default)s). "
+        "fake_silence combines v20 with the silence score: noise_silent (ge75_le1 and silence "
+        ">= 0.4), no_usable_trace_silent (skipped, silence >= 0.4), mass_movement_noise (RS/LS, "
+        "<= 2 non-NO traces, silence >= 0.6); fake events become 'not existing', v20 NO events "
+        "it does not confirm keep their type; reason in events.spectrocnn_fake_reason.",
     )
     enhancement_group.add_argument(
         "--keep-spectrocnn-types", action="store_true",
