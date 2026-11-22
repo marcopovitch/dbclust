@@ -31,6 +31,7 @@ from dbclust.clusterize import get_picks_from_event
 from dbclust.clusterize import merge_cluster_with_common_phases
 from dbclust.config import DBClustConfig
 from dbclust.db import duckdb_init
+from dbclust.dbclust2pyocto import ORPHAN_STABILITY
 from dbclust.dbclust2pyocto import adjust_associator_tolerance
 from dbclust.inject_spatialite import (
     create_schema,
@@ -458,9 +459,27 @@ def find_cluster_phases_for_event(event, clusters: List[List]) -> List:
     Returns all phases from the best-matching cluster (not just the arrivals),
     so that picks discarded by NLL are also carried forward.
     """
+    idx = find_cluster_index_for_event(event, clusters)
+    return list(clusters[idx]) if idx >= 0 else []
+
+
+def deferred_source_stability(stabilities: List[float], idx: int) -> float:
+    """Stability carried by a deferred cluster: its source cluster's, else ORPHAN_STABILITY.
+
+    A deferred cluster must not get a default stability of 1.0: the PyOcto
+    clusters later split from it inherit that value and silently bypass the
+    P+S stability override.
+    """
+    if 0 <= idx < len(stabilities):
+        return float(stabilities[idx])
+    return ORPHAN_STABILITY
+
+
+def find_cluster_index_for_event(event, clusters: List[List]) -> int:
+    """Index of the cluster sharing the most NLL-used arrivals with event, or -1."""
     origin = event.preferred_origin()
     if origin is None:
-        return []
+        return -1
 
     # Build a set of (station, time) from arrivals that were used by NLL
     pick_by_id = {p.resource_id: p for p in event.picks}
@@ -472,12 +491,12 @@ def find_cluster_phases_for_event(event, clusters: List[List]) -> List:
                 anchor_keys.add((pick.waveform_id["station_code"], pick.time.datetime))
 
     if not anchor_keys:
-        return []
+        return -1
 
     # Find the cluster with the most matching phases
-    best_cluster: List = []
+    best_idx = -1
     best_count = 0
-    for cluster in clusters:
+    for idx, cluster in enumerate(clusters):
         if not cluster:
             continue
         count = sum(
@@ -486,12 +505,9 @@ def find_cluster_phases_for_event(event, clusters: List[List]) -> List:
         )
         if count > best_count:
             best_count = count
-            best_cluster = cluster
+            best_idx = idx
 
-    if best_count == 0:
-        return []
-
-    return list(best_cluster)
+    return best_idx
 
 
 def nllloc_kwargs_from_config(cfg: DBClustConfig) -> dict:
@@ -818,7 +834,10 @@ def dbclust(
         last_saved_event_count = 0
         picks_to_remove = []
         deferred_phases_next_round: List[List[Phase]] = []  # one sub-list per deferred event
+        deferred_stabilities_next_round: List[float] = []  # stability of each deferred event's source cluster
         deferred_phases_keys: set = set()  # (station, time, phase) — global dedup across all deferred events
+        clusters_for_deferred_search: List[List[Phase]] = []
+        stabilities_for_deferred_search: List[float] = []
         # Reserve S-pool (opt-in): rolling window-level list. Accepted
         # candidates are consumed in place by NllLoc (single use per
         # window); entries older than the previous window are pruned below.
@@ -1200,12 +1219,16 @@ def dbclust(
                     f" cluster phases ({len(deferred_phases_next_round)} event(s))"
                     f" into myclust (partition #{i}) for enrichment."
                 )
-                for event_cluster in deferred_phases_next_round:
+                for event_cluster, stab in zip(
+                    deferred_phases_next_round, deferred_stabilities_next_round
+                ):
                     myclust.absorb_deferred_cluster(
                         event_cluster,
                         overlap_seconds=cfg.time.overlap_window,
+                        stability=stab,
                     )
                 deferred_phases_next_round = []
+                deferred_stabilities_next_round = []
                 deferred_phases_keys = set()
 
             previous_myclust, myclust, _ = (
@@ -1308,6 +1331,7 @@ def dbclust(
             # Snapshot after PyOcto (or before if disabled) — per-event clusters used
             # by find_cluster_phases_for_event to match ***D events to their exact cluster.
             clusters_for_deferred_search = list(previous_myclust.clusters)
+            stabilities_for_deferred_search = list(previous_myclust.clusters_stability)
 
             if cfg.pyocto.enable and cfg.pyocto.current_model:
                 try:
@@ -1380,6 +1404,7 @@ def dbclust(
                         previous_myclust = result
                         # Update snapshot: PyOcto has now split mega-clusters into per-event clusters.
                         clusters_for_deferred_search = list(previous_myclust.clusters)
+                        stabilities_for_deferred_search = list(previous_myclust.clusters_stability)
 
             # Process previous_myclust and wait next round to process myclust
             with MyTemporaryDirectory(
@@ -1513,8 +1538,11 @@ def dbclust(
                             f"Found event in overlapped zone to be (D)eleted ({event.resource_id.id})"
                         )
 
-                        cluster_phases = find_cluster_phases_for_event(
+                        src_idx = find_cluster_index_for_event(
                             event, clusters_for_deferred_search
+                        )
+                        cluster_phases = (
+                            list(clusters_for_deferred_search[src_idx]) if src_idx >= 0 else []
                         )
                         if cluster_phases:
                             event_cluster: List[Phase] = []
@@ -1527,6 +1555,11 @@ def dbclust(
                                     added += 1
                             if event_cluster:
                                 deferred_phases_next_round.append(event_cluster)
+                                deferred_stabilities_next_round.append(
+                                    deferred_source_stability(
+                                        stabilities_for_deferred_search, src_idx
+                                    )
+                                )
                             logger.info(
                                 f"[{job_index}] Deferred {added} cluster phases from ***D event for next window re-clustering."
                             )

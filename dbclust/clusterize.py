@@ -641,6 +641,8 @@ class Clusterize(object):
         self,
         deferred_phases: list,
         overlap_seconds: float = 0.0,
+        *,
+        stability: float,
     ):
         """Insert a pre-formed deferred cluster and enrich it with nearby picks.
 
@@ -648,6 +650,9 @@ class Clusterize(object):
         ----------
         deferred_phases : list[Phase]
             Phases from the pre-formed cluster to inject.
+        stability : float
+            Stability of the cluster the deferred event came from (previous
+            window), so the PyOcto clusters split from it inherit a real value.
         overlap_seconds : float
             Half-width of the temporal enrichment window in seconds.  Only picks
             whose time falls within [t_min - overlap, t_max + overlap] of the
@@ -685,12 +690,12 @@ class Clusterize(object):
         self.clusters_stability = np.concatenate(
             [
                 np.atleast_1d(np.array(self.clusters_stability, dtype=float)),
-                np.array([1.0], dtype=float),
+                np.array([stability], dtype=float),
             ]
         )
         logger.info(
             f"[deferred] Inserted pre-formed cluster #{cluster_idx}"
-            f" with {len(new_cluster)} phases"
+            f" with {len(new_cluster)} phases, stability={stability:.3f}"
             f" (extracted {n_extracted} picks from existing clusters)."
         )
 
