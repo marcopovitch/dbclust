@@ -37,6 +37,7 @@ from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import as_completed
 from datetime import datetime
+from datetime import timezone
 from io import BytesIO
 from typing import Dict
 from typing import List
@@ -93,6 +94,120 @@ NON_STANDARD_EVENT_TYPES = [
     "duplicate",
 ]
 
+# event_type written by --add-discrimination for an event spectrocnn calls NO (noise, no event).
+# QuakeML standard type; the event_coordinates view leaves "not existing" events out.
+NOISE_EVENT_TYPE = "not existing"
+
+# -----------------------------------------------------------------------------
+# spectrocnn 6-class (v20) classification: schema, noise rules, class mapping
+# (see PLAN_spectrocnn_v20_injection.md)
+# -----------------------------------------------------------------------------
+
+SPECTROCNN_CLASSES = ("EQ", "QB", "XP", "RS", "LS", "NO")
+
+# class -> QuakeML event_type (NO -> NOISE_EVENT_TYPE)
+SPECTROCNN_CLASS_EVENT_TYPE = {
+    "EQ": "earthquake",
+    "QB": "quarry blast",
+    "XP": "explosion",
+    "RS": "rockslide",
+    "LS": "landslide",
+    "NO": NOISE_EVENT_TYPE,
+}
+
+NOISE_RULES = ("api", "ge75_le1", "ge75_le2")
+DEFAULT_NOISE_RULE = "ge75_le1"
+
+# New events columns (added by ALTER TABLE on older databases)
+SPECTROCNN_EVENT_COLUMNS = {
+    "spectrocnn_run_id": "TEXT",
+    "spectrocnn_class": "TEXT",
+    "spectrocnn_noise_rule": "TEXT",
+}
+
+SPECTROCNN_TABLES_SQL = [
+    """
+    CREATE TABLE IF NOT EXISTS spectrocnn_runs (
+        run_id         TEXT PRIMARY KEY,
+        model          TEXT NOT NULL,
+        weights        TEXT NOT NULL,
+        noise_bias     DOUBLE,
+        spectrogram_standard TEXT,
+        events_csv     TEXT, events_sha256 TEXT,
+        traces_csv     TEXT, traces_sha256 TEXT,
+        n_events INTEGER, n_skipped INTEGER, n_traces INTEGER,
+        imported_at    TEXT NOT NULL,
+        notes          TEXT
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS spectrocnn_events (
+        run_id   TEXT NOT NULL REFERENCES spectrocnn_runs(run_id) ON DELETE CASCADE,
+        event_id TEXT NOT NULL REFERENCES events(event_id) ON DELETE CASCADE,
+        status   TEXT NOT NULL,
+        skip_reason TEXT,
+        pred_class TEXT,
+        p_EQ DOUBLE, p_QB DOUBLE, p_XP DOUBLE, p_RS DOUBLE, p_LS DOUBLE, p_NO DOUBLE,
+        hdq50 DOUBLE, hdq50mad DOUBLE,
+        n_traces INTEGER, n_traces_agree INTEGER, n_traces_NO INTEGER,
+        frac_NO DOUBLE, p_NO_mean DOUBLE, p_NO_median DOUBLE,
+        n_ok INTEGER, n_ok_NO INTEGER,
+        dist_min_km DOUBLE, nearest_label TEXT, nearest3_NO INTEGER,
+        n_excluded INTEGER, n_stations_data INTEGER, n_picked_stations INTEGER,
+        n_picked_no_data INTEGER,
+        n_lowcov INTEGER, n_flat INTEGER,
+        PRIMARY KEY (run_id, event_id)
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_spectrocnn_events_event ON spectrocnn_events(event_id);",
+    "CREATE INDEX IF NOT EXISTS idx_spectrocnn_events_class ON spectrocnn_events(run_id, pred_class);",
+    """
+    CREATE TABLE IF NOT EXISTS spectrocnn_traces (
+        run_id   TEXT NOT NULL REFERENCES spectrocnn_runs(run_id) ON DELETE CASCADE,
+        event_id TEXT NOT NULL,
+        trace_id TEXT NOT NULL,
+        network TEXT, station TEXT, location TEXT, band TEXT,
+        status TEXT NOT NULL, excluded_reason TEXT, predicted_label TEXT,
+        p_EQ DOUBLE, p_QB DOUBLE, p_XP DOUBLE, p_RS DOUBLE, p_LS DOUBLE, p_NO DOUBLE,
+        distance_km DOUBLE, snr_z DOUBLE, snr_n DOUBLE, snr_e DOUBLE, filled_components TEXT,
+        has_pick INTEGER, pick_phase TEXT, pick_time TEXT,
+        coverage DOUBLE, start_delay_s DOUBLE, n_segments INTEGER, flat_frac DOUBLE,
+        zero_frac DOUBLE, coverage_model DOUBLE, flat_frac_model DOUBLE,
+        PRIMARY KEY (run_id, event_id, trace_id)
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_spectrocnn_traces_event ON spectrocnn_traces(event_id);",
+    "CREATE INDEX IF NOT EXISTS idx_spectrocnn_traces_station ON spectrocnn_traces(network, station);",
+]
+
+# CSV contract (events file): required / optional columns
+SPECTROCNN_EVENTS_REQUIRED = [
+    "event_id", "pred_class",
+    "p_EQ", "p_QB", "p_XP", "p_RS", "p_LS", "p_NO",
+    "hdq50", "hdq50mad", "proba_count", "n_traces_agree", "n_traces_NO",
+    "model", "weights", "noise_bias",
+]
+SPECTROCNN_EVENTS_OPTIONAL = [
+    "frac_NO", "p_NO_mean", "p_NO_median", "n_ok", "n_ok_NO",
+    "dist_min_km", "nearest_label", "nearest3_NO", "n_excluded",
+    "n_stations_data", "n_picked_stations", "n_picked_no_data", "n_lowcov", "n_flat",
+]
+# spectrocnn_events columns filled from the events CSV (n_traces comes from proba_count)
+SPECTROCNN_EVENTS_DB_COLUMNS = (
+    ["pred_class", "p_EQ", "p_QB", "p_XP", "p_RS", "p_LS", "p_NO", "hdq50", "hdq50mad",
+     "n_traces", "n_traces_agree", "n_traces_NO"]
+    + SPECTROCNN_EVENTS_OPTIONAL
+)
+SPECTROCNN_TRACES_REQUIRED = ["event_id", "trace_id", "status"]
+SPECTROCNN_TRACES_DB_COLUMNS = [
+    "network", "station", "location", "band", "status", "excluded_reason", "predicted_label",
+    "p_EQ", "p_QB", "p_XP", "p_RS", "p_LS", "p_NO",
+    "distance_km", "snr_z", "snr_n", "snr_e", "filled_components",
+    "has_pick", "pick_phase", "pick_time",
+    "coverage", "start_delay_s", "n_segments", "flat_frac", "zero_frac",
+    "coverage_model", "flat_frac_model",
+]
+
 # =============================================================================
 # SQL VIEW DEFINITIONS
 # =============================================================================
@@ -140,6 +255,8 @@ EVENT_COORDINATES_VIEW = """
         e.spectrocnn_probability,
         e.spectrocnn_station_count,
         e.spectrocnn_certainty,
+        e.spectrocnn_class,
+        e.spectrocnn_run_id,
         o.quality, o.quality_factor,
         o.gt5_status, o.delta_U, o.num_stations_10km, o.num_stations_30km, o.num_stations_150km,
         o.cpq, o.gallacher_gt5_status,
@@ -1890,6 +2007,9 @@ def create_tables(cursor: sqlite3.Cursor, create_indexes: bool = False) -> None:
                 spectrocnn_probability DOUBLE,
                 spectrocnn_station_count INTEGER,
                 spectrocnn_certainty DOUBLE,
+                spectrocnn_run_id TEXT,
+                spectrocnn_class TEXT,
+                spectrocnn_noise_rule TEXT,
                 nb_agencies INTEGER,
                 agencies_list JSON,
                 agency_names TEXT,
@@ -2056,7 +2176,7 @@ def create_tables(cursor: sqlite3.Cursor, create_indexes: bool = False) -> None:
                 exclude_stations TEXT
             );
             """,
-        ]
+        ] + SPECTROCNN_TABLES_SQL
 
         for sql in tables_sql:
             cursor.execute(sql)
@@ -2858,6 +2978,19 @@ def add_discrimination_info(conn: sqlite3.Connection, csv_file: str) -> None:
         raw = df["EqProbaPred hdq50"]
         df["_probability"] = raw.where(raw > 0.5, 1 - raw)
 
+        # 6-class spectrocnn CSV (scripts/classify_cached_events.py): an event the model calls
+        # NO (noise / no event) has no predhdq50 (that column is 0/1 for EQ/QB only), so it
+        # would be written as "unknown". With a pred_class column it gets NOISE_EVENT_TYPE and
+        # the probability of the NO class (hdq50) instead.
+        if "pred_class" in df.columns:
+            is_noise = df["pred_class"] == "NO"
+            df.loc[is_noise, "_event_type"] = NOISE_EVENT_TYPE
+            if "hdq50" in df.columns:
+                df.loc[is_noise, "_probability"] = df.loc[is_noise, "hdq50"]
+            df["_agencies_json"] = df["_event_type"].apply(
+                lambda et: _json.dumps({"SPECTROCNN": et})
+            )
+
         updates = list(zip(
             df["_event_type"],
             df["_agencies_json"],
@@ -3262,6 +3395,428 @@ def add_silence_score(
         logger.warning(f"silence_scores holds {n_fp} distinct cache_fingerprint values")
 
 
+def is_noise(n: int, k: int, rule: str) -> bool:
+    """Noise decision from n classified traces, k of them labelled NO.
+
+    Shared by the import report and the event-type application (see
+    PLAN_spectrocnn_v20_injection.md section 5).
+    """
+    if rule not in NOISE_RULES:
+        raise ValueError(f"unknown noise rule {rule!r}; choose one of {NOISE_RULES}")
+    if n <= 0:
+        return False
+    if k == n:
+        return True  # every trace NO: noise under every rule
+    if rule == "api":
+        return False
+    max_other = {"ge75_le1": 1, "ge75_le2": 2}[rule]
+    return (n - k) <= max_other and k / n >= 0.75
+
+
+def _file_sha256(path: str) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _spectrocnn_default_paths(events_csv: str, traces_csv, skipped_csv):
+    base = events_csv[:-4] if events_csv.endswith(".csv") else events_csv
+    if base.endswith(".events"):
+        base = base[: -len(".events")]
+    return traces_csv or f"{base}.traces.csv", skipped_csv or f"{base}.skipped.csv"
+
+
+def _to_sql_objects(df: pd.DataFrame) -> pd.DataFrame:
+    """object dtype with None instead of NaN, so that SQLite stores NULL."""
+    out = df.astype(object)
+    return out.where(pd.notna(out), None)
+
+
+def _flag_to_int(series: pd.Series) -> pd.Series:
+    mapped = series.map(
+        {True: 1, False: 0, "True": 1, "False": 0, "true": 1, "false": 0, 1: 1, 0: 0, 1.0: 1, 0.0: 0}
+    )
+    return mapped
+
+
+def add_spectrocnn_run(
+    conn: sqlite3.Connection,
+    events_csv: str,
+    run_id: str,
+    spectrogram_standard: Optional[str] = None,
+    traces_csv: Optional[str] = None,
+    skipped_csv: Optional[str] = None,
+    replace: bool = False,
+    notes: Optional[str] = None,
+    import_traces: bool = True,
+) -> dict:
+    """Step A: import a spectrocnn 6-class run. Does not touch events.event_type.
+
+    Writes spectrocnn_runs (1 row), spectrocnn_events (classified + skipped events
+    present in `events`) and spectrocnn_traces. Everything is one transaction.
+
+    Raises:
+        ValueError: unreadable CSV, missing required column, model/weights/noise_bias
+            not unique in the file, or `run_id` already present without `replace`.
+    """
+    traces_csv, skipped_csv = _spectrocnn_default_paths(events_csv, traces_csv, skipped_csv)
+
+    try:
+        ev = pd.read_csv(events_csv, low_memory=False)
+    except Exception as e:
+        raise ValueError(f"Error reading CSV file '{events_csv}': {e}") from e
+    missing = [c for c in SPECTROCNN_EVENTS_REQUIRED if c not in ev.columns]
+    if missing:
+        raise ValueError(
+            f"CSV file '{events_csv}' is missing required columns: {', '.join(missing)}"
+        )
+    prov = {}
+    for c in ("model", "weights", "noise_bias"):
+        vals = ev[c].dropna().unique()
+        if len(vals) != 1:
+            raise ValueError(
+                f"column '{c}' of '{events_csv}' must hold a single value, found {len(vals)}"
+            )
+        prov[c] = vals[0].item() if hasattr(vals[0], "item") else vals[0]
+    for c in SPECTROCNN_EVENTS_OPTIONAL:
+        if c not in ev.columns:
+            ev[c] = None
+    ev["n_traces"] = ev["proba_count"]
+
+    have_traces = bool(import_traces and traces_csv and os.path.exists(traces_csv))
+    if import_traces and not have_traces:
+        logger.warning(f"No traces file ({traces_csv}): traces not imported")
+    sk = None
+    if skipped_csv and os.path.exists(skipped_csv):
+        try:
+            sk = pd.read_csv(skipped_csv)
+        except Exception as e:
+            raise ValueError(f"Error reading CSV file '{skipped_csv}': {e}") from e
+        if "event_id" not in sk.columns:
+            raise ValueError(f"CSV file '{skipped_csv}' has no event_id column")
+
+    cursor = conn.cursor()
+    _ensure_spectrocnn_schema(conn)
+    exists = cursor.execute(
+        "SELECT 1 FROM spectrocnn_runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if exists and not replace:
+        raise ValueError(
+            f"spectrocnn run '{run_id}' already exists; use --replace-spectrocnn-run to replace it"
+        )
+
+    known = {r[0] for r in cursor.execute("SELECT event_id FROM events")}
+    in_db = ev["event_id"].isin(known)
+    unknown = ev.loc[~in_db, "event_id"].tolist()
+    ev = ev[in_db]
+    if sk is not None:
+        sk = sk[sk["event_id"].isin(known) & ~sk["event_id"].isin(set(ev["event_id"]))]
+        sk = sk.drop_duplicates("event_id")
+    if unknown:
+        logger.warning(
+            f"{len(unknown)} classified event_id not in the database (first 5: {unknown[:5]})"
+        )
+
+    ev_rows = _to_sql_objects(ev[["event_id"] + SPECTROCNN_EVENTS_DB_COLUMNS])
+    event_ins_cols = ["run_id", "event_id", "status"] + SPECTROCNN_EVENTS_DB_COLUMNS
+    rows_ev = [
+        (run_id, r[0], "classified") + tuple(r[1:])
+        for r in ev_rows.itertuples(index=False, name=None)
+    ]
+    rows_sk = []
+    if sk is not None and len(sk):
+        reason = sk["reason"] if "reason" in sk.columns else pd.Series([None] * len(sk))
+        rows_sk = [
+            (run_id, e, "skipped", None if pd.isna(rs) else rs)
+            for e, rs in zip(sk["event_id"], reason)
+        ]
+
+    n_traces = 0
+    try:
+        cursor.execute("BEGIN TRANSACTION")
+        if exists and replace:
+            for t in ("spectrocnn_traces", "spectrocnn_events", "spectrocnn_runs"):
+                cursor.execute(f"DELETE FROM {t} WHERE run_id = ?", (run_id,))
+        cursor.execute(
+            """INSERT INTO spectrocnn_runs
+               (run_id, model, weights, noise_bias, spectrogram_standard, events_csv,
+                events_sha256, traces_csv, traces_sha256, n_events, n_skipped, n_traces,
+                imported_at, notes)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                run_id, str(prov["model"]), str(prov["weights"]), float(prov["noise_bias"]),
+                spectrogram_standard, os.path.abspath(events_csv), _file_sha256(events_csv),
+                os.path.abspath(traces_csv) if have_traces else None,
+                _file_sha256(traces_csv) if have_traces else None,
+                len(rows_ev), len(rows_sk), 0,
+                datetime.now(timezone.utc).isoformat(), notes,
+            ),
+        )
+        cursor.executemany(
+            f"INSERT INTO spectrocnn_events ({', '.join(event_ins_cols)}) "
+            f"VALUES ({', '.join('?' * len(event_ins_cols))})",
+            rows_ev,
+        )
+        cursor.executemany(
+            "INSERT INTO spectrocnn_events (run_id, event_id, status, skip_reason) VALUES (?,?,?,?)",
+            rows_sk,
+        )
+        if have_traces:
+            tr_cols = ["run_id", "event_id", "trace_id"] + SPECTROCNN_TRACES_DB_COLUMNS
+            sql = (
+                f"INSERT OR REPLACE INTO spectrocnn_traces ({', '.join(tr_cols)}) "
+                f"VALUES ({', '.join('?' * len(tr_cols))})"
+            )
+            for chunk in pd.read_csv(traces_csv, chunksize=200_000, low_memory=False):
+                miss = [c for c in SPECTROCNN_TRACES_REQUIRED if c not in chunk.columns]
+                if miss:
+                    raise ValueError(
+                        f"CSV file '{traces_csv}' is missing required columns: {', '.join(miss)}"
+                    )
+                chunk = chunk[chunk["event_id"].isin(known)].copy()
+                if chunk.empty:
+                    continue
+                parts = chunk["trace_id"].astype(str).str.split(".", n=3, expand=True)
+                for i, c in enumerate(["network", "station", "location", "band"]):
+                    if c not in chunk.columns:
+                        chunk[c] = parts[i] if i in parts.columns else None
+                for c in SPECTROCNN_TRACES_DB_COLUMNS:
+                    if c not in chunk.columns:
+                        chunk[c] = None
+                chunk["has_pick"] = _flag_to_int(chunk["has_pick"])
+                data = _to_sql_objects(chunk[["event_id", "trace_id"] + SPECTROCNN_TRACES_DB_COLUMNS])
+                cursor.executemany(
+                    sql,
+                    [(run_id,) + tuple(r) for r in data.itertuples(index=False, name=None)],
+                )
+                n_traces += len(data)
+            cursor.execute(
+                "UPDATE spectrocnn_runs SET n_traces = ? WHERE run_id = ?", (n_traces, run_id)
+            )
+        conn.commit()
+    except Exception as e:
+        logger.error(f"Error in add_spectrocnn_run: {e}")
+        try:
+            conn.rollback()
+        except Exception as rollback_error:
+            logger.error(f"Error during rollback: {rollback_error}")
+        raise
+
+    stats = {
+        "events": len(rows_ev),
+        "skipped": len(rows_sk),
+        "traces": n_traces,
+        "unknown_event_ids": len(unknown),
+    }
+    msg = (
+        f"spectrocnn run '{run_id}': {stats['events']} events, {stats['skipped']} skipped, "
+        f"{stats['traces']} traces imported, {stats['unknown_event_ids']} unknown event_id"
+        + (" (run replaced)" if exists else "")
+    )
+    logger.info(msg)
+    print(f"  {msg}")
+    return stats
+
+
+def _ensure_spectrocnn_schema(conn: sqlite3.Connection) -> None:
+    """Create the spectrocnn tables and add the events columns (idempotent)."""
+    cursor = conn.cursor()
+    for sql in SPECTROCNN_TABLES_SQL:
+        cursor.execute(sql)
+    if cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'"
+    ).fetchone():
+        for col, coltype in SPECTROCNN_EVENT_COLUMNS.items():
+            _ensure_column(cursor, "events", col, coltype)
+    conn.commit()
+
+
+def _spectrocnn_category(event_type, source) -> str:
+    """'null' (no type yet) | 'spectrocnn' (old 2-class model) | 'agency'."""
+    if event_type is None or (isinstance(event_type, float) and math.isnan(event_type)):
+        return "null"
+    if source == "spectrocnn":
+        return "spectrocnn"
+    return "agency"
+
+
+def apply_spectrocnn_event_type(
+    conn: sqlite3.Connection,
+    run_id: str,
+    noise_rule: str = DEFAULT_NOISE_RULE,
+    overwrite_spectrocnn: bool = True,
+    dry_run: bool = True,
+    report_csv: Optional[str] = None,
+) -> dict:
+    """Step B: write the v20 classification into events (re-runnable, dry run by default).
+
+    Rules per event (only events of `run_id`): see PLAN_spectrocnn_v20_injection.md 6.2.
+    spectrocnn_* columns are always written for classified events; event_type only for
+    events with no type, or typed by the old 2-class model when `overwrite_spectrocnn`.
+    Agency-typed events never change type (only their SPECTROCNN JSON key / agency row).
+    With `dry_run` everything is rolled back and only the report is returned.
+    """
+    if noise_rule not in NOISE_RULES:
+        raise ValueError(f"unknown noise rule {noise_rule!r}; choose one of {NOISE_RULES}")
+    cursor = conn.cursor()
+    if not cursor.execute(
+        "SELECT 1 FROM spectrocnn_runs WHERE run_id = ?", (run_id,)
+    ).fetchone():
+        raise ValueError(f"spectrocnn run '{run_id}' not found (import it with --add-spectrocnn-run)")
+
+    df = pd.read_sql_query(
+        """SELECT se.event_id, se.status, se.pred_class, se.hdq50, se.hdq50mad, se.p_NO_median,
+                  se.n_traces, se.n_traces_NO,
+                  e.event_type AS old_event_type, e.event_type_source AS old_source,
+                  e.nb_agencies
+           FROM spectrocnn_events se JOIN events e ON e.event_id = se.event_id
+           WHERE se.run_id = ?""",
+        conn,
+        params=(run_id,),
+    )
+    cls = df[df["status"] == "classified"].copy()
+    skipped = df[df["status"] == "skipped"]
+
+    n = cls["n_traces"].fillna(0).astype(int)
+    k = cls["n_traces_NO"].fillna(0).astype(int)
+    noise = pd.Series(
+        [is_noise(int(a), int(b), noise_rule) for a, b in zip(n, k)], index=cls.index, dtype=bool
+    )
+    cls["spectrocnn_class"] = cls["pred_class"].where(~noise, "NO")
+    cls["turned_noise"] = noise & (cls["pred_class"] != "NO")
+    cls["new_event_type"] = cls["spectrocnn_class"].map(SPECTROCNN_CLASS_EVENT_TYPE)
+    cls["probability"] = cls["hdq50"].where(~cls["turned_noise"], cls["p_NO_median"])
+    cls["certainty"] = cls["hdq50mad"].where(~cls["turned_noise"], None)
+    cls["category"] = [
+        _spectrocnn_category(t, s) for t, s in zip(cls["old_event_type"], cls["old_source"])
+    ]
+    cls["write_type"] = (cls["category"] == "null") | (
+        (cls["category"] == "spectrocnn") & bool(overwrite_spectrocnn)
+    )
+    changed = cls[cls["write_type"] & (cls["new_event_type"] != cls["old_event_type"])]
+
+    def counts(where: str = "") -> dict:
+        return {
+            (r[0] or "NULL"): r[1]
+            for r in cursor.execute(
+                f"SELECT event_type, COUNT(*) FROM events {where} GROUP BY event_type"
+            )
+        }
+
+    before = counts()
+    before_cat = cls["category"].value_counts().to_dict()
+
+    def _nan_none(v):
+        return None if v is None or (isinstance(v, float) and math.isnan(v)) else v
+
+    try:
+        cursor.execute("BEGIN TRANSACTION")
+        cursor.execute(
+            """CREATE TABLE IF NOT EXISTS event_type_agencies (
+                   event_id TEXT REFERENCES events(event_id) ON DELETE CASCADE,
+                   agency_name TEXT NOT NULL, event_type TEXT NOT NULL,
+                   PRIMARY KEY (event_id, agency_name))"""
+        )
+        cursor.executemany(
+            "UPDATE events SET spectrocnn_run_id = ? WHERE event_id = ?",
+            [(run_id, e) for e in skipped["event_id"]],
+        )
+        cursor.executemany(
+            """UPDATE events SET spectrocnn_probability = ?, spectrocnn_station_count = ?,
+                      spectrocnn_certainty = ?, spectrocnn_class = ?, spectrocnn_run_id = ?,
+                      spectrocnn_noise_rule = ?
+               WHERE event_id = ?""",
+            [
+                (_nan_none(p), int(nt), _nan_none(c), sc, run_id, noise_rule, e)
+                for e, p, nt, c, sc in zip(
+                    cls["event_id"], cls["probability"], n, cls["certainty"], cls["spectrocnn_class"]
+                )
+            ],
+        )
+        w = cls[cls["write_type"]]
+        cursor.executemany(
+            """UPDATE events SET event_type = ?, event_type_source = 'spectrocnn',
+                      event_type_agencies_json = ?
+               WHERE event_id = ?""",
+            [(t, json.dumps({"SPECTROCNN": t}), e) for e, t in zip(w["event_id"], w["new_event_type"])],
+        )
+        a = cls[cls["category"] == "agency"]
+        cursor.executemany(
+            """UPDATE events SET event_type_agencies_json = CASE
+                      WHEN json_valid(event_type_agencies_json)
+                      THEN json_set(event_type_agencies_json, '$.SPECTROCNN', ?)
+                      ELSE json_object('SPECTROCNN', ?) END
+               WHERE event_id = ?""",
+            [(t, t, e) for e, t in zip(a["event_id"], a["new_event_type"])],
+        )
+        up = cls[cls["write_type"] | (cls["category"] == "agency")]
+        cursor.executemany(
+            """INSERT INTO event_type_agencies (event_id, agency_name, event_type)
+               VALUES (?, 'SPECTROCNN', ?)
+               ON CONFLICT(event_id, agency_name) DO UPDATE SET event_type = excluded.event_type""",
+            list(zip(up["event_id"], up["new_event_type"])),
+        )
+        after = counts()
+        if dry_run:
+            conn.rollback()
+        else:
+            conn.commit()
+    except Exception as e:
+        logger.error(f"Error in apply_spectrocnn_event_type: {e}")
+        try:
+            conn.rollback()
+        except Exception as rollback_error:
+            logger.error(f"Error during rollback: {rollback_error}")
+        raise
+
+    nb = changed.loc[changed["new_event_type"] == NOISE_EVENT_TYPE, "nb_agencies"].fillna(0)
+    noise_by_agencies = {
+        "0": int((nb == 0).sum()),
+        "1": int((nb == 1).sum()),
+        ">=2": int((nb >= 2).sum()),
+    }
+    crosstab = (
+        changed.assign(old=changed["old_event_type"].fillna("NULL"))
+        .groupby(["old", "new_event_type"]).size().to_dict()
+    )
+    if report_csv:
+        rep = changed[
+            ["event_id", "old_event_type", "old_source", "new_event_type", "pred_class",
+             "spectrocnn_class", "n_traces", "n_traces_NO", "nb_agencies"]
+        ].copy()
+        for c in ("n_traces", "n_traces_NO", "nb_agencies"):
+            rep[c] = rep[c].astype("Int64")
+        rep.to_csv(report_csv, index=False)
+
+    result = {
+        "dry_run": dry_run,
+        "noise_rule": noise_rule,
+        "events_in_run": len(cls),
+        "skipped": len(skipped),
+        "classified_by_category": before_cat,
+        "n_changed": len(changed),
+        "event_type_before": before,
+        "event_type_after": after,
+        "crosstab": crosstab,
+        "turned_noise_by_nb_agencies": noise_by_agencies,
+        "class_counts": cls["spectrocnn_class"].value_counts().to_dict(),
+    }
+    print(
+        f"  spectrocnn event_type ({'DRY RUN, nothing written' if dry_run else 'committed'}), "
+        f"run '{run_id}', rule {noise_rule}:"
+    )
+    print(f"    classified {len(cls)}, skipped {len(skipped)}, category {before_cat}")
+    print(f"    event_type changes: {len(changed)}; class counts {result['class_counts']}")
+    print(f"    turned 'not existing' by nb_agencies: {noise_by_agencies}")
+    for (old, new), c in sorted(crosstab.items(), key=lambda x: -x[1]):
+        print(f"      {old} -> {new}: {c}")
+    return result
+
+
 def add_compute_localization_quality(conn: sqlite3.Connection) -> None:
     """
     Compute localization quality info and add it to the event table.
@@ -3664,6 +4219,10 @@ def ensure_required_columns_exist(conn: sqlite3.Connection) -> None:
         _ensure_column(cursor, "events", "spectrocnn_probability", "DOUBLE")
         _ensure_column(cursor, "events", "spectrocnn_station_count", "INTEGER")
         _ensure_column(cursor, "events", "spectrocnn_certainty", "DOUBLE")
+        for _col, _typ in SPECTROCNN_EVENT_COLUMNS.items():
+            _ensure_column(cursor, "events", _col, _typ)
+        for _sql in SPECTROCNN_TABLES_SQL:
+            cursor.execute(_sql)
         # Migrate old discrimination_* values → spectrocnn_* if they exist
         if "discrimination_probability" in _get_table_columns(cursor, "events"):
             cursor.execute("""
@@ -3874,6 +4433,8 @@ def apply_database_enhancements(args) -> None:
                 args.gallacher_gt5,
                 args.compute_prob_median,
                 args.add_silence_score,
+                args.add_spectrocnn_run,
+                args.apply_spectrocnn_event_type,
                 args.refresh_view,
             ]
         ):
@@ -3910,6 +4471,37 @@ def apply_database_enhancements(args) -> None:
                 print("Adding event_type enrichment from alceste CSV...")
                 add_event_type_enrichment(conn, args.add_event_type_enrichment)
 
+            if args.add_spectrocnn_run or args.apply_spectrocnn_event_type:
+                if args.add_event_type_enrichment:
+                    logger.warning(
+                        "--add-event-type-enrichment overwrites event_type with the old 2-class "
+                        "SPECTROCNN value: it runs first, the spectrocnn v20 steps run after it."
+                    )
+            if args.add_spectrocnn_run:
+                print("Importing spectrocnn run...")
+                add_spectrocnn_run(
+                    conn,
+                    args.add_spectrocnn_run,
+                    args.spectrocnn_run_id,
+                    spectrogram_standard=args.spectrogram_standard,
+                    traces_csv=args.spectrocnn_traces,
+                    skipped_csv=args.spectrocnn_skipped,
+                    replace=args.replace_spectrocnn_run,
+                    import_traces=not args.no_spectrocnn_traces,
+                )
+            if args.apply_spectrocnn_event_type:
+                print("Applying spectrocnn event_type...")
+                apply_spectrocnn_event_type(
+                    conn,
+                    args.spectrocnn_run_id,
+                    noise_rule=args.noise_rule,
+                    overwrite_spectrocnn=not args.keep_spectrocnn_types,
+                    dry_run=not args.commit_event_type,
+                    report_csv=args.spectrocnn_report,
+                )
+                if args.commit_event_type:
+                    print_discrimination_stats(conn)
+
             if args.add_localization_quality:
                 print("Computing localization quality...")
                 add_compute_localization_quality(conn)
@@ -3935,6 +4527,8 @@ def apply_database_enhancements(args) -> None:
                 add_silence_score(
                     conn,
                     args.add_silence_score,
+                    args.add_spectrocnn_run,
+                    args.apply_spectrocnn_event_type,
                     replace=args.replace_silence_scores,
                 )
 
@@ -3952,6 +4546,8 @@ def apply_database_enhancements(args) -> None:
                     args.gallacher_gt5,
                     args.compute_prob_median,
                     args.add_silence_score,
+                    args.add_spectrocnn_run,
+                    args.apply_spectrocnn_event_type,
                     args.refresh_view,
                 ]
             ):
@@ -4341,6 +4937,61 @@ def parse_arguments() -> argparse.Namespace:
         "(required when the table holds scores from another cache_fingerprint).",
     )
     enhancement_group.add_argument(
+        "--add-spectrocnn-run",
+        type=validate_file_exists,
+        metavar="EVENTS_CSV",
+        help="Import a spectrocnn 6-class run (step A; does not change event_type). "
+        "<base>.traces.csv and <base>.skipped.csv are read next to it.",
+    )
+    enhancement_group.add_argument(
+        "--spectrocnn-run-id",
+        help="Run id for --add-spectrocnn-run / --apply-spectrocnn-event-type.",
+    )
+    enhancement_group.add_argument(
+        "--spectrogram-standard",
+        choices=["legacy-2026-06", "v9fs"],
+        help="With --add-spectrocnn-run: spectrogram standard used by the run.",
+    )
+    enhancement_group.add_argument(
+        "--spectrocnn-traces", type=validate_file_exists,
+        help="With --add-spectrocnn-run: traces CSV (default <base>.traces.csv).",
+    )
+    enhancement_group.add_argument(
+        "--spectrocnn-skipped", type=validate_file_exists,
+        help="With --add-spectrocnn-run: skipped CSV (default <base>.skipped.csv).",
+    )
+    enhancement_group.add_argument(
+        "--no-spectrocnn-traces", action="store_true",
+        help="With --add-spectrocnn-run: import the events only.",
+    )
+    enhancement_group.add_argument(
+        "--replace-spectrocnn-run", action="store_true",
+        help="With --add-spectrocnn-run: replace an existing run with the same id.",
+    )
+    enhancement_group.add_argument(
+        "--apply-spectrocnn-event-type", action="store_true",
+        help="Step B: write the spectrocnn v20 class into events (dry run unless "
+        "--commit-event-type). Run it AFTER --add-event-type-enrichment, which overwrites "
+        "event_type with the old 2-class SPECTROCNN value.",
+    )
+    enhancement_group.add_argument(
+        "--noise-rule", choices=list(NOISE_RULES), default=DEFAULT_NOISE_RULE,
+        help="With --apply-spectrocnn-event-type: noise rule (default %(default)s).",
+    )
+    enhancement_group.add_argument(
+        "--keep-spectrocnn-types", action="store_true",
+        help="With --apply-spectrocnn-event-type: do not overwrite events typed by the old "
+        "2-class model.",
+    )
+    enhancement_group.add_argument(
+        "--commit-event-type", action="store_true",
+        help="With --apply-spectrocnn-event-type: actually write (default: dry run).",
+    )
+    enhancement_group.add_argument(
+        "--spectrocnn-report", metavar="CSV",
+        help="With --apply-spectrocnn-event-type: write one row per changed event.",
+    )
+    enhancement_group.add_argument(
         "--refresh-view",
         action="store_true",
         help="Refresh the event_coordinates view.",
@@ -4384,6 +5035,11 @@ def parse_arguments() -> argparse.Namespace:
     if (args.start_time or args.end_time) and not args.export_quakeml:
         parser.error("Time range requires --export-quakeml")
 
+    if (args.add_spectrocnn_run or args.apply_spectrocnn_event_type) and not args.spectrocnn_run_id:
+        parser.error("--spectrocnn-run-id is required with --add-spectrocnn-run and --apply-spectrocnn-event-type")
+    if args.commit_event_type and not args.apply_spectrocnn_event_type:
+        parser.error("--commit-event-type requires --apply-spectrocnn-event-type")
+
     if args.batch_size <= 0:
         parser.error("--batch-size must be a positive integer")
 
@@ -4418,6 +5074,8 @@ def parse_arguments() -> argparse.Namespace:
                 args.recompute_counts,
                 args.recompute_from_quakeml,
                 args.add_silence_score,
+                args.add_spectrocnn_run,
+                args.apply_spectrocnn_event_type,
                 args.refresh_view,
             ]
         )
@@ -4624,6 +5282,8 @@ def main():
             args.recompute_counts,
             args.recompute_from_quakeml,
             args.add_silence_score,
+            args.add_spectrocnn_run,
+            args.apply_spectrocnn_event_type,
             args.refresh_view,
         ]
 
@@ -4679,6 +5339,8 @@ def main():
             "recompute_from_quakeml": args.recompute_from_quakeml,
             "gallacher_gt5": args.gallacher_gt5,
             "add_silence_score": args.add_silence_score,
+            "add_spectrocnn_run": args.add_spectrocnn_run,
+            "apply_spectrocnn_event_type": args.apply_spectrocnn_event_type,
             "refresh_view": args.refresh_view,
         }
         print(
