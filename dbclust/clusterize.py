@@ -1134,6 +1134,9 @@ class Clusterize(object):
                 if len(hdbscan_pool) >= min_cluster_size:
                     phase_to_idx = {id(p): i for i, p in enumerate(phases)}
                     pool_indices = [phase_to_idx[id(p)] for p in hdbscan_pool if id(p) in phase_to_idx]
+                    # Keep hdbscan_pool aligned with sub_tt rows: picks absent from
+                    # phases must go to noise, not silently shift the TT indices.
+                    hdbscan_pool = [phases[i] for i in pool_indices]
                     sub_tt = pseudo_tt[np.ix_(pool_indices, pool_indices)]
                     hdb_clusters, hdb_stab, hdb_noise = Clusterize.get_clusters(
                         hdbscan_pool, sub_tt, max_search_dist, min_cluster_size,

@@ -542,13 +542,16 @@ class ClusterConfig:
     # Boosted P-S same-station edges are always kept.
     # 0.0 disables the filter.
     leiden_min_edge_weight: float = 0.0
-    # Remove edges where |dt| < ratio * dd — cuts spurious links between picks
-    # that are nearly simultaneous but geographically distant. 0.0 = disabled.
+    # Moveout compatibility filter: drop PP edges with |dt| > dist/vp and
+    # SS edges with |dt| > dist/vs (PS pairs unfiltered). vp/vs must be
+    # LOWER bounds on the source-depth velocity: raising them tightens the
+    # bound and removes more edges. 0.0 = disabled.
     leiden_vp: float = 6.0  # P-wave velocity for moveout compatibility filter (km/s)
     leiden_vs: float = 3.5  # S-wave velocity for moveout compatibility filter (km/s)
 
 
     # Re-cluster oversized HDBSCAN clusters with Leiden as a fallback.
+    # HDBSCAN-only: ignored when clustering_method = "leiden".
     mega_cluster_fallback_leiden: bool = False
     # A cluster is a "mega-cluster" if it holds more than this fraction of all picks …
     mega_cluster_threshold: float = 0.8

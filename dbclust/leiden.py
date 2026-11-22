@@ -240,7 +240,8 @@ def _log_noise_s_diagnostics(
         p_same = np.where((stations == net_stn) & is_p)[0]
         if len(p_same) == 0:
             no_p += 1
-            no_p_names.append(f"{net_stn}@{phases[s_idx].time.strftime('%H:%M:%S')}")
+            if len(no_p_names) < 10:
+                no_p_names.append(f"{net_stn}@{phases[s_idx].time.strftime('%H:%M:%S')}")
             continue
         min_tt = min(pseudo_tt[min(s_idx, p), max(s_idx, p)] for p in p_same)
         if min_tt < max_search_dist:
@@ -252,7 +253,8 @@ def _log_noise_s_diagnostics(
         "Leiden noise S picks: %d total, %d boost ineffective, "
         "%d no-P-at-station [%s], %d network.station mismatch, %d TT > max_search_dist.",
         len(noise_s), with_boost,
-        no_p, ", ".join(no_p_names),
+        no_p,
+        ", ".join(no_p_names) + (f" +{no_p - len(no_p_names)} more" if no_p > len(no_p_names) else ""),
         mismatch, tt_too_large,
     )
 
