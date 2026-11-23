@@ -667,6 +667,7 @@ def get_clusterize_from_config(cfg: DBClustConfig, phases=None) -> Clusterize:
         cluster_selection_method=cfg.cluster.cluster_selection_method,
         allow_single_cluster=cfg.cluster.allow_single_cluster,
         tt_clip_seconds=cfg.cluster.tt_clip_seconds,
+        hdbscan_min_samples=cfg.cluster.hdbscan_min_samples,
         max_search_dist=max_search_dist,
         P_uncertainty=cfg.pick.P_uncertainty,
         S_uncertainty=cfg.pick.S_uncertainty,

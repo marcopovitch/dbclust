@@ -21,6 +21,7 @@ from obspy.core.event import Event
 from obspy.core.event import Origin
 from obspy.geodetics import gps2dist_azimuth
 
+from dbclust.constants import ORPHAN_STABILITY
 from dbclust.phase import import_phases
 from dbclust.phase import Phase
 from dbclust.phase import quakeml_pick_identity
@@ -34,6 +35,28 @@ logger = logging.getLogger("dbclust.clusterize")
 # Distance (s) given to same-station P-S pairs that cannot belong to the same
 # event: far above any max_search_dist, still finite for HDBSCAN.
 TT_FAR = 1e6
+
+
+def clip_tt_matrix(pseudo_tt: np.ndarray, clip_seconds: float,
+                   max_search_dist: float | None = None) -> np.ndarray:
+    """Clip pseudo travel times to [0, clip_seconds], leaving TT_FAR entries intact.
+
+    Same-station P-S pairs that cannot belong to the same event are set to
+    TT_FAR by numpy_compute_tt_matrix_vectorized(). A plain np.clip would
+    bring them back to clip_seconds and make them linkable again.
+    """
+    if clip_seconds <= 0:
+        return pseudo_tt
+    if max_search_dist and clip_seconds <= max_search_dist:
+        logger.warning(
+            f"tt_clip_seconds ({clip_seconds}s) <= max_search_dist ({max_search_dist}s): "
+            "every clipped pair falls within the HDBSCAN selection epsilon."
+        )
+    far = pseudo_tt >= TT_FAR
+    clipped = np.clip(pseudo_tt, 0.0, clip_seconds)
+    clipped[far] = TT_FAR
+    logger.info(f"TT matrix clipped to {clip_seconds}s ({int(np.sum(far))} TT_FAR entries kept).")
+    return clipped
 
 
 def compute_tt(p1: Phase, p2: Phase, vmean) -> float:
@@ -147,49 +170,45 @@ def get_picks_from_event(event: Event, origin: Origin, time) -> List:
 
 
 def feed_picks_probabilities(cat: Catalog, clusters: List[List[Phase]]) -> None:
-    """Attach a {"probability": {...}} comment to each obspy Pick matching a clustered Phase.
+    """Attach one {"probability": {...}} comment to each obspy Pick matching a clustered Phase.
 
-    A Phase from `clusters` matches a Pick when they share the same station code and
-    pick time (network and phase_hint are intentionally not compared, since relabelling
-    e.g. P -> Pg changes pick.phase_hint but not the clustered Phase's .phase). Matching
-    is done via a (station, time) -> [Phase, ...] index built once up front, instead of
-    rescanning every clustered Phase for every pick (previously O(n_picks * n_phases)).
+    Matching uses the canonical pick identity (network, station, phase family,
+    time) — Phase.identity() / quakeml_pick_identity(), as feed_picks_event_ids
+    and feed_cluster_stability do. The phase family (first letter) absorbs
+    relabelling (P -> Pg). Network is compared: a station code shared by two
+    networks (e.g. GU.GENL / IV.GENL) is two distinct picks, and matching on
+    (station, time) alone gave each pick both probabilities.
     """
-    # Do NOT dedupe via set(chain(*clusters)): Phase.__hash__/__eq__
-    # intentionally ignore location/channel and reduce the phase label to its
-    # family (see Phase.__hash__ docstring), so two physically distinct picks
-    # (different channel/location, or different exact phase label from
-    # different agencies) sharing (network, station, phase family, time) would
-    # collapse into one, silently dropping a probability annotation on the
-    # other pick. Dedupe explicitly on the same key used for the lookup below
-    # instead.
-    phases_by_station_time = defaultdict(list)
-    seen: dict = {}
+    # Do NOT dedupe via set(chain(*clusters)) (see Phase.__hash__ docstring):
+    # use an explicit dict on the lookup key; the first Phase wins.
+    phase_by_identity: dict = {}
+    # Fallback for a Pick without phase_hint (no family to compare).
+    phase_by_net_sta_time: dict = {}
     for p in chain(*clusters):
-        key = (p.network, p.station, p.phase[0].upper(), p.time.datetime)
-        if key not in seen:
-            seen[key] = p
-            phases_by_station_time[(p.station, p.time.datetime)].append(p)
+        phase_by_identity.setdefault(p.identity(), p)
+        phase_by_net_sta_time.setdefault((p.network, p.station, p.time.datetime), p)
 
     for event in cat:
         for pick in event.picks:
-            key = (pick.waveform_id["station_code"], pick.time.datetime)
-            for p in phases_by_station_time.get(key, []):
-                if pick.waveform_id["network_code"] != p.network:
-                    logger.warning(
-                        f"Check your inventory for station {p.station}, 2 networks defined : "
-                        f"[{pick.waveform_id['network_code']},{p.network}] "
-                    )
-                if p.agency:
-                    agency = p.agency
-                else:
-                    agency = "undefined"
-                pick.comments.append(
-                    Comment(
-                        text='{"probability": {"name": "%s", "value": %.2f}}'
-                        % (agency, p.proba)
-                    )
+            key = quakeml_pick_identity(
+                pick.waveform_id["network_code"],
+                pick.waveform_id["station_code"],
+                pick.phase_hint,
+                pick.time,
+            )
+            if pick.phase_hint:
+                p = phase_by_identity.get(key)
+            else:
+                p = phase_by_net_sta_time.get(key[:2] + key[3:])
+            if p is None:
+                continue
+            agency = p.agency if p.agency else "undefined"
+            pick.comments.append(
+                Comment(
+                    text='{"probability": {"name": "%s", "value": %.2f}}'
+                    % (agency, p.proba)
                 )
+            )
 
 
 def feed_picks_event_ids(cat: Catalog, clusters: List[List[Phase]]) -> None:
@@ -454,6 +473,7 @@ class Clusterize(object):
         cluster_selection_method="eom",  # HDBSCAN: "eom" (default) or "leaf"
         allow_single_cluster=True,        # HDBSCAN: allow a single cluster (False → noise if no structure)
         tt_clip_seconds=0.0,  # clip TT matrix to this value in seconds (0 = no clip)
+        hdbscan_min_samples=1,            # HDBSCAN min_samples (None → HDBSCAN default = min_cluster_size)
         clustering_method="hdbscan",    # "hdbscan" or "leiden"
         leiden_resolution=0.05,         # CPM resolution γ (higher → more clusters)
         leiden_edge_weight_scale=None,  # σ for exp(-d/σ); None → max_search_dist/2
@@ -528,6 +548,7 @@ class Clusterize(object):
         self.cluster_selection_method = cluster_selection_method
         self.allow_single_cluster = allow_single_cluster
         self.tt_clip_seconds = tt_clip_seconds
+        self.hdbscan_min_samples = hdbscan_min_samples
         self.clustering_method = clustering_method
         self.leiden_resolution = leiden_resolution
         self.leiden_edge_weight_scale = leiden_edge_weight_scale
@@ -587,16 +608,7 @@ class Clusterize(object):
                 vs=self.apparent_vs if self.clustering_method != "leiden" else None,
                 max_search_dist=self.max_search_dist,
             )
-            if tt_clip_seconds > 0:
-                pseudo_tt = np.clip(pseudo_tt, 0.0, tt_clip_seconds)
-                logger.info(f"TT matrix clipped to {tt_clip_seconds}s.")
-
-            try:
-                logger.info(f"TT matrix: {compute_tt.cache_info()}")
-                compute_tt.cache_clear()
-            except AttributeError:
-                # compute_tt may not have cache_info if lru_cache is not used
-                pass
+            pseudo_tt = clip_tt_matrix(pseudo_tt, tt_clip_seconds, self.max_search_dist)
 
         if tt_matrix_fname and tt_matrix_save:
             logger.info(f"Saving tt_matrix {tt_matrix_fname}.")
@@ -623,6 +635,7 @@ class Clusterize(object):
             mega_cluster_leiden_resolution=mega_cluster_leiden_resolution,
             leiden_hdbscan_fallback=leiden_hdbscan_fallback,
             leiden_min_stability=leiden_min_stability,
+            hdbscan_min_samples=hdbscan_min_samples,
         )
         self.n_clusters = len(self.clusters)
         self.n_noise = len(self.noise)
@@ -819,9 +832,7 @@ class Clusterize(object):
                 vs=self.apparent_vs if self.clustering_method != "leiden" else None,
                 max_search_dist=self.max_search_dist,
             )
-            if self.tt_clip_seconds > 0:
-                pseudo_tt = np.clip(pseudo_tt, 0.0, self.tt_clip_seconds)
-                logger.info(f"TT matrix clipped to {self.tt_clip_seconds}s.")
+            pseudo_tt = clip_tt_matrix(pseudo_tt, self.tt_clip_seconds, self.max_search_dist)
 
             max_search_dist = self.max_search_dist
 
@@ -843,10 +854,11 @@ class Clusterize(object):
                 mega_cluster_leiden_resolution=self.mega_cluster_leiden_resolution,
                 leiden_hdbscan_fallback=self.leiden_hdbscan_fallback,
                 leiden_min_stability=self.leiden_min_stability,
+                hdbscan_min_samples=self.hdbscan_min_samples,
             )
             self.clusters_stability = (
                 np.array(stab, dtype=float) if len(stab) > 0
-                else np.ones(len(self.clusters))
+                else np.full(len(self.clusters), ORPHAN_STABILITY, dtype=float)
             )
             self.n_clusters = len(self.clusters)
             self.n_noise = len(self.noise)
@@ -888,7 +900,9 @@ class Clusterize(object):
             np.sin(dlat / 2) ** 2
             + np.cos(lats[:, None]) * np.cos(lats[None, :]) * np.sin(dlon / 2) ** 2
         )
-        dist_km = 2 * R * np.arcsin(np.sqrt(a))
+        # Clip: rounding can push a slightly outside [0, 1] for near-antipodal
+        # points (same guard as leiden.py).
+        dist_km = 2 * R * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
 
         dd = dist_km / vmean
         dt = times[:, None] - times[None, :]
@@ -931,6 +945,17 @@ class Clusterize(object):
         one contains a P and the other the S of the same station, provided:
           - t_S > t_P  (causal ordering)
           - pseudo_tt[i_p, i_s] <= max_search_dist  (physically compatible)
+          - the P cluster is at most 3x the size of the S cluster.
+
+        The size guard is one-directional on purpose: it only stops a large
+        P cluster from swallowing a small S cluster. A large S cluster can
+        still absorb a small P cluster. A symmetric guard was considered
+        (review 2026-11-23, #6) but not added: on 2014-07-09 and the
+        close_in_time_not_in_space batch, this function performed 0 unions
+        in any direction, both in Leiden + HDBSCAN-fallback mode and in pure
+        HDBSCAN mode. For a same-station pair, pseudo_tt is just |S-P|
+        (a few seconds), so HDBSCAN keeps P and S together and the split this
+        function repairs does not occur in practice.
 
         Returns updated (clusters, clusters_stability).
         """
@@ -1012,7 +1037,7 @@ class Clusterize(object):
             total = sum(len(clusters[ci]) for ci in members)
             new_stability.append(
                 sum(clusters_stability[ci] * len(clusters[ci]) for ci in members) / total
-                if total > 0 else 1.0
+                if total > 0 else ORPHAN_STABILITY
             )
 
         logger.info(
@@ -1098,6 +1123,7 @@ class Clusterize(object):
         mega_cluster_leiden_resolution=0.1,
         leiden_hdbscan_fallback=False,      # run HDBSCAN on Leiden noise + unstable clusters
         leiden_min_stability=0.0,           # clusters below this stability are re-tried with HDBSCAN
+        hdbscan_min_samples=1,              # HDBSCAN min_samples (None → HDBSCAN default)
     ):
         # pseudo_tt is a square travel-time distance matrix (metric="precomputed")
 
@@ -1143,6 +1169,7 @@ class Clusterize(object):
                         cluster_selection_method=cluster_selection_method,
                         allow_single_cluster=allow_single_cluster,
                         clustering_method="hdbscan",
+                        hdbscan_min_samples=hdbscan_min_samples,
                     )
                     if hdb_clusters:
                         logger.info(
@@ -1160,7 +1187,7 @@ class Clusterize(object):
 
         db = hdbscan.HDBSCAN(
             min_cluster_size=min_cluster_size,  # default 5
-            min_samples=1,  # default None
+            min_samples=hdbscan_min_samples,  # HDBSCAN default: None (= min_cluster_size)
             allow_single_cluster=allow_single_cluster,
             cluster_selection_epsilon=max_search_dist,  # default 0.0,
             metric="precomputed",
@@ -1181,12 +1208,13 @@ class Clusterize(object):
         log_fn("Number of clusters: %d" % n_clusters_)
         log_fn("Number of noise points: %d" % n_noise_)
 
-        # only for hdbscan
-        # kind of cluster stability measurement [0, 1]
+        # HDBSCAN cluster persistence, indexed by label. Not a probability and
+        # not bounded to [0, 1] (values > 1.0 happen, see
+        # tests/test_stability_consistency.py).
         if hasattr(db, "cluster_persistence_"):
             raw_stability = db.cluster_persistence_
         else:
-            raw_stability = [1] * n_clusters_
+            raw_stability = [ORPHAN_STABILITY] * n_clusters_
 
         # Feed picks into clusters, building in sorted label order so that
         # clusters[i] aligns correctly with cluster_persistence_[i].
@@ -1209,13 +1237,18 @@ class Clusterize(object):
                 logger.warning(
                     f"Stability array length mismatch: {len(raw_stability)} "
                     f"stability values for {len(sorted_labels)} clusters. "
-                    f"Using default stability=1.0 for all clusters."
+                    f"Using default stability={ORPHAN_STABILITY} for all clusters."
                 )
-                clusters_stability = [1.0] * len(clusters)
+                clusters_stability = [ORPHAN_STABILITY] * len(clusters)
             else:
-                clusters_stability = [raw_stability[lbl] for lbl in sorted_labels]
+                # Labels are contiguous in practice; the bound check only
+                # protects against a label gap (IndexError).
+                clusters_stability = [
+                    float(raw_stability[lbl]) if lbl < len(raw_stability) else ORPHAN_STABILITY
+                    for lbl in sorted_labels
+                ]
         else:
-            clusters_stability = [1] * len(clusters)
+            clusters_stability = [ORPHAN_STABILITY] * len(clusters)
 
         noise_event_ids = Counter(
             p.event_id.split("/")[-1] for p in noise if p.event_id
@@ -1255,10 +1288,8 @@ class Clusterize(object):
     def cluster_merge_based_on_eventid(self) -> None:
         """Merge clusters containing picks from the same eventid (if provided)."""
 
-        # logger.error(f"n_clusters={self.n_clusters}, lens(clusters) = {len(self.clusters)}")
-        # assert self.n_clusters == len(self.clusters)
-
-        if self.n_clusters <= 1:
+        # len(self.clusters), not the cached self.n_clusters, which can be stale.
+        if len(self.clusters) <= 1:
             return
 
         logger.info(
@@ -1276,27 +1307,44 @@ class Clusterize(object):
         guard = eventid_merge_guard_from(self) if track_preloc else None
         stale_preloc = bool(self.preloc) and not track_preloc
         preloc: list = list(self.preloc) if track_preloc and self.preloc else []
+        # PyOcto metadata (feed_cluster_stability) is read positionally too:
+        # keep it in lockstep, otherwise every cluster after a merge gets the
+        # cluster_op / parent stabilities of another cluster.
+        ops_in = getattr(self, "clusters_pyocto_ops", None)
+        track_ops = bool(ops_in) and len(ops_in) == len(self.clusters)
+        stale_ops = bool(ops_in) and not track_ops
+        ops: list = list(ops_in) if track_ops else []
 
         # Iterative merge until convergence to handle transitive chains:
         # if c1 shares event_id A with c2, and c2 shares event_id B with c3,
         # a single pass misses c1-c3. We repeat until no new merges occur.
-        stabs = list(
-            self.clusters_stability
-            if len(self.clusters_stability) == len(self.clusters)
-            else [1.0] * len(self.clusters)
-        )
+        n_stab = len(self.clusters_stability)
+        if n_stab != len(self.clusters):
+            # Keep the real values; only the missing tail gets ORPHAN_STABILITY
+            # (same policy as _stability_at()).
+            logger.warning(
+                f"cluster_merge_based_on_eventid(): {len(self.clusters)} clusters "
+                f"but {n_stab} stability values — padding/truncating "
+                f"(missing → {ORPHAN_STABILITY})."
+            )
+        stabs = [
+            float(self.clusters_stability[k]) if k < n_stab else ORPHAN_STABILITY
+            for k in range(len(self.clusters))
+        ]
         changed = True
         while changed:
             changed = False
             final_cluster_list = []
             final_stabs = []
             final_preloc: list = []
+            final_ops: list = []
             while self.clusters:
                 c1 = self.clusters.pop(0)
                 s1 = stabs.pop(0)
                 clusters_to_merge = [c1]
                 stabs_to_merge = [s1]
                 preloc_to_merge = [preloc.pop(0)] if track_preloc else []
+                ops_to_merge = [ops.pop(0)] if track_ops else []
                 indices_to_remove = []
                 for i, c2 in enumerate(self.clusters):
                     if cluster_share_eventid(
@@ -1327,6 +1375,8 @@ class Clusterize(object):
                         stabs_to_merge.append(stabs[i])
                         if track_preloc:
                             preloc_to_merge.append(preloc[i])
+                        if track_ops:
+                            ops_to_merge.append(ops[i])
 
                 if indices_to_remove:
                     changed = True
@@ -1335,6 +1385,8 @@ class Clusterize(object):
                     stabs.pop(i)
                     if track_preloc:
                         preloc.pop(i)
+                    if track_ops:
+                        ops.pop(i)
 
                 # Deduplicate by physical pick identity (network, station, phase, time),
                 # preferring picks with an event_id over those without. This mirrors
@@ -1357,7 +1409,7 @@ class Clusterize(object):
                     sum(s * len(c) for s, c in zip(stabs_to_merge, clusters_to_merge))
                     / total
                     if total > 0
-                    else 1.0
+                    else ORPHAN_STABILITY
                 )
                 final_cluster_list.append(new_cluster)
                 final_stabs.append(new_stab)
@@ -1369,13 +1421,34 @@ class Clusterize(object):
                         key=lambda k: len(clusters_to_merge[k]),
                     )
                     final_preloc.append(preloc_to_merge[dominant_idx])
+                if track_ops:
+                    if len(ops_to_merge) == 1:
+                        final_ops.append(ops_to_merge[0])
+                    else:
+                        final_ops.append({
+                            "op": "eventid_merge",
+                            "parent_stabilities": [
+                                s for o in ops_to_merge
+                                for s in o.get("parent_stabilities", [])
+                            ],
+                        })
 
             self.clusters = final_cluster_list
             stabs = final_stabs
             preloc = final_preloc
+            ops = final_ops
 
         self.n_clusters = len(self.clusters)
         self.clusters_stability = np.array(stabs, dtype=float)
+        if track_ops:
+            self.clusters_pyocto_ops = ops
+        elif stale_ops:
+            logger.warning(
+                "cluster_merge_based_on_eventid(): clusters_pyocto_ops length didn't "
+                "match self.clusters before merging; discarding it instead of "
+                "writing misaligned cluster_op metadata."
+            )
+            self.clusters_pyocto_ops = None
         if track_preloc:
             self.preloc = preloc
         elif stale_preloc:
@@ -1399,11 +1472,11 @@ class Clusterize(object):
             if len(self.clusters_stability) > len(self.clusters):
                 self.clusters_stability = self.clusters_stability[:len(self.clusters)]
             else:
-                # Pad with default stability value (1.0)
+                # Pad with ORPHAN_STABILITY (unknown stability, never 1.0)
                 padding = len(self.clusters) - len(self.clusters_stability)
                 self.clusters_stability = np.concatenate([
                     self.clusters_stability,
-                    np.ones(padding, dtype=float)
+                    np.full(padding, ORPHAN_STABILITY, dtype=float)
                 ])
             logger.warning("Recovery successful - please investigate root cause")
         logger.debug(f"EventId merge completed: {self.n_clusters} clusters with stabilities {self.clusters_stability}")
@@ -1476,9 +1549,11 @@ class Clusterize(object):
             return float(self.clusters_stability[cluster_idx])
         logger.warning(
             f"clusters_stability desync: no stability for cluster {cluster_idx} "
-            f"(len={len(self.clusters_stability)}) — defaulting to 1.0"
+            f"(len={len(self.clusters_stability)}) — defaulting to {ORPHAN_STABILITY}"
         )
-        return 1.0
+        # Unknown stability must not let a cluster pass stability-based
+        # overrides (see AGENTS.md, cluster_stability).
+        return ORPHAN_STABILITY
 
     def _has_reserve_s_candidates(self, cluster, station_phase_sets) -> bool:
         """Existence check only — never an acceptance decision.
@@ -1596,8 +1671,8 @@ class Clusterize(object):
         for i, cluster in enumerate(self.clusters):
             cat = Catalog()
             event = Event()
-            # count the number of stations
-            stations_list = set([p.station for p in cluster])
+            # count the number of stations (net.sta, as _compute_station_metrics)
+            stations_list = {f"{p.network}.{p.station}" for p in cluster}
 
             # Count the number of picks associated to a given event ID (needed for all filters)
             event_id_counts = Counter(
@@ -1785,36 +1860,73 @@ class Clusterize(object):
 
         return picks_bundles
 
+    @staticmethod
+    def _aligned_stability(clust) -> np.ndarray:
+        """clusters_stability of `clust`, truncated/padded to len(clust.clusters).
+
+        Missing values get ORPHAN_STABILITY (unknown, never 1.0).
+        """
+        stab = np.asarray(clust.clusters_stability, dtype=float)
+        n = len(clust.clusters)
+        if len(stab) != n:
+            logger.warning(
+                f"Inconsistent cluster list: {n} clusters but {len(stab)} stability "
+                f"values — truncating/padding (missing → {ORPHAN_STABILITY})."
+            )
+            stab = np.concatenate(
+                [stab[:n], np.full(max(0, n - len(stab)), ORPHAN_STABILITY, dtype=float)]
+            )
+        return stab
+
+    @staticmethod
+    def _concat_positional(name: str, meta1, n1: int, meta2, n2: int):
+        """Concatenate two per-cluster positional lists (preloc, clusters_pyocto_ops).
+
+        A side without clusters counts as an empty list. If either side is
+        missing or misaligned, the result is None: positional metadata that
+        does not cover every cluster would be read for the wrong cluster.
+        """
+        if meta1 is None and meta2 is None:
+            return None
+        aligned1 = [] if (meta1 is None and n1 == 0) else meta1
+        aligned2 = [] if (meta2 is None and n2 == 0) else meta2
+        if (
+            aligned1 is not None and len(aligned1) == n1
+            and aligned2 is not None and len(aligned2) == n2
+        ):
+            merged = list(aligned1) + list(aligned2)
+            return merged or None
+        logger.warning(
+            f"merge(): {name} does not cover every cluster "
+            f"({None if meta1 is None else len(meta1)}/{n1} + "
+            f"{None if meta2 is None else len(meta2)}/{n2}); discarding it."
+        )
+        return None
+
     def merge(self, clusters2):
         logger.info(
             f"Merging clusters list: {len(self.clusters)} clusters from list1 and {len(clusters2.clusters)} from list2"
+        )
+
+        n1, n2 = len(self.clusters), len(clusters2.clusters)
+        stab1 = self._aligned_stability(self)
+        stab2 = self._aligned_stability(clusters2)
+        # Positional per-cluster metadata must follow the cluster list.
+        self.preloc = self._concat_positional(
+            "preloc", getattr(self, "preloc", None), n1,
+            getattr(clusters2, "preloc", None), n2,
+        )
+        self.clusters_pyocto_ops = self._concat_positional(
+            "clusters_pyocto_ops",
+            getattr(self, "clusters_pyocto_ops", None), n1,
+            getattr(clusters2, "clusters_pyocto_ops", None), n2,
         )
 
         self.clusters += clusters2.clusters
         self.n_clusters = len(self.clusters)
         self.noise += clusters2.noise
         self.n_noise = len(self.noise)
-
-        # Verify clusters2 consistency before merging
-        if len(clusters2.clusters_stability) != len(clusters2.clusters):
-            logger.warning(
-                f"Inconsistent clusters2: {len(clusters2.clusters)} clusters "
-                f"but {len(clusters2.clusters_stability)} stability values. "
-                f"Using default stability=1.0 for additional clusters."
-            )
-            # Pad with 1.0 values if needed
-            required_length = len(clusters2.clusters)
-            current_length = len(clusters2.clusters_stability)
-            if current_length < required_length:
-                clusters2.clusters_stability = np.concatenate([
-                    clusters2.clusters_stability,
-                    np.ones(required_length - current_length, dtype=float)
-                ])
-        
-        self.clusters_stability = np.concatenate(
-            [self.clusters_stability, clusters2.clusters_stability]
-        )
-        # self.show_clusters()
+        self.clusters_stability = np.concatenate([stab1, stab2])
 
         # Consume clusters2: its cluster/stability/noise lists are now owned by
         # self (appended above, same underlying list objects). Clearing them here
@@ -1825,11 +1937,13 @@ class Clusterize(object):
         clusters2.noise = []
         clusters2.n_noise = 0
         clusters2.clusters_stability = np.ones(0, dtype=float)
+        clusters2.preloc = None
+        clusters2.clusters_pyocto_ops = None
 
     def show_clusters(self):
         print(f"Clusters: number of clusters = {self.n_clusters}")
         for i, cluster in enumerate(self.clusters):
-            stations_list = set([p.station for p in cluster])
+            stations_list = {f"{p.network}.{p.station}" for p in cluster}
             evtids = set([p.event_id for p in cluster if p.event_id])
             print(
                 f"\tcluster {i}: stability=%.2f, %d picks / %d stations, eventids: %s"

@@ -22,6 +22,7 @@ import pyocto._core as _pyocto_backend
 import pyproj
 import pyproj.exceptions
 from dbclust.constants import KM_PER_DEGREE
+from dbclust.constants import ORPHAN_STABILITY
 from dbclust.clusterize import cluster_share_eventid
 from dbclust.clusterize import preloc_pseudo_tt
 from dbclust.clusterize import Clusterize
@@ -52,9 +53,6 @@ Use PyOcto to speed up and better constrain clustering
 reference: https://pyocto.readthedocs.io
 """
 # default logger (uses hierarchical name for selective level control)
-# Stability given to PyOcto clusters with no Leiden/HDBSCAN parent.
-ORPHAN_STABILITY = 0.0
-
 logger = logging.getLogger("dbclust.pyocto")
 
 
@@ -710,6 +708,7 @@ def dbclust2pyocto(
                 mega_cluster_leiden_resolution=myclust.mega_cluster_leiden_resolution,
                 leiden_hdbscan_fallback=myclust.leiden_hdbscan_fallback,
                 leiden_min_stability=myclust.leiden_min_stability,
+                hdbscan_min_samples=getattr(myclust, "hdbscan_min_samples", 1),
             )
             for sp_cluster in sp_clusters:
                 clusters_to_process.append(sp_cluster)
