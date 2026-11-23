@@ -498,6 +498,9 @@ class ClusterConfig:
     allow_single_cluster: bool = True
     # Clip the pseudo-TT matrix to this value (s) before HDBSCAN; 0 = no clip
     tt_clip_seconds: float = 0.0
+    # HDBSCAN min_samples (density smoothing). 1 = historical behaviour;
+    # None = HDBSCAN default (min_samples = min_cluster_size).
+    hdbscan_min_samples: Optional[int] = 1
     # Event-ID merge guard: minimum picks per cluster for a shared event_id.
     # If None, defaults to min_picks_common.
     eventid_shared_min_picks_per_cluster: Optional[int] = None
