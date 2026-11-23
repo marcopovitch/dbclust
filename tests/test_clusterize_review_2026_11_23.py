@@ -187,3 +187,82 @@ def test_hdbscan_min_samples_passed_through(monkeypatch):
     assert seen["min_samples"] == 2
     Clusterize.get_clusters(phases, m, MAX_SEARCH_DIST, 3)
     assert seen["min_samples"] == 1
+
+
+# --- lot B, 7. feed_picks_probabilities --------------------------------------
+
+from obspy.core.event import Catalog, Event, Pick, WaveformStreamID  # noqa: E402
+
+from dbclust.clusterize import feed_picks_probabilities  # noqa: E402
+
+
+def _qpick(net, sta, hint, dt):
+    return Pick(
+        time=T0 + dt, phase_hint=hint,
+        waveform_id=WaveformStreamID(network_code=net, station_code=sta),
+    )
+
+
+def _proba_phase(net, sta, ph, dt, proba):
+    p = phase(ph, dt, station=sta)
+    p.network, p.proba = net, proba
+    return p
+
+
+def _probas(pick):
+    return [c.text for c in pick.comments if "probability" in c.text]
+
+
+def test_probability_same_station_code_two_networks():
+    # GU.GENL and IV.GENL picked at the same time: each gets its own value only.
+    gu, iv = _qpick("GU", "GENL", "P", 10), _qpick("IV", "GENL", "P", 10)
+    cat = Catalog([Event(picks=[gu, iv])])
+    feed_picks_probabilities(cat, [[
+        _proba_phase("GU", "GENL", "P", 10, 0.11),
+        _proba_phase("IV", "GENL", "P", 10, 0.22),
+    ]])
+    assert _probas(gu) == ['{"probability": {"name": "undefined", "value": 0.11}}']
+    assert _probas(iv) == ['{"probability": {"name": "undefined", "value": 0.22}}']
+
+
+def test_probability_p_and_s_same_time_not_crossed():
+    pp, ps = _qpick("FR", "S0", "P", 10), _qpick("FR", "S0", "S", 10)
+    cat = Catalog([Event(picks=[pp, ps])])
+    feed_picks_probabilities(cat, [[
+        _proba_phase("FR", "S0", "P", 10, 0.3),
+        _proba_phase("FR", "S0", "S", 10, 0.6),
+    ]])
+    assert len(_probas(pp)) == 1 and "0.30" in _probas(pp)[0]
+    assert len(_probas(ps)) == 1 and "0.60" in _probas(ps)[0]
+
+
+def test_probability_survives_relabel():
+    pick = _qpick("FR", "S0", "Pg", 10)  # relabelled after clustering
+    feed_picks_probabilities(Catalog([Event(picks=[pick])]),
+                             [[_proba_phase("FR", "S0", "P", 10, 0.42)]])
+    assert len(_probas(pick)) == 1 and "0.42" in _probas(pick)[0]
+
+
+# --- lot B, 8. min_station_count counts net.sta ------------------------------
+
+def test_min_station_count_is_network_aware(monkeypatch):
+    clust = empty_clust(min_station_count=2)
+    clust.clusters = [[
+        _proba_phase("GU", "GENL", "P", 10, 0.9),
+        _proba_phase("IV", "GENL", "P", 10, 0.9),
+    ]]
+    clust.clusters_stability = np.array([0.5])
+    seen = []
+    real = clust._check_pre_nll_filter
+
+    def spy(label, failed, *a, **kw):
+        seen.append((label, failed))
+        return real(label, failed, *a, **kw)
+
+    monkeypatch.setattr(clust, "_check_pre_nll_filter", spy)
+    try:
+        clust.generate_nllobs(OBS_PATH=None)
+    except Exception:
+        pass  # only the min_station_count decision matters here
+    msc = [s for s in seen if s[0].startswith("min_station_count")]
+    assert msc and msc[0] == ("min_station_count (2/2)", False)

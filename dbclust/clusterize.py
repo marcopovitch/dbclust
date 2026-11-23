@@ -170,49 +170,45 @@ def get_picks_from_event(event: Event, origin: Origin, time) -> List:
 
 
 def feed_picks_probabilities(cat: Catalog, clusters: List[List[Phase]]) -> None:
-    """Attach a {"probability": {...}} comment to each obspy Pick matching a clustered Phase.
+    """Attach one {"probability": {...}} comment to each obspy Pick matching a clustered Phase.
 
-    A Phase from `clusters` matches a Pick when they share the same station code and
-    pick time (network and phase_hint are intentionally not compared, since relabelling
-    e.g. P -> Pg changes pick.phase_hint but not the clustered Phase's .phase). Matching
-    is done via a (station, time) -> [Phase, ...] index built once up front, instead of
-    rescanning every clustered Phase for every pick (previously O(n_picks * n_phases)).
+    Matching uses the canonical pick identity (network, station, phase family,
+    time) — Phase.identity() / quakeml_pick_identity(), as feed_picks_event_ids
+    and feed_cluster_stability do. The phase family (first letter) absorbs
+    relabelling (P -> Pg). Network is compared: a station code shared by two
+    networks (e.g. GU.GENL / IV.GENL) is two distinct picks, and matching on
+    (station, time) alone gave each pick both probabilities.
     """
-    # Do NOT dedupe via set(chain(*clusters)): Phase.__hash__/__eq__
-    # intentionally ignore location/channel and reduce the phase label to its
-    # family (see Phase.__hash__ docstring), so two physically distinct picks
-    # (different channel/location, or different exact phase label from
-    # different agencies) sharing (network, station, phase family, time) would
-    # collapse into one, silently dropping a probability annotation on the
-    # other pick. Dedupe explicitly on the same key used for the lookup below
-    # instead.
-    phases_by_station_time = defaultdict(list)
-    seen: dict = {}
+    # Do NOT dedupe via set(chain(*clusters)) (see Phase.__hash__ docstring):
+    # use an explicit dict on the lookup key; the first Phase wins.
+    phase_by_identity: dict = {}
+    # Fallback for a Pick without phase_hint (no family to compare).
+    phase_by_net_sta_time: dict = {}
     for p in chain(*clusters):
-        key = (p.network, p.station, p.phase[0].upper(), p.time.datetime)
-        if key not in seen:
-            seen[key] = p
-            phases_by_station_time[(p.station, p.time.datetime)].append(p)
+        phase_by_identity.setdefault(p.identity(), p)
+        phase_by_net_sta_time.setdefault((p.network, p.station, p.time.datetime), p)
 
     for event in cat:
         for pick in event.picks:
-            key = (pick.waveform_id["station_code"], pick.time.datetime)
-            for p in phases_by_station_time.get(key, []):
-                if pick.waveform_id["network_code"] != p.network:
-                    logger.warning(
-                        f"Check your inventory for station {p.station}, 2 networks defined : "
-                        f"[{pick.waveform_id['network_code']},{p.network}] "
-                    )
-                if p.agency:
-                    agency = p.agency
-                else:
-                    agency = "undefined"
-                pick.comments.append(
-                    Comment(
-                        text='{"probability": {"name": "%s", "value": %.2f}}'
-                        % (agency, p.proba)
-                    )
+            key = quakeml_pick_identity(
+                pick.waveform_id["network_code"],
+                pick.waveform_id["station_code"],
+                pick.phase_hint,
+                pick.time,
+            )
+            if pick.phase_hint:
+                p = phase_by_identity.get(key)
+            else:
+                p = phase_by_net_sta_time.get(key[:2] + key[3:])
+            if p is None:
+                continue
+            agency = p.agency if p.agency else "undefined"
+            pick.comments.append(
+                Comment(
+                    text='{"probability": {"name": "%s", "value": %.2f}}'
+                    % (agency, p.proba)
                 )
+            )
 
 
 def feed_picks_event_ids(cat: Catalog, clusters: List[List[Phase]]) -> None:
@@ -1664,8 +1660,8 @@ class Clusterize(object):
         for i, cluster in enumerate(self.clusters):
             cat = Catalog()
             event = Event()
-            # count the number of stations
-            stations_list = set([p.station for p in cluster])
+            # count the number of stations (net.sta, as _compute_station_metrics)
+            stations_list = {f"{p.network}.{p.station}" for p in cluster}
 
             # Count the number of picks associated to a given event ID (needed for all filters)
             event_id_counts = Counter(
@@ -1936,7 +1932,7 @@ class Clusterize(object):
     def show_clusters(self):
         print(f"Clusters: number of clusters = {self.n_clusters}")
         for i, cluster in enumerate(self.clusters):
-            stations_list = set([p.station for p in cluster])
+            stations_list = {f"{p.network}.{p.station}" for p in cluster}
             evtids = set([p.event_id for p in cluster if p.event_id])
             print(
                 f"\tcluster {i}: stability=%.2f, %d picks / %d stations, eventids: %s"
