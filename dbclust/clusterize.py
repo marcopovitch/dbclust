@@ -945,6 +945,17 @@ class Clusterize(object):
         one contains a P and the other the S of the same station, provided:
           - t_S > t_P  (causal ordering)
           - pseudo_tt[i_p, i_s] <= max_search_dist  (physically compatible)
+          - the P cluster is at most 3x the size of the S cluster.
+
+        The size guard is one-directional on purpose: it only stops a large
+        P cluster from swallowing a small S cluster. A large S cluster can
+        still absorb a small P cluster. A symmetric guard was considered
+        (review 2026-11-23, #6) but not added: on 2014-07-09 and the
+        close_in_time_not_in_space batch, this function performed 0 unions
+        in any direction, both in Leiden + HDBSCAN-fallback mode and in pure
+        HDBSCAN mode. For a same-station pair, pseudo_tt is just |S-P|
+        (a few seconds), so HDBSCAN keeps P and S together and the split this
+        function repairs does not occur in practice.
 
         Returns updated (clusters, clusters_stability).
         """

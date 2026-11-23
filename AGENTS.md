@@ -93,3 +93,9 @@ docker-compose up -d dbclust
   [0,1] vs HDBSCAN persistence, window-normalized). Neither is a probability;
   values default to ORPHAN_STABILITY (0.0) when the parent is unknown —
   never default to 1.0.
+- `_merge_ps_split_clusters` (HDBSCAN P-S split repair) keeps its
+  one-directional size guard. A symmetric guard is not worth adding: on
+  2014-07-09 and the close_in_time_not_in_space batch it performed 0 unions,
+  both in Leiden + HDBSCAN-fallback and in pure HDBSCAN mode (review
+  2026-11-23). In the same runs, pure HDBSCAN found fewer A–C events than
+  Leiden (day: 68 vs 80 events), so Leiden stays the default.
