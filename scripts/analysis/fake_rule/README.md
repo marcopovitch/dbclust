@@ -4,45 +4,55 @@ Multi-criteria search for a rule that tags fake events (noise clusters) with the
 per-event score of a dbclust database: SpectroCNN v20 class probabilities, silence score, batch MLv and its quality
 class, magnitude noise score, location quality.
 
-Status: **study only**. The production label is still `events.spectrocnn_fake_reason` (injectdb `noise_rule`); the
-rule below is not implemented in dbclust yet.
+Status: **study only**. The production label is still `events.spectrocnn_fake_reason` (injectdb `noise_rule`).
 
 ## Ground truth without the fake label
 
 An agency (RENASS, LDG, ...) only catalogues real events. Among credible real events (not fake, magnitude quality
-A/B, SpectroCNN class not NO), the agency detection rate `p` depends on MLv and day/night. A regression tree fitted
-on `z = agency / p(MLv, day)` estimates P(real) in each leaf; a Clopper-Pearson bound gives its 95 % upper limit.
-It is a lower bound: a real event wrongly flagged fake is weaker than a credible one of the same MLv.
+A/B, SpectroCNN class not NO), the agency rate `p` is measured per MLv bin x working hours x PhaseNet station bin
+(`feature_study.agency_rate_sta`). In a group of events, real events = agency events / sum of p (A / Σp).
+Hypotheses (p constant inside a cell, credible reference, ...) are listed in the explainer; the rate is higher at
+night and on weekends (quarry blasts in working hours are rarely catalogued).
 
-Location features (`median_prob_p/s`, `station_score`, `S_count`, ...) **leak** the agency picks (manual picks have
-probability 1) and must be left out (`--groups spectrocnn,silence,magnitude`).
+## Leaks and the PhaseNet view
+
+Every stored feature carries the agency picks merged into the event (manual picks have probability 1, their
+stations count in the silence, SpectroCNN and MLv). The study rebuilds each event as PhaseNet alone saw it:
+automatic picks plus the manual picks confirmed by a raw PhaseNet pick (same station, P/Pg/Pn or S/Sg/Sn, P <= 1.0 s,
+S <= 1.5 s; silence_score `match-manual-picks`). Features with suffix `_a` or prefix `auto_` are this view.
+
+The manual picks also enter dbclust's clustering, so an event failing min_station_count 4 / min_station_score 5 on
+its PhaseNet picks exists through the agency (`feature_study.phasenet_built`): left out (29 227 events).
 
 ## Scripts
 
 | Script | Role |
 |---|---|
-| `build_table.py` | one row per event with every score → pickle (`--review`, `--renass-match` optional) |
-| `fake_tree.py` | agency-calibrated regression tree, leaf table with P(real) and the manual review counts |
-| `hist_non_fake.py` | MLv histogram of the events kept as real by a rule (`--rule T1, T1T2 or current`) |
-| `bar_non_fake_by_class.py` | non-fake events per v20 class, current rule vs T1 |
+| `build_table.py` | one row per event with every stored score → pickle (`--review`, `--renass-match` optional) |
+| `auto_pick_features.py` | location features and dbclust acceptance flags from the PhaseNet-view picks (`--confirmed`) |
+| `clean_features.py` | SpectroCNN, MLv and silence features in the PhaseNet view |
+| `plot_pick_match.py` | manual vs PhaseNet pick time differences, P and S, against chance |
+| `feature_study.py` | common loading (p, folds by month), leak AUC, out-of-fold gradient boosting, frontier |
+| `clean_study.py` | leak check, importance, frontier, profiles, tree on the PhaseNet-view features |
+| `catboost_study.py` | CatBoost P(real) (Poisson, baseline log p), out-of-fold scores |
+| `period_study.py` | stability of one threshold over 2010-2014 / 2015-2019 / 2020-2023 |
+| `calib_study.py` | p with/without the station bins, month-bootstrap 95 % intervals |
+| `select_review.py`, `select_small_review.py` | blind review selections with SHAP reasons (fake_model.cbm) |
+| `fake_tree.py`, `hist_non_fake.py`, `bar_non_fake_by_class.py` | first study (stored features) |
 
-```bash
-python build_table.py alceste-2010_2023.db events_scores.pkl \
-    --review ~/gitlab/spectrocnn/Data/reviews/alceste-no-v18 --renass-match studies/magnitude/matched.csv
-python fake_tree.py events_scores.pkl --groups spectrocnn,silence,magnitude
-python hist_non_fake.py events_scores.pkl --rule T1
-python bar_non_fake_by_class.py events_scores.pkl
-```
+Reviews are built with spectrocnn `scripts/build_fake_rule_review.py` from the API waveform caches.
 
-## Results on Alceste 2010-2023 (MLv run mlv-2026-11, noise score noise-mlv-2026-11)
+## Results on Alceste 2010-2023 (601 576 PhaseNet-built events)
 
-| Rule | Events tagged fake | P(real) | Manual review (NOISE / EVENT) |
+| Rule | Tagged fake | Real lost, agency estimate (95 %) | Real small events lost (review) |
 |---|---|---|---|
-| **T1**: silence > 0.7 and noise score > 0.5 and frac_NO ≥ 0.5 | 242 493 | 0.46 % (up95 0.49 %) | 11 / 0 |
-| current rule (`spectrocnn_fake_reason`) | 255 833 | 0.99 % | |
-| T2 (not T1): noise score > 0.4 and silence > 0.4 | 37 839 | 9.4 % | |
-| current fakes in neither T1 nor T2 | 18 128 | 7.2 % | |
+| current rule | 252 309 | 0.34 % (0.28-0.40) | ≈ 680 |
+| T1 (PhaseNet view) | 242 161 | 0.67 % (0.58-0.78) | |
+| CatBoost, P(real) <= 1.13 % | 240 000 | 0.24 % (0.19-0.29) | ≈ 345 |
 
-The manual review alceste-no-v18 has 30 NOISE / 24 EVENT / 6 UNSURE; every EVENT has a noise score ≤ 0.21.
+Reviews (spectrocnn `Data/reviews/fake-rule-catboost`, `fake-rule-small-events`, 192 decisions): no real ordinary
+event among the tagged; small events (MLv < 0.5, 4-6 stations) are real in 38-88 % of the cases where the score said
+0.3-7 % (agencies catalogue almost none of them).
 
-Next: stratified visual review of T1-only, T2 and current-only fakes before turning T1 into an injectdb rule.
+**Conclusion**: never tag small events (MLv_a < 0.5 and <= 6 PhaseNet stations) fake, mark them doubtful.
+Total real lost: current rule ≈ 1 500 → ≈ 770 (0.31 %) with the protection, CatBoost ≈ 925 → ≈ 570 (0.24 %).
