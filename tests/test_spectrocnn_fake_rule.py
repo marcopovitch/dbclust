@@ -158,3 +158,93 @@ def test_needs_silence_table(tmp_path):
     add_spectrocnn_run(c, str(path), "r1", import_traces=False)
     with pytest.raises(ValueError, match="silence_scores"):
         apply_spectrocnn_event_type(c, "r1", noise_rule="fake_silence")
+
+
+# ---- small-event protection ----------------------------------------------------------------------------------
+
+def _small_conn(tmp_path, mlv, n_auto, n_manual=0, pred="EQ", n=5, k=4, agency=None):
+    """One event that fake_silence calls fake (noise_silent), with a preferred magnitude and picks."""
+    c = sqlite3.connect(":memory:")
+    create_tables(c.cursor())
+    t, src, js, nb = agency or ("earthquake", "spectrocnn", '{"SPECTROCNN": "earthquake"}', 0)
+    c.execute("INSERT INTO events (event_id, event_type, event_type_source, event_type_agencies_json, nb_agencies)"
+              " VALUES ('e1',?,?,?,?)", (t, src, js, nb))
+    c.execute("INSERT INTO origins (id, event_id, preferred) VALUES (1, 'e1', 1)")
+    c.execute("INSERT INTO silence_scores (origin_id, score) VALUES (1, 0.9)")
+    if mlv is not None:
+        c.execute("INSERT INTO magnitudes (id, origin_id, magnitude, preferred) VALUES ('m1', 1, ?, 1)", (mlv,))
+    picks = [(f"FR.S{i}", "automatic") for i in range(n_auto)] + [(f"FR.M{i}", "manual") for i in range(n_manual)]
+    for i, (sta, mode) in enumerate(picks):
+        c.execute("INSERT INTO picks (id, station_name, evaluation_mode) VALUES (?,?,?)", (f"p{i}", sta, mode))
+        c.execute("INSERT INTO arrivals (origin_id, pick_id, time_weight) VALUES (1, ?, 1.0)", (f"p{i}",))
+    c.commit()
+    path = tmp_path / "small.events.csv"
+    pd.DataFrame([_ev("e1", pred, n, k)]).to_csv(path, index=False)
+    add_spectrocnn_run(c, str(path), "r1", import_traces=False)
+    apply_spectrocnn_event_type(c, "r1", noise_rule="fake_silence", dry_run=False)
+    return c
+
+
+@pytest.mark.parametrize("mlv,n_auto,n_manual,protected", [
+    (0.3, 5, 0, True),        # small, 5 stations
+    (0.49, 6, 0, True),       # limits included: MLv < 0.5, <= 6 stations
+    (0.5, 5, 0, False),       # MLv 0.5 is not small
+    (0.3, 7, 0, False),       # 7 automatic stations
+    (0.3, 4, 5, True),        # manual picks do not count
+    (None, 4, 0, False),      # no magnitude: never protected
+])
+def test_small_event_protection(tmp_path, mlv, n_auto, n_manual, protected):
+    c = _small_conn(tmp_path, mlv, n_auto, n_manual)
+    r = _row(c, "e1")
+    if protected:
+        assert r["spectrocnn_fake_reason"] is None
+        assert r["spectrocnn_doubt_reason"] == "small_event"
+        assert (r["event_type"], r["event_type_certainty"]) == ("earthquake", "suspected")
+    else:
+        assert r["spectrocnn_fake_reason"] == "noise_silent"
+        assert r["spectrocnn_doubt_reason"] is None
+        assert (r["event_type"], r["event_type_certainty"]) == (NOISE_EVENT_TYPE, "known")
+    c.close()
+
+
+def test_small_event_v20_class_kept(tmp_path):
+    # a protected small event classified QB by v20 (all traces but one NO) keeps the v20 type
+    c = _small_conn(tmp_path, 0.2, 4, pred="QB")
+    r = _row(c, "e1")
+    assert (r["event_type"], r["spectrocnn_class"], r["event_type_certainty"]) == ("quarry blast", "QB", "suspected")
+    c.close()
+
+
+def test_small_event_all_no_is_earthquake(tmp_path):
+    c = _small_conn(tmp_path, 0.2, 4, pred="NO", n=4, k=4)
+    r = _row(c, "e1")
+    assert (r["event_type"], r["spectrocnn_class"], r["event_type_certainty"]) == ("earthquake", "NO", "suspected")
+    c.close()
+
+
+def test_small_event_agency_type_kept(tmp_path):
+    c = _small_conn(tmp_path, 0.2, 4, agency=("earthquake", "single:LDG", '{"LDG": "earthquake"}', 1))
+    r = _row(c, "e1")
+    assert (r["event_type"], r["event_type_source"]) == ("earthquake", "single:LDG")
+    assert (r["spectrocnn_doubt_reason"], r["event_type_certainty"]) == ("small_event", "known")
+    c.close()
+
+
+def test_untyped_skipped_not_fake_becomes_suspected(tmp_path):
+    c = sqlite3.connect(":memory:")
+    create_tables(c.cursor())
+    for i, (e, sil) in enumerate((("u_heard", 0.2), ("u_silent", 0.9), ("u_class", 0.1))):
+        c.execute("INSERT INTO events (event_id, nb_agencies) VALUES (?, 0)", (e,))
+        c.execute("INSERT INTO origins (id, event_id, preferred) VALUES (?,?,1)", (i + 1, e))
+        c.execute("INSERT INTO silence_scores (origin_id, score) VALUES (?,?)", (i + 1, sil))
+    c.commit()
+    path = tmp_path / "u.events.csv"
+    pd.DataFrame([_ev("u_class", "EQ", 5, 0), _skip("u_heard", "no usable trace (0 excluded)"),
+                  _skip("u_silent", "no usable trace (0 excluded)")]).to_csv(path, index=False)
+    add_spectrocnn_run(c, str(path), "r1", import_traces=False)
+    apply_spectrocnn_event_type(c, "r1", noise_rule="fake_silence", dry_run=False)
+    h, s = _row(c, "u_heard"), _row(c, "u_silent")
+    assert (h["event_type"], h["event_type_source"], h["event_type_certainty"], h["spectrocnn_doubt_reason"]) == \
+        ("earthquake", "spectrocnn", "suspected", "no_classification")
+    assert (s["event_type"], s["spectrocnn_fake_reason"]) == (NOISE_EVENT_TYPE, "no_usable_trace_silent")
+    c.close()

@@ -135,12 +135,27 @@ FAKE_MASS_MOVEMENT_SILENCE_MIN = 0.6   # mass_movement_noise
 FAKE_MASS_MOVEMENT_MAX_NON_NO = 2      # usable traces not labelled NO
 FAKE_REASONS = ("noise_silent", "no_usable_trace_silent", "mass_movement_noise")
 
+# Small-event protection (fake_silence): a small event seen by few PhaseNet stations is never called fake.
+# Blind reviews of Alceste 2010-2023 found 38-88 % real events among the small events (MLv < 0.5, 4-6 stations)
+# the scores called fake; the agencies catalogue almost none of them, so no rule trained or judged on the
+# agency catalogues sees them (dbclust scripts/analysis/fake_rule/README.md). Such an event is typed from
+# its v20 class, 'earthquake' when v20 says NO, with event_type_certainty 'suspected'.
+SMALL_EVENT_MLV_MAX = 0.5              # preferred magnitude strictly below
+SMALL_EVENT_MAX_STATIONS = 6           # distinct stations with a used automatic pick
+DOUBT_SMALL_EVENT = "small_event"
+# An event SpectroCNN could not classify, not fake (silence < threshold) and typed by nobody (no agency, no
+# earlier type): typed 'earthquake' with event_type_certainty 'suspected' instead of staying untyped.
+DOUBT_NO_CLASSIFICATION = "no_classification"
+SMALL_EVENT_TYPE = "earthquake"
+
 # New events columns (added by ALTER TABLE on older databases)
 SPECTROCNN_EVENT_COLUMNS = {
     "spectrocnn_run_id": "TEXT",
     "spectrocnn_class": "TEXT",
     "spectrocnn_noise_rule": "TEXT",
     "spectrocnn_fake_reason": "TEXT",
+    "spectrocnn_doubt_reason": "TEXT",
+    "event_type_certainty": "TEXT",   # QuakeML typeCertainty: 'known' or 'suspected'
 }
 
 SPECTROCNN_TABLES_SQL = [
@@ -2031,6 +2046,8 @@ def create_tables(cursor: sqlite3.Cursor, create_indexes: bool = False) -> None:
                 spectrocnn_class TEXT,
                 spectrocnn_noise_rule TEXT,
                 spectrocnn_fake_reason TEXT,
+                spectrocnn_doubt_reason TEXT,
+                event_type_certainty TEXT,
                 nb_agencies INTEGER,
                 agencies_list JSON,
                 agency_names TEXT,
@@ -3485,6 +3502,19 @@ def fake_reason(status, skip_reason, pred_class, n, k, n_ok, n_ok_NO, silence) -
     return None
 
 
+def small_event(mlv, n_auto_stations) -> bool:
+    """True for a small event seen by few PhaseNet stations: never called fake (see SMALL_EVENT_MLV_MAX).
+
+    mlv is the preferred magnitude of the preferred origin, n_auto_stations the number of distinct stations
+    with a used (time weight > 0) automatic pick. A missing value never protects.
+    """
+    def _ok(v):
+        return v is not None and not (isinstance(v, float) and math.isnan(v))
+
+    return _ok(mlv) and _ok(n_auto_stations) and mlv < SMALL_EVENT_MLV_MAX \
+        and n_auto_stations <= SMALL_EVENT_MAX_STATIONS
+
+
 def _file_sha256(path: str) -> str:
     import hashlib
 
@@ -3745,6 +3775,11 @@ def apply_spectrocnn_event_type(
     With noise_rule='fake_silence' the decision uses the silence score too (see fake_reason):
     fake events (skipped ones included) get class NO and type 'not existing', v20 NO events
     that are not fake keep their previous type, and events.spectrocnn_fake_reason is written.
+    A would-be fake small event (small_event: MLv < 0.5, <= 6 automatic stations) is protected instead:
+    no fake reason, spectrocnn_doubt_reason 'small_event', typed from its v20 class ('earthquake' for NO)
+    with events.event_type_certainty 'suspected'; every other event of the run gets 'known'.
+    A skipped event that is not fake and has no type at all (no agency, no earlier type) is typed
+    'earthquake' / 'suspected' with spectrocnn_doubt_reason 'no_classification'.
     With `dry_run` everything is rolled back and only the report is returned.
     """
     if noise_rule not in NOISE_RULES:
@@ -3757,6 +3792,7 @@ def apply_spectrocnn_event_type(
 
     fake_rule = noise_rule == FAKE_SILENCE_RULE
     silence_sql = "NULL"
+    small_sql = "NULL AS mlv, NULL AS n_auto_sta"
     silence_join = ""
     if fake_rule:
         if not cursor.execute(
@@ -3765,13 +3801,19 @@ def apply_spectrocnn_event_type(
             raise ValueError("noise rule fake_silence needs the silence_scores table (--add-silence-score)")
         # raw score of the preferred origin (the event_coordinates view rounds it to 2 decimals)
         silence_sql = "ss.score"
+        small_sql = """(SELECT m.magnitude FROM magnitudes m
+                         WHERE m.origin_id = o.id AND m.preferred = 1 LIMIT 1) AS mlv,
+                        (SELECT COUNT(DISTINCT p.station_name)
+                         FROM arrivals a JOIN picks p ON p.id = a.pick_id
+                         WHERE a.origin_id = o.id AND COALESCE(a.time_weight, 1) > 0
+                           AND COALESCE(p.evaluation_mode, '') != 'manual') AS n_auto_sta"""
         silence_join = """LEFT JOIN origins o ON o.event_id = e.event_id AND o.preferred = 1
                           LEFT JOIN silence_scores ss ON ss.origin_id = o.id"""
     df = pd.read_sql_query(
         f"""SELECT se.event_id, se.status, se.skip_reason, se.pred_class, se.hdq50, se.hdq50mad,
                   se.p_NO_median, se.n_traces, se.n_traces_NO, se.n_ok, se.n_ok_NO,
                   e.event_type AS old_event_type, e.event_type_source AS old_source,
-                  e.nb_agencies, {silence_sql} AS silence
+                  e.nb_agencies, {silence_sql} AS silence, {small_sql}
            FROM spectrocnn_events se JOIN events e ON e.event_id = se.event_id
            {silence_join}
            WHERE se.run_id = ?""",
@@ -3789,13 +3831,21 @@ def apply_spectrocnn_event_type(
         ]
     else:
         df["fake_reason"] = None
+    # small-event protection: a would-be fake small event is typed 'suspected' instead
+    df["doubt_reason"] = [
+        DOUBT_SMALL_EVENT if fr is not None and small_event(m, ns) else None
+        for fr, m, ns in zip(df["fake_reason"], df["mlv"], df["n_auto_sta"])
+    ]
+    doubt_all = df["doubt_reason"].notna()
+    df.loc[doubt_all, "fake_reason"] = None
     df["fake"] = df["fake_reason"].notna()
     df["category"] = [
         _spectrocnn_category(t, s) for t, s in zip(df["old_event_type"], df["old_source"])
     ]
     # fake_silence also types the skipped events it calls fake; other skipped rows only get the run id
-    cls = df[(df["status"] == "classified") | df["fake"]].copy()
-    skipped = df[(df["status"] == "skipped") & ~df["fake"]]
+    cls = df[(df["status"] == "classified") | df["fake"] | doubt_all].copy()
+    skipped = df[(df["status"] == "skipped") & ~df["fake"] & ~doubt_all]
+    untyped = skipped[skipped["old_event_type"].isna() & skipped["old_source"].isna()]
 
     n = cls["n_traces"].fillna(0).astype(int)
     k = cls["n_traces_NO"].fillna(0).astype(int)
@@ -3811,12 +3861,17 @@ def apply_spectrocnn_event_type(
     if fake_rule:
         # v20 NO that the silence score does not confirm: no v20 type, the previous one stays
         cls.loc[(cls["spectrocnn_class"] == "NO") & ~cls["fake"], "new_event_type"] = None
+    doubt = cls["doubt_reason"].notna()
+    cls.loc[doubt & cls["new_event_type"].isna(), "new_event_type"] = SMALL_EVENT_TYPE
     cls["probability"] = cls["hdq50"].where(~cls["turned_noise"], cls["p_NO_median"])
     cls["certainty"] = cls["hdq50mad"].where(~cls["turned_noise"], None)
     has_type = cls["new_event_type"].notna()
     cls["write_type"] = has_type & ((cls["category"] == "null") | (
         (cls["category"] == "spectrocnn") & bool(overwrite_spectrocnn)
     ))
+    # the agency's type stays 'known'; a type written from v20 is 'suspected' for a protected small event
+    cls["type_certainty"] = ["suspected" if d and c != "agency" else "known"
+                             for d, c in zip(doubt, cls["category"])]
     changed = cls[cls["write_type"] & (cls["new_event_type"] != cls["old_event_type"])]
 
     def counts(where: str = "") -> dict:
@@ -3842,22 +3897,33 @@ def apply_spectrocnn_event_type(
                    PRIMARY KEY (event_id, agency_name))"""
         )
         cursor.executemany(
-            "UPDATE events SET spectrocnn_run_id = ?, spectrocnn_fake_reason = NULL WHERE event_id = ?",
+            """UPDATE events SET spectrocnn_run_id = ?, spectrocnn_fake_reason = NULL,
+                      spectrocnn_doubt_reason = NULL WHERE event_id = ?""",
             [(run_id, e) for e in skipped["event_id"]],
         )
+        if fake_rule:
+            cursor.executemany(
+                """UPDATE events SET event_type = ?, event_type_source = 'spectrocnn',
+                          event_type_agencies_json = ?, event_type_certainty = 'suspected',
+                          spectrocnn_doubt_reason = ?
+                   WHERE event_id = ?""",
+                [(SMALL_EVENT_TYPE, json.dumps({"SPECTROCNN": SMALL_EVENT_TYPE}), DOUBT_NO_CLASSIFICATION, e)
+                 for e in untyped["event_id"]],
+            )
         station_count = [
             None if st == "skipped" else int(nt) for st, nt in zip(cls["status"], n)
         ]
         cursor.executemany(
             """UPDATE events SET spectrocnn_probability = ?, spectrocnn_station_count = ?,
                       spectrocnn_certainty = ?, spectrocnn_class = ?, spectrocnn_run_id = ?,
-                      spectrocnn_noise_rule = ?, spectrocnn_fake_reason = ?
+                      spectrocnn_noise_rule = ?, spectrocnn_fake_reason = ?, spectrocnn_doubt_reason = ?,
+                      event_type_certainty = ?
                WHERE event_id = ?""",
             [
-                (_nan_none(p), nt, _nan_none(c), sc, run_id, noise_rule, _nan_none(fr), e)
-                for e, p, nt, c, sc, fr in zip(
+                (_nan_none(p), nt, _nan_none(c), sc, run_id, noise_rule, _nan_none(fr), _nan_none(dr), tc, e)
+                for e, p, nt, c, sc, fr, dr, tc in zip(
                     cls["event_id"], cls["probability"], station_count, cls["certainty"],
-                    cls["spectrocnn_class"], cls["fake_reason"]
+                    cls["spectrocnn_class"], cls["fake_reason"], cls["doubt_reason"], cls["type_certainty"]
                 )
             ],
         )
@@ -3937,6 +4003,8 @@ def apply_spectrocnn_event_type(
             "0": int((nbf == 0).sum()), "1": int((nbf == 1).sum()), ">=2": int((nbf >= 2).sum()),
         }
         result["silence_missing"] = int(df["silence"].isna().sum())
+        result["doubtful_small_events"] = int(doubt_all.sum())
+        result["unclassified_typed_suspected"] = len(untyped)
     print(
         f"  spectrocnn event_type ({'DRY RUN, nothing written' if dry_run else 'committed'}), "
         f"run '{run_id}', rule {noise_rule}:"
@@ -3947,6 +4015,9 @@ def apply_spectrocnn_event_type(
     if fake_rule:
         print(f"    fake by reason: {result['fake_by_reason']}; by nb_agencies (agency type kept): "
               f"{result['fake_by_nb_agencies']}; events without silence score: {result['silence_missing']}")
+        print(f"    small events protected (MLv < {SMALL_EVENT_MLV_MAX}, <= {SMALL_EVENT_MAX_STATIONS} automatic "
+              f"stations), typed 'suspected' instead of fake: {result['doubtful_small_events']}")
+        print(f"    skipped, not fake and untyped -> earthquake 'suspected': {result['unclassified_typed_suspected']}")
     for (old, new), c in sorted(crosstab.items(), key=lambda x: -x[1]):
         print(f"      {old} -> {new}: {c}")
     return result
