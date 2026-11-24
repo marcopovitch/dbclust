@@ -86,6 +86,7 @@ pythonpath = ["."]
 packages = ["dbclust", "dbclust.executors", "dbclust.db", "Utils", "fdsnws"]
 
 [project.scripts]
+magnitude-noise-score = "dbclust.magnitude_noise_score:main"
 fdsnws-server = "fdsnws.server:main"
 dbclust = "dbclust.runner:main"
 dbclust-parsl = "dbclust.runner_parsl:main"

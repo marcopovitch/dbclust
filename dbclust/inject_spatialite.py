@@ -62,6 +62,14 @@ from dbclust.gap import compute_azimuthal_gap
 from dbclust.gap import compute_secondary_azimuthal_gap
 from dbclust.gt5 import compute_cpq
 from dbclust.gt5 import compute_gallacher_gt5_score_obspy
+from dbclust.magnitude_run import add_magnitude_run
+from dbclust.magnitude_run import ensure_magnitude_schema
+from dbclust.magnitude_run import MAGNITUDE_TABLES_SQL
+from dbclust.magnitude_run import set_preferred_magnitude
+from dbclust.noise_score import add_noise_score
+from dbclust.noise_score import ensure_noise_score_schema
+from dbclust.noise_score import EVENT_REVIEW_VIEW
+from dbclust.noise_score import NOISE_SCORE_TABLES_SQL
 from dbclust.gt5 import compute_gt5_score
 from dbclust.localization_error import get_erh_erz
 from dbclust.localization_quality import classify_Michele_mod2
@@ -245,6 +253,8 @@ EVENT_COORDINATES_VIEW = """
         m.magnitude,
         m.magnitude_type,
         m.uncertainty AS magnitude_uncertainty,
+        m.station_count AS magnitude_station_count,
+        m.quality AS magnitude_quality,
         o.used_station_count, o.used_phase_count, o.P_count, o.S_count,
         o.minimum_distance AS minimum_distance_deg,
         o.maximum_distance AS maximum_distance_deg,
@@ -2137,7 +2147,9 @@ def create_tables(cursor: sqlite3.Cursor, create_indexes: bool = False) -> None:
                 magnitude_type TEXT,
                 evaluation_mode TEXT,
                 method_id TEXT,
-                preferred BOOLEAN
+                preferred BOOLEAN,
+                run_id TEXT,
+                quality TEXT
             );
             """,
             """
@@ -2148,7 +2160,13 @@ def create_tables(cursor: sqlite3.Cursor, create_indexes: bool = False) -> None:
                 uncertainty DOUBLE,
                 magnitude_type TEXT,
                 method_id TEXT,
-                waveform_id TEXT
+                waveform_id TEXT,
+                run_id TEXT,
+                event_id TEXT,
+                station_name TEXT,
+                amplitude_id TEXT,
+                distance_km DOUBLE,
+                status TEXT
             );
             """,
             """
@@ -2187,7 +2205,7 @@ def create_tables(cursor: sqlite3.Cursor, create_indexes: bool = False) -> None:
                 exclude_stations TEXT
             );
             """,
-        ] + SPECTROCNN_TABLES_SQL
+        ] + SPECTROCNN_TABLES_SQL + MAGNITUDE_TABLES_SQL + NOISE_SCORE_TABLES_SQL
 
         for sql in tables_sql:
             cursor.execute(sql)
@@ -2359,6 +2377,14 @@ def refresh_event_coordinates_view(conn: sqlite3.Connection):
             srid=4326,
             geom_type=1,  # POINT
             coord_dim=2,  # XY
+        )
+
+        # event_review: every event, fake ones included, with magnitude quality and noise score (QGIS only;
+        # the QuakeML export and fdsnws keep reading event_coordinates)
+        cursor.execute("DROP VIEW IF EXISTS event_review;")
+        cursor.execute(EVENT_REVIEW_VIEW)
+        register_geometry_for_view(
+            conn=conn, view_name="event_review", geometry_column="geometry", srid=4326, geom_type=1, coord_dim=2
         )
 
         # Print statistics about the refreshed view
@@ -4384,6 +4410,10 @@ def ensure_required_columns_exist(conn: sqlite3.Connection) -> None:
                 )
 
         conn.commit()
+        # batch magnitude runs: run tables + run columns of magnitudes / station_magnitudes
+        ensure_magnitude_schema(conn)
+        # noise scores (read by the event_review view)
+        ensure_noise_score_schema(conn)
         logger.info("All required columns verified/added successfully.")
 
     except Exception as e:
@@ -4544,6 +4574,9 @@ def apply_database_enhancements(args) -> None:
                 args.add_silence_score,
                 args.add_spectrocnn_run,
                 args.apply_spectrocnn_event_type,
+                args.add_magnitude_run,
+                args.set_preferred_magnitude,
+                args.add_noise_score,
                 args.refresh_view,
             ]
         ):
@@ -4641,6 +4674,39 @@ def apply_database_enhancements(args) -> None:
                     replace=args.replace_silence_scores,
                 )
 
+            if args.add_magnitude_run:
+                print("Importing magnitude run...")
+                add_magnitude_run(
+                    conn,
+                    args.add_magnitude_run,
+                    args.magnitude_run_id,
+                    stations_csv=args.magnitude_stations,
+                    run_json=args.magnitude_run_json,
+                    magnitude_type=args.magnitude_type,
+                    replace=args.replace_magnitude_run,
+                    dry_run=not args.commit_magnitude,
+                )
+            if args.set_preferred_magnitude:
+                print("Setting the preferred magnitude...")
+                set_preferred_magnitude(
+                    conn,
+                    args.magnitude_run_id,
+                    magnitude_type=args.magnitude_type,
+                    force=args.force_preferred_magnitude,
+                    dry_run=not args.commit_magnitude,
+                )
+            if args.add_noise_score:
+                print("Importing noise score...")
+                add_noise_score(
+                    conn,
+                    args.add_noise_score,
+                    args.noise_score_id,
+                    meta_json=args.noise_score_json,
+                    magnitude_run_id=args.magnitude_run_id,
+                    replace=args.replace_noise_score,
+                    dry_run=not args.commit_noise_score,
+                )
+
             if any(
                 [
                     args.compute_station_scores,
@@ -4657,6 +4723,9 @@ def apply_database_enhancements(args) -> None:
                     args.add_silence_score,
                     args.add_spectrocnn_run,
                     args.apply_spectrocnn_event_type,
+                    args.add_magnitude_run,
+                    args.set_preferred_magnitude,
+                    args.add_noise_score,
                     args.refresh_view,
                 ]
             ):
@@ -5105,6 +5174,72 @@ def parse_arguments() -> argparse.Namespace:
         help="With --apply-spectrocnn-event-type: write one row per changed event.",
     )
     enhancement_group.add_argument(
+        "--add-magnitude-run",
+        type=validate_file_exists,
+        metavar="EVENTS_CSV",
+        help="Import a batch magnitude run of seisweb-batch-magnitude (merged <prefix>.events.csv; "
+        "<prefix>.stations.csv and <prefix>.run.json are read next to it). Never sets the preferred "
+        "magnitude. Dry run unless --commit-magnitude.",
+    )
+    enhancement_group.add_argument(
+        "--magnitude-run-id",
+        help="Run id for --add-magnitude-run / --set-preferred-magnitude.",
+    )
+    enhancement_group.add_argument(
+        "--magnitude-stations", type=validate_file_exists,
+        help="With --add-magnitude-run: stations CSV (default <prefix>.stations.csv).",
+    )
+    enhancement_group.add_argument(
+        "--magnitude-run-json", type=validate_file_exists,
+        help="With --add-magnitude-run: run.json of one shard, for the provenance "
+        "(default <prefix>.run.json if present).",
+    )
+    enhancement_group.add_argument(
+        "--magnitude-type", default="MLv",
+        help="Magnitude type of the run (default %(default)s).",
+    )
+    enhancement_group.add_argument(
+        "--replace-magnitude-run", action="store_true",
+        help="With --add-magnitude-run: replace an existing run with the same id.",
+    )
+    enhancement_group.add_argument(
+        "--set-preferred-magnitude", action="store_true",
+        help="Make the run's magnitude of the preferred origin the preferred magnitude (fake events "
+        "included), except for events whose preferred magnitude comes from an agency. "
+        "Dry run unless --commit-magnitude.",
+    )
+    enhancement_group.add_argument(
+        "--force-preferred-magnitude", action="store_true",
+        help="With --set-preferred-magnitude: also replace a preferred agency magnitude.",
+    )
+    enhancement_group.add_argument(
+        "--commit-magnitude", action="store_true",
+        help="With --add-magnitude-run / --set-preferred-magnitude: actually write (default: dry run).",
+    )
+    enhancement_group.add_argument(
+        "--add-noise-score",
+        type=validate_file_exists,
+        metavar="CSV",
+        help="Import a per-event noise score of magnitude-noise-score (<csv> and its .json) and make "
+        "it the active score of the event_review view. Dry run unless --commit-noise-score.",
+    )
+    enhancement_group.add_argument(
+        "--noise-score-id",
+        help="Score id for --add-noise-score.",
+    )
+    enhancement_group.add_argument(
+        "--noise-score-json", type=validate_file_exists,
+        help="With --add-noise-score: model metadata (default <csv without .csv>.json if present).",
+    )
+    enhancement_group.add_argument(
+        "--replace-noise-score", action="store_true",
+        help="With --add-noise-score: replace an existing score with the same id.",
+    )
+    enhancement_group.add_argument(
+        "--commit-noise-score", action="store_true",
+        help="With --add-noise-score: actually write (default: dry run).",
+    )
+    enhancement_group.add_argument(
         "--refresh-view",
         action="store_true",
         help="Refresh the event_coordinates view.",
@@ -5152,6 +5287,14 @@ def parse_arguments() -> argparse.Namespace:
         parser.error("--spectrocnn-run-id is required with --add-spectrocnn-run and --apply-spectrocnn-event-type")
     if args.commit_event_type and not args.apply_spectrocnn_event_type:
         parser.error("--commit-event-type requires --apply-spectrocnn-event-type")
+    if (args.add_magnitude_run or args.set_preferred_magnitude) and not args.magnitude_run_id:
+        parser.error("--magnitude-run-id is required with --add-magnitude-run and --set-preferred-magnitude")
+    if args.commit_magnitude and not (args.add_magnitude_run or args.set_preferred_magnitude):
+        parser.error("--commit-magnitude requires --add-magnitude-run or --set-preferred-magnitude")
+    if args.add_noise_score and not args.noise_score_id:
+        parser.error("--noise-score-id is required with --add-noise-score")
+    if args.commit_noise_score and not args.add_noise_score:
+        parser.error("--commit-noise-score requires --add-noise-score")
 
     if args.batch_size <= 0:
         parser.error("--batch-size must be a positive integer")
@@ -5189,6 +5332,9 @@ def parse_arguments() -> argparse.Namespace:
                 args.add_silence_score,
                 args.add_spectrocnn_run,
                 args.apply_spectrocnn_event_type,
+                args.add_magnitude_run,
+                args.set_preferred_magnitude,
+                args.add_noise_score,
                 args.refresh_view,
             ]
         )
@@ -5397,6 +5543,9 @@ def main():
             args.add_silence_score,
             args.add_spectrocnn_run,
             args.apply_spectrocnn_event_type,
+            args.add_magnitude_run,
+            args.set_preferred_magnitude,
+            args.add_noise_score,
             args.refresh_view,
         ]
 
@@ -5454,6 +5603,9 @@ def main():
             "add_silence_score": args.add_silence_score,
             "add_spectrocnn_run": args.add_spectrocnn_run,
             "apply_spectrocnn_event_type": args.apply_spectrocnn_event_type,
+            "add_magnitude_run": args.add_magnitude_run,
+            "set_preferred_magnitude": args.set_preferred_magnitude,
+            "add_noise_score": args.add_noise_score,
             "refresh_view": args.refresh_view,
         }
         print(
