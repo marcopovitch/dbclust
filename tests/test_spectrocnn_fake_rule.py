@@ -94,6 +94,12 @@ def test_merged_csv_import(conn):
     (("classified", None, "QB", 6, 4, 6, 4, 0.9), None),            # not RS/LS
     (("classified", None, "EQ", 4, 4, 4, 4, None), None),
     (("classified", None, "EQ", 4, 4, 4, 4, math.nan), None),
+    (("classified", None, "QB", 8, 6, 8, 6, 0.8), "noise_silent_2"),   # 75 % NO, 2 others, silence 0.8
+    (("classified", None, "QB", 11, 9, 11, 9, 0.85), "noise_silent_2"),
+    (("classified", None, "QB", 8, 6, 8, 6, 0.79), None),              # silence < 0.8
+    (("classified", None, "EQ", 7, 5, 7, 5, 0.9), None),               # 71 % NO
+    (("classified", None, "EQ", 9, 6, 9, 6, 0.9), None),               # 3 others
+    (("classified", None, "LS", 8, 6, 8, 6, 0.7), "mass_movement_noise"),  # mass movement first
 ])
 def test_fake_reason(args, want):
     assert fake_reason(*args) == want

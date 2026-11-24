@@ -133,7 +133,8 @@ DEFAULT_NOISE_RULE = "ge75_le1"
 FAKE_SILENCE_MIN = 0.4                 # noise_silent and no_usable_trace_silent
 FAKE_MASS_MOVEMENT_SILENCE_MIN = 0.6   # mass_movement_noise
 FAKE_MASS_MOVEMENT_MAX_NON_NO = 2      # usable traces not labelled NO
-FAKE_REASONS = ("noise_silent", "no_usable_trace_silent", "mass_movement_noise")
+FAKE_SILENT_2_SILENCE_MIN = 0.8        # noise_silent_2: >= 75 % NO with exactly 2 other traces
+FAKE_REASONS = ("noise_silent", "no_usable_trace_silent", "mass_movement_noise", "noise_silent_2")
 
 # Small-event protection (fake_silence): a small event seen by few PhaseNet stations is never called fake.
 # Blind reviews of Alceste 2010-2023 found 38-88 % real events among the small events (MLv < 0.5, 4-6 stations)
@@ -3477,6 +3478,9 @@ def fake_reason(status, skip_reason, pred_class, n, k, n_ok, n_ok_NO, silence) -
     - no_usable_trace_silent: skipped for "no usable trace", silence >= 0.4
     - mass_movement_noise: class RS or LS, <= 2 usable traces not NO (n_ok - n_ok_NO),
       silence >= 0.6 (v20 puts noise in RS/LS)
+    - noise_silent_2: classified, >= 75 % of the traces NO and exactly 2 others, silence >= 0.8
+      (Alceste 2010-2023: 4 346 more fakes for ~48 real events lost by the agency estimate; with
+      silence >= 0.4 the 5 865 events would hold 2.6 % real events)
     """
     def _num(v):
         return None if v is None or (isinstance(v, float) and math.isnan(v)) else v
@@ -3499,6 +3503,9 @@ def fake_reason(status, skip_reason, pred_class, n, k, n_ok, n_ok_NO, silence) -
             and (n_ok - n_ok_NO) <= FAKE_MASS_MOVEMENT_MAX_NON_NO \
             and silence >= FAKE_MASS_MOVEMENT_SILENCE_MIN:
         return "mass_movement_noise"
+    if n is not None and k is not None and int(n) - int(k) == 2 and is_noise(int(n), int(k), "ge75_le2") \
+            and silence >= FAKE_SILENT_2_SILENCE_MIN:
+        return "noise_silent_2"
     return None
 
 
