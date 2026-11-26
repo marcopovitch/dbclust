@@ -48,14 +48,52 @@ CHUNK = 2_000_000
 
 
 def station_features(stations: pd.DataFrame) -> pd.DataFrame:
-    """Per-event features from station rows (vectorised; one row per event_id)."""
+    """Per-event features from station rows (vectorised; one row per event_id).
+
+    Input: one row per (event, station) of a batch MLv run. Only stations with a finite MLv and a positive
+    Wood-Anderson amplitude are used (the amplitude is log-transformed).
+
+    Output features (one row per event_id), with the behaviour expected on a real event vs a noise window:
+
+    - n_sta: stations kept (all stations with an MLv, not only those used in the network MLv).
+    - MLv_mean_all, MLv_std_all: mean / sample std (ddof=1, NaN for 1 station) of the station MLv. A real event
+      has consistent station MLv (small std); on noise they scatter.
+    - snr_med, snr_max: median / max station SNR of the amplitude measurement.
+    - frac_snr3: fraction of stations with SNR >= 3. Low on noise windows.
+    - period_med: median period (s) of the measured amplitude.
+    - tmax_frac_med: median position of the amplitude maximum within its measurement window, 0 = window start,
+      1 = window end (NaN for an empty window). On a real event the maximum sits at the S/Lg arrival; on noise
+      it falls anywhere, often on a window edge.
+    - dmin_km, dmax_km: epicentral distance range of the stations.
+    - slope_loga_logd: least-squares slope of log10(amplitude) vs log10(distance). Negative on a real event
+      (geometric spreading + attenuation); about 0 on noise (flat amplitude).
+    - slope_mlv_logd: slope of the station MLv vs log10(distance). MLv = log10(A) - log10(A0(d)): about 0 when the
+      amplitude decays as the -log10(A0) correction assumes (real event); positive on noise, where the -log10(A0)
+      correction grows with distance while A stays flat.
+    - r_loga_logd: Pearson correlation of log10(amplitude) vs log10(distance). Close to -1 on a real event,
+      close to 0 on noise.
+
+    The three regression features are NaN when fewer than 3 stations are kept or when the stations span less than
+    MIN_LOGD_SPAN in log10(distance) (all at about the same distance: the slope is undefined). The classifier
+    (HistGradientBoosting) handles NaN natively.
+
+    Note: n_sta and MLv_mean_all are computed but not in FEATURES (the model uses the event-level n_used and MLv).
+    """
+    # Keep stations usable for log-amplitude regressions.
     s = stations[np.isfinite(stations["MLv"]) & (stations["amplitude_mm"] > 0)].copy()
+    # x = log10(distance in km), clamped at 1 km so that a station at the epicentre does not give log10(0).
     s["x"] = np.log10(np.maximum(s["distance_km"].to_numpy(), 1.0))
+    # la = log10(Wood-Anderson amplitude in mm).
     s["la"] = np.log10(s["amplitude_mm"].to_numpy())
+    # tfrac = relative position of the amplitude maximum in [window_begin, window_end] (NaN if the window is empty;
+    # the inner np.where only avoids a division by zero, those rows are NaN anyway).
     span = (s["window_end"] - s["window_begin"]).to_numpy()
     s["tfrac"] = np.where(span > 0, (s["amp_time_rel"] - s["window_begin"]).to_numpy() / np.where(span > 0, span, 1),
                           np.nan)
+    # 1.0 if the station SNR >= 3: its per-event mean is the fraction of good-SNR stations.
     s["snr3"] = (s["snr"] >= 3).astype(float)
+    # Squares and cross products: per-event sums of these give the regressions in a single groupby pass
+    # (no Python loop over events).
     for c in ("x", "la", "MLv"):
         s[f"{c}2"] = s[c] ** 2
     s["x_la"] = s["x"] * s["la"]
@@ -67,11 +105,18 @@ def station_features(stations: pd.DataFrame) -> pd.DataFrame:
               dmin_km=("distance_km", "min"), dmax_km=("distance_km", "max"),
               sx=("x", "sum"), sla=("la", "sum"), sm=("MLv", "sum"), sx2=("x2", "sum"), sla2=("la2", "sum"),
               sxla=("x_la", "sum"), sxm=("x_m", "sum"), xmin=("x", "min"), xmax=("x", "max"))
+    # Centred sums of squares / cross products from the raw sums (Sxx = sum(x^2) - (sum x)^2 / n, etc.):
+    #   vx = Sxx, vla = Syy (y = log10 A), cxla = Sxy (x, log10 A), cxm = Sxy (x, MLv).
+    # Then OLS slope = Sxy / Sxx and Pearson r = Sxy / sqrt(Sxx * Syy). The one-pass formula can lose precision
+    # when the mean is large compared to the spread; here x is in [0, ~3.5] and log10 A in a few units, so the
+    # cancellation is negligible.
     n = a["n_sta"].astype(float)
     vx = a["sx2"] - a["sx"] ** 2 / n
     vla = a["sla2"] - a["sla"] ** 2 / n
     cxla = a["sxla"] - a["sx"] * a["sla"] / n
     cxm = a["sxm"] - a["sx"] * a["sm"] / n
+    # A slope needs at least 3 stations and a distance spread (MIN_LOGD_SPAN = 0.05 in log10, i.e. dmax/dmin
+    # >= ~1.12); otherwise vx is ~0 and the slope is meaningless.
     ok = (n >= 3) & ((a["xmax"] - a["xmin"]) >= MIN_LOGD_SPAN)
     with np.errstate(divide="ignore", invalid="ignore"):
         a["slope_loga_logd"] = np.where(ok, cxla / vx, np.nan)
