@@ -83,6 +83,20 @@ phase_order = ["Pg", "Sg", "Pn", "Sn", "P", "S"]
 # set time_weight tolerance
 time_weight_tolerance = 0.01
 
+
+def _is_weighted(arrival) -> bool:
+    """True when NLLoc actually used the arrival (non-null time_weight)."""
+    return arrival.time_weight is not None and not isclose(
+        arrival.time_weight, 0, abs_tol=time_weight_tolerance
+    )
+
+
+def _arrival_label(arrival, picks_by_id: dict) -> str:
+    """'STA.phase' label of an arrival, for logs."""
+    pk = picks_by_id.get(arrival.pick_id)
+    sta = pk.waveform_id.station_code if pk is not None and pk.waveform_id else "?"
+    return f"{sta}.{arrival.phase}"
+
 # Below this fraction of pass-1 arrivals still active (time_weight > 0), the
 # pass-1 position is considered too under-determined to trust for a
 # cross-family (P<->S) phase relabel decision. See cleanup_picks_and_relabel_picks.
@@ -480,6 +494,10 @@ class NllLoc(object):
         time_weight_outlier_mad_factor: float = 3.0,  # MAD multiplier for outlier threshold (higher = less aggressive)
         time_weight_outlier_min_picks: int = 5,  # minimum picks needed to compute MAD statistics
         time_weight_outlier_absolute_threshold: Optional[float] = None,  # absolute threshold for time_weight (regardless of MAD)
+        enable_residual_outlier_filter: bool = False,  # enable MAD-based outlier detection on pass-2 time residuals (two-source clusters hidden by a mixed fit)
+        residual_outlier_mad_factor: float = 3.0,  # MAD multiplier for the residual outlier threshold (higher = less aggressive)
+        residual_outlier_min_picks: int = 5,  # minimum weighted picks needed to compute residual MAD statistics
+        residual_outlier_abs_floor_s: float = 2.0,  # absolute floor (s) of the residual threshold
         cleanup_tmp_on_error: bool = True,  # remove per-cluster NLL tmp dir on early-return/error paths
         # --- Reserve S-pick consolidation (opt-in, see ReservePickConfig) ---
         reserve_enabled: bool = False,  # complete stations with active P and no S using the reserve pool
@@ -551,6 +569,10 @@ class NllLoc(object):
         self.time_weight_outlier_mad_factor = time_weight_outlier_mad_factor
         self.time_weight_outlier_min_picks = time_weight_outlier_min_picks
         self.time_weight_outlier_absolute_threshold = time_weight_outlier_absolute_threshold
+        self.enable_residual_outlier_filter = enable_residual_outlier_filter
+        self.residual_outlier_mad_factor = residual_outlier_mad_factor
+        self.residual_outlier_min_picks = residual_outlier_min_picks
+        self.residual_outlier_abs_floor_s = residual_outlier_abs_floor_s
         self.reserve_enabled = reserve_enabled
         self.reserve_tt_tolerance_s = reserve_tt_tolerance_s
         self.reserve_ps_diff_tolerance_s = reserve_ps_diff_tolerance_s
@@ -566,7 +588,10 @@ class NllLoc(object):
         logger.info(
             f"NllLoc initialized: MAD filter={'enabled' if enable_time_weight_outlier_filter else 'disabled'}, "
             f"factor={time_weight_outlier_mad_factor}, min_picks={time_weight_outlier_min_picks}, "
-            f"absolute_threshold={time_weight_outlier_absolute_threshold}"
+            f"absolute_threshold={time_weight_outlier_absolute_threshold}, "
+            f"residual filter={'enabled' if enable_residual_outlier_filter else 'disabled'} "
+            f"(factor={residual_outlier_mad_factor}, min_picks={residual_outlier_min_picks}, "
+            f"floor={residual_outlier_abs_floor_s}s)"
             + (
                 f", reserve_pick={'enabled' if reserve_enabled else 'disabled'} "
                 f"(tt_tol={reserve_tt_tolerance_s}s, ps_diff_tol={reserve_ps_diff_tolerance_s}s, "
@@ -1869,6 +1894,18 @@ class NllLoc(object):
                 # so this is where picks of a foreign event merged into the
                 # cluster are caught, with the reliable pass-2 geometry.
                 mad_outliers_pass2 = self._detect_mad_outliers(event2, orig2)
+                # Residual-MAD outliers: two-source clusters hidden by a mixed
+                # NLL fit (time_weight stays normal on both groups, so the
+                # weight-based filter above finds nothing). The pass-2
+                # residuals expose the split: the minority group is offset by
+                # seconds. Feed them to the same pass-3 machine below.
+                # Arrivals already flagged by the time_weight MAD (typically the
+                # null-weight ones) are not counted twice.
+                residual_outliers_pass2 = [
+                    a
+                    for a in self._detect_residual_outliers(event2, orig2)
+                    if a not in mad_outliers_pass2
+                ]
                 polygon_outliers_pass2 = []
                 if (
                     self.use_pick_zone
@@ -1886,7 +1923,7 @@ class NllLoc(object):
                             zone,
                             self.min_score_threshold_pick_zone,
                         )
-                        if a not in mad_outliers_pass2
+                        if a not in mad_outliers_pass2 and a not in residual_outliers_pass2
                     ]
                 # Pass-2 geometry is the reliable one: automatic arrivals
                 # beyond a gap_dist_max_km gap are rejected for good. The
@@ -1896,7 +1933,11 @@ class NllLoc(object):
                 # only targets automatic arrivals, so mixed events are covered.
                 gap_outliers_pass2 = []
                 if self.gap_dist_max_km is not None:
-                    already_flagged = mad_outliers_pass2 + polygon_outliers_pass2
+                    already_flagged = (
+                        mad_outliers_pass2
+                        + polygon_outliers_pass2
+                        + residual_outliers_pass2
+                    )
                     gap_outliers_pass2 = [
                         a
                         for a in get_arrival_with_distance_gap_greater_than(
@@ -1911,7 +1952,10 @@ class NllLoc(object):
                             f"flagged for removal before pass 3"
                         )
                 outliers_pass2 = (
-                    mad_outliers_pass2 + polygon_outliers_pass2 + gap_outliers_pass2
+                    mad_outliers_pass2
+                    + polygon_outliers_pass2
+                    + gap_outliers_pass2
+                    + residual_outliers_pass2
                 )
                 if outliers_pass2:
                     outlier_pick_ids = {a.pick_id for a in outliers_pass2}
@@ -1926,10 +1970,12 @@ class NllLoc(object):
                         and not isclose(a.time_weight, 0, abs_tol=time_weight_tolerance)
                     )
                     logger.info(
-                        f"Pass 3 (MAD post-filter): {len(outliers_pass2)} outlier(s) removed "
-                        f"({len(mad_outliers_pass2)} MAD, {len(polygon_outliers_pass2)} outside "
-                        f"zone polygon after pass 2; {n_used_outliers} with a non-null "
-                        f"pass-2 weight), "
+                        f"Pass 3 (outlier post-filter): {len(outliers_pass2)} outlier(s) removed "
+                        f"({len(mad_outliers_pass2)} time_weight MAD, "
+                        f"{len(polygon_outliers_pass2)} outside zone polygon after pass 2, "
+                        f"{len(residual_outliers_pass2)} time-residual MAD, "
+                        f"{len(gap_outliers_pass2)} beyond the pass-2 gap; "
+                        f"{n_used_outliers} with a non-null pass-2 weight), "
                         f"{len(picks3)} picks remaining — relaunching NLL."
                     )
                     if len(picks3) >= self.nll_min_phase:
@@ -3600,6 +3646,95 @@ class NllLoc(object):
             logger.info(f"MAD filter: {len(outlier_arrivals)} outlier(s) flagged")
 
         return outlier_arrivals
+
+    def _detect_residual_outliers(self, event: Event, origin: Origin) -> list:
+        """
+        Detect time_residual outliers using Median Absolute Deviation (MAD).
+
+        Complements _detect_mad_outliers, which operates on NLLoc time_weight.
+        Two-source clusters (foreign picks merged into a dense swarm event)
+        defeat the time_weight filter: NLLoc assigns "normal" weights to the
+        whole mixed set and a compromise location that hides the split in the
+        RMS. The pass-2 residuals, however, expose it: the minority group is
+        offset by seconds while the majority fits within the model sigma.
+
+        Rule (absolute value of the pass-2 time_residual, seconds):
+        flag arrivals with |residual| > max(median(|r|) + k*MAD(|r|), floor),
+        floor = residual_outlier_abs_floor_s (default 2.0 s).
+
+        - Statistics (median, MAD, min_picks) use only the arrivals NLLoc
+          actually weighted (time_weight > time_weight_tolerance): arrivals it
+          already discarded carry arbitrary residuals that would inflate the
+          MAD and raise the threshold above the floor.
+        - Candidates are all arrivals (weighted or not), except manual picks
+          when keep_manual_picks is set: a discarded arrival whose residual
+          exceeds the threshold is still an outlier to drop from the event
+          (it does not change the pass-3 location).
+        - The floor makes a null MAD harmless (threshold = floor), so a null
+          MAD does not disable the filter.
+        - Majority guard: if more than half of the weighted candidates are
+          flagged, no compact majority exists to trust the statistics on and
+          nothing is flagged — the existing gates (RMS, ps, station score)
+          keep judging such events.
+        """
+        outlier_arrivals = []
+
+        if not self.enable_residual_outlier_filter:
+            return outlier_arrivals
+
+        picks_by_id = {p.resource_id: p for p in event.picks}
+        weighted_abs_resid = []
+        candidates = []
+        for arr in origin.arrivals:
+            pk = picks_by_id.get(arr.pick_id)
+            if pk is None or arr.time_residual is None:
+                continue
+            if _is_weighted(arr):
+                weighted_abs_resid.append(abs(arr.time_residual))
+            if not (self.keep_manual_picks and pk.evaluation_mode == "manual"):
+                candidates.append(arr)
+
+        if len(weighted_abs_resid) < self.residual_outlier_min_picks:
+            return outlier_arrivals
+
+        arr_abs = np.array(weighted_abs_resid)
+        median_r = float(np.median(arr_abs))
+        mad = float(np.median(np.abs(arr_abs - median_r)))
+        mad_threshold = median_r + self.residual_outlier_mad_factor * mad
+        threshold = max(mad_threshold, self.residual_outlier_abs_floor_s)
+        logger.info(
+            f"Residual MAD filter: n={len(weighted_abs_resid)} weighted, "
+            f"median={median_r:.3f}, MAD={mad:.3f}, mad_threshold={mad_threshold:.3f}s, "
+            f"threshold={threshold:.3f}s (floor={self.residual_outlier_abs_floor_s}s)"
+        )
+
+        outlier_arrivals = [a for a in candidates if abs(a.time_residual) > threshold]
+
+        # Majority guard on the arrivals the location actually relied on: a
+        # flagged weighted majority means there is no compact group to trust
+        # the statistics on — do not over-clean.
+        weighted_candidates = [a for a in candidates if _is_weighted(a)]
+        weighted_flagged = [a for a in outlier_arrivals if _is_weighted(a)]
+        if weighted_candidates and len(weighted_flagged) > len(weighted_candidates) / 2:
+            logger.info(
+                f"Residual MAD filter: {len(weighted_flagged)}/{len(weighted_candidates)} "
+                f"weighted arrivals flagged exceeds the majority guard — no arrival removed."
+            )
+            return []
+
+        if outlier_arrivals:
+            details = ", ".join(
+                f"{_arrival_label(a, picks_by_id)} r={a.time_residual:+.2f}s "
+                f"w={a.time_weight if a.time_weight is not None else float('nan'):.2f}"
+                for a in outlier_arrivals
+            )
+            logger.info(
+                f"Residual MAD filter: {len(outlier_arrivals)} outlier(s) flagged "
+                f"({len(weighted_flagged)} weighted): {details}"
+            )
+
+        return outlier_arrivals
+
 
     def show_localizations(self, output: str = "stdout", log_level: int = logging.INFO) -> None:
         """Show all localizations in the catalog.

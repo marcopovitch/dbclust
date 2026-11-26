@@ -589,6 +589,10 @@ def nllloc_kwargs_from_config(cfg: DBClustConfig) -> dict:
         time_weight_outlier_mad_factor=getattr(cfg.relocation, "time_weight_outlier_mad_factor", 3.0),
         time_weight_outlier_min_picks=getattr(cfg.relocation, "time_weight_outlier_min_picks", 5),
         time_weight_outlier_absolute_threshold=getattr(cfg.relocation, "time_weight_outlier_absolute_threshold", None),
+        enable_residual_outlier_filter=getattr(cfg.relocation, "enable_residual_outlier_filter", False),
+        residual_outlier_mad_factor=getattr(cfg.relocation, "residual_outlier_mad_factor", 3.0),
+        residual_outlier_min_picks=getattr(cfg.relocation, "residual_outlier_min_picks", 5),
+        residual_outlier_abs_floor_s=getattr(cfg.relocation, "residual_outlier_abs_floor_s", 2.0),
         #
         # cfg.catalog is unset when config_type="reloc" (locate.py CLI) —
         # see DBClustConfig.reloc_no_required_keys.
