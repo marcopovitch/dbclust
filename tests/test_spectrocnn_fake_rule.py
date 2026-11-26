@@ -12,6 +12,7 @@ from dbclust.inject_spatialite import (
     apply_spectrocnn_event_type,
     create_tables,
     fake_reason,
+    far_silent_big,
 )
 
 EV_COLS = ["event_id", "status", "skip_reason", "pred_class", "p_EQ", "p_QB", "p_XP", "p_RS", "p_LS",
@@ -253,4 +254,89 @@ def test_untyped_skipped_not_fake_becomes_suspected(tmp_path):
     assert (h["event_type"], h["event_type_source"], h["event_type_certainty"], h["spectrocnn_doubt_reason"]) == \
         ("earthquake", "spectrocnn", "suspected", "no_classification")
     assert (s["event_type"], s["spectrocnn_fake_reason"]) == (NOISE_EVENT_TYPE, "no_usable_trace_silent")
+    c.close()
+
+
+# ---- far_silent_big: distant picks, silent neighbourhood, large magnitude ---------------------------------------
+
+@pytest.mark.parametrize("mlv,n_auto,dmin,silence,want", [
+    (7.9, 5, 186.0, 0.917, True),     # sihex2013BN7BY9lIDA
+    (2.9, 6, 197.0, 0.956, True),     # sihex2023BgHEQDTcqw
+    (2.5, 6, 120.1, 0.9, True),       # limits: MLv >= 2.5, <= 6 stations, silence >= 0.9, dmin > 120
+    (2.49, 6, 200.0, 0.95, False),    # magnitude below 2.5
+    (3.0, 7, 200.0, 0.95, False),     # 7 stations
+    (3.0, 5, 120.0, 0.95, False),     # nearest pick at 120 km
+    (3.0, 5, 200.0, 0.89, False),     # silence below 0.9
+    (None, 5, 200.0, 0.95, False),    # missing values never make a fake
+    (3.0, 5, math.nan, 0.95, False),
+    (3.0, 5, 200.0, None, False),
+])
+def test_far_silent_big(mlv, n_auto, dmin, silence, want):
+    assert far_silent_big(mlv, n_auto, dmin, silence) is want
+
+
+def _far_conn(tmp_path, dmin_deg, silence=0.95, mlv=3.0, n_auto=5, pred="QB", n=3, k=1, agency=None):
+    """One event v20 does not call noise (QB, 1 of 3 traces NO) with picks at dmin_deg and beyond."""
+    c = sqlite3.connect(":memory:")
+    create_tables(c.cursor())
+    t, src, js, nb = agency or ("quarry blast", "spectrocnn", '{"SPECTROCNN": "quarry blast"}', 0)
+    c.execute("INSERT INTO events (event_id, event_type, event_type_source, event_type_agencies_json, nb_agencies)"
+              " VALUES ('e1',?,?,?,?)", (t, src, js, nb))
+    c.execute("INSERT INTO origins (id, event_id, preferred) VALUES (1, 'e1', 1)")
+    c.execute("INSERT INTO silence_scores (origin_id, score) VALUES (1, ?)", (silence,))
+    c.execute("INSERT INTO magnitudes (id, origin_id, magnitude, preferred) VALUES ('m1', 1, ?, 1)", (mlv,))
+    for i in range(n_auto):
+        c.execute("INSERT INTO picks (id, station_name, evaluation_mode) VALUES (?,?,'automatic')",
+                  (f"p{i}", f"FR.S{i}"))
+        c.execute("INSERT INTO arrivals (origin_id, pick_id, time_weight, distance) VALUES (1, ?, 1.0, ?)",
+                  (f"p{i}", dmin_deg + i))
+    # an unused pick close by does not count
+    c.execute("INSERT INTO picks (id, station_name, evaluation_mode) VALUES ('px', 'FR.NEAR', 'automatic')")
+    c.execute("INSERT INTO arrivals (origin_id, pick_id, time_weight, distance) VALUES (1, 'px', 0.0, 0.1)")
+    c.commit()
+    path = tmp_path / "far.events.csv"
+    pd.DataFrame([_ev("e1", pred, n, k)]).to_csv(path, index=False)
+    add_spectrocnn_run(c, str(path), "r1", import_traces=False)
+    apply_spectrocnn_event_type(c, "r1", noise_rule="fake_silence", dry_run=False)
+    return c
+
+
+def test_far_silent_big_applied(tmp_path):
+    c = _far_conn(tmp_path, dmin_deg=1.7)            # ~189 km
+    r = _row(c, "e1")
+    assert (r["spectrocnn_fake_reason"], r["event_type"], r["spectrocnn_class"]) == \
+        ("far_silent_big", NOISE_EVENT_TYPE, "NO")
+    c.close()
+
+
+def test_far_silent_big_near_pick_not_fake(tmp_path):
+    c = _far_conn(tmp_path, dmin_deg=0.9)            # ~100 km
+    r = _row(c, "e1")
+    assert (r["spectrocnn_fake_reason"], r["event_type"]) == (None, "quarry blast")
+    c.close()
+
+
+def test_far_silent_big_agency_type_kept(tmp_path):
+    c = _far_conn(tmp_path, dmin_deg=1.7, agency=("earthquake", "single:SED", '{"SED": "earthquake"}', 1))
+    r = _row(c, "e1")
+    assert (r["spectrocnn_fake_reason"], r["event_type"], r["event_type_source"]) == \
+        ("far_silent_big", "earthquake", "single:SED")
+    c.close()
+
+
+def test_view_has_event_type_certainty(tmp_path):
+    # a protected small event is in event_coordinates with its 'suspected' certainty
+    from dbclust.inject_spatialite import EVENT_COORDINATES_VIEW
+
+    c = _small_conn(tmp_path, 0.3, 5)
+    c.execute("UPDATE origins SET time = '2020-01-01T00:00:00', latitude = 45.0, longitude = 5.0 WHERE id = 1")
+    c.commit()
+    if "geometry" not in [r[1] for r in c.execute("PRAGMA table_info(origins)")]:
+        c.execute("ALTER TABLE origins ADD COLUMN geometry BLOB")   # added by SpatiaLite in a real database
+    c.execute("DROP VIEW IF EXISTS event_coordinates")   # the view SQL alone (no SpatiaLite registration)
+    c.execute(EVENT_COORDINATES_VIEW)
+    cols = [r[1] for r in c.execute("PRAGMA table_info(event_coordinates)")]
+    assert "event_type_certainty" in cols
+    assert c.execute("SELECT event_type_certainty FROM event_coordinates WHERE event_id = 'e1'").fetchone() == \
+        ("suspected",)
     c.close()
