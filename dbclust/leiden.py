@@ -49,7 +49,6 @@ def _build_edges(
     times: np.ndarray,
     max_search_dist: float,
     sigma: float,
-    resolution: float,
     ps_boost_factor: float = 100.0,
     min_edge_weight: float = 0.0,
     dist_km: np.ndarray = None,
@@ -167,10 +166,16 @@ def _merge_split_ps_pairs(
     global objective benefits from it.  This union-find pass enforces the hard
     seismic constraint: P and S at the same station must be in the same cluster.
 
+    There is no size guard: the merge is logged with the sizes of both sides
+    so that a merge of two large communities (possibly two events chained by a
+    P of one and the S of the other at the same station) can be spotted.
+
     Returns merged_labels (same shape as raw_labels, community ids remapped).
     """
     n_raw = int(raw_labels.max()) + 1 if len(raw_labels) > 0 else 0
     parent = list(range(n_raw))
+    # Number of picks in each union-find set, indexed by root.
+    size = np.bincount(raw_labels, minlength=n_raw).tolist() if n_raw else []
 
     def find(x: int) -> int:
         while parent[x] != x:
@@ -179,20 +184,30 @@ def _merge_split_ps_pairs(
         return x
 
     def union(x: int, y: int) -> None:
-        parent[find(x)] = find(y)
+        rx, ry = find(x), find(y)
+        parent[rx] = ry
+        size[ry] += size[rx]
 
     n_merged = 0
+    max_smaller_side = 0
     for edge_idx in np.where(ps_same)[0]:
         r, c = int(rows[edge_idx]), int(cols[edge_idx])
         cr, cc = raw_labels[r], raw_labels[c]
         if find(cr) != find(cc):
+            size_r, size_c = size[find(cr)], size[find(cc)]
+            logger.debug(
+                "Leiden post-merge: P-S edge (%d, %d) joins communities of "
+                "%d and %d picks.", r, c, size_r, size_c,
+            )
+            max_smaller_side = max(max_smaller_side, min(size_r, size_c))
             union(cr, cc)
             n_merged += 1
 
     if n_merged:
         logger.info(
-            "Leiden post-merge: %d split P-S pair(s) forced into same community.",
-            n_merged,
+            "Leiden post-merge: %d split P-S pair(s) forced into same community "
+            "(largest smaller side: %d picks).",
+            n_merged, max_smaller_side,
         )
 
     # Remap raw community ids through union-find to get contiguous labels
@@ -250,7 +265,7 @@ def _log_noise_s_diagnostics(
             tt_too_large += 1
 
     logger.info(
-        "Leiden noise S picks: %d total, %d boost ineffective, "
+        "Leiden noise S picks: %d total, %d P-S boosted but community < min_cluster_size, "
         "%d no-P-at-station [%s], %d network.station mismatch, %d TT > max_search_dist.",
         len(noise_s), with_boost,
         no_p,
@@ -271,8 +286,11 @@ def _compute_stabilities(
 ) -> list[float]:
     """Internal weighted edge density per community (stability proxy).
 
-    Uses original (non-boosted) weights so that P-S same-station edges do not
-    inflate the score.  Ranges in [0, 1].
+    Sum of internal edge weights divided by the number of possible pairs
+    n(n-1)/2, not by the number of edges present: a sparse community scores
+    low even if its few edges are strong.  Each weight is <= 1, so the score
+    is in [0, 1].  Uses original (non-boosted) weights so that P-S
+    same-station edges do not inflate the score.
     """
     stabilities = []
     for members in valid_communities:
@@ -381,7 +399,7 @@ def leiden_cluster(
 
     # --- Build graph ---
     rows, cols, weights, weights_no_boost, ps_same = _build_edges(
-        pseudo_tt, probas, stations, is_p, is_s, times, max_search_dist, sigma, resolution,
+        pseudo_tt, probas, stations, is_p, is_s, times, max_search_dist, sigma,
         ps_boost_factor=ps_boost_factor,
         min_edge_weight=min_edge_weight,
         dist_km=dist_km_matrix,

@@ -1161,7 +1161,13 @@ class Clusterize(object):
                     phase_to_idx = {id(p): i for i, p in enumerate(phases)}
                     pool_indices = [phase_to_idx[id(p)] for p in hdbscan_pool if id(p) in phase_to_idx]
                     # Keep hdbscan_pool aligned with sub_tt rows: picks absent from
-                    # phases must go to noise, not silently shift the TT indices.
+                    # phases go to noise, not silently shift the TT indices.
+                    dropped = [p for p in hdbscan_pool if id(p) not in phase_to_idx]
+                    if dropped:
+                        logger.warning(
+                            "Leiden+HDBSCAN fallback: %d pool pick(s) not in phases, "
+                            "sent to noise.", len(dropped),
+                        )
                     hdbscan_pool = [phases[i] for i in pool_indices]
                     sub_tt = pseudo_tt[np.ix_(pool_indices, pool_indices)]
                     hdb_clusters, hdb_stab, hdb_noise = Clusterize.get_clusters(
@@ -1178,7 +1184,7 @@ class Clusterize(object):
                         )
                     clusters = stable_clusters + hdb_clusters
                     stabilities = stable_stab + hdb_stab
-                    noise = hdb_noise
+                    noise = hdb_noise + dropped
                 else:
                     clusters = stable_clusters
                     stabilities = stable_stab
