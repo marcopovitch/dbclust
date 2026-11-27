@@ -101,3 +101,8 @@ docker-compose up -d dbclust
   both in Leiden + HDBSCAN-fallback and in pure HDBSCAN mode (review
   2026-11-23). In the same runs, pure HDBSCAN found fewer A–C events than
   Leiden (day: 68 vs 80 events), so Leiden stays the default.
+- The Leiden branch of `get_clusters()` calls `_absorb_noise_s_picks` before
+  returning (review 2026-11-27), for symmetry with the HDBSCAN path. On
+  2014-07-09 it absorbed 0 picks and the catalogue was identical (77/77
+  events 1:1, Jaccard 1.0); the Leiden P-S union-find also fired 0 times.
+  Its missing size guard is therefore not worth adding without evidence.

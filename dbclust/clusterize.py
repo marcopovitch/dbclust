@@ -1189,6 +1189,13 @@ class Clusterize(object):
                     clusters = stable_clusters
                     stabilities = stable_stab
                     noise = hdbscan_pool
+            # Same S-recovery as the pure HDBSCAN path: a noise S (Leiden
+            # community below min_cluster_size, or left over by the HDBSCAN
+            # fallback) joins the cluster holding its same-station P. The
+            # fallback's own call only covers clusters and noise inside the pool.
+            clusters, noise = Clusterize._absorb_noise_s_picks(
+                clusters, noise, phases, pseudo_tt, max_search_dist
+            )
             return clusters, stabilities, noise
 
         db = hdbscan.HDBSCAN(
