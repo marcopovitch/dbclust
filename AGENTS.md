@@ -89,8 +89,10 @@ docker-compose up -d dbclust
 - The Leiden PS-boost intentionally has no upper S-P delay bound: a cap was
   tested ("cap" mode) and degrades dense swarms — large coarse communities
   help PyOcto.
-- `cluster_stability` mixes two scales (Leiden mean internal edge weight in
-  [0,1] vs HDBSCAN persistence, window-normalized). Neither is a probability;
+- `cluster_stability` mixes two scales (Leiden weighted edge density in
+  [0,1]: sum of internal non-boosted weights / n(n-1)/2 possible pairs, so a
+  sparse community scores low; vs HDBSCAN persistence, window-normalized).
+  Neither is a probability;
   values default to ORPHAN_STABILITY (0.0) when the parent is unknown —
   never default to 1.0.
 - `_merge_ps_split_clusters` (HDBSCAN P-S split repair) keeps its
@@ -99,3 +101,8 @@ docker-compose up -d dbclust
   both in Leiden + HDBSCAN-fallback and in pure HDBSCAN mode (review
   2026-11-23). In the same runs, pure HDBSCAN found fewer A–C events than
   Leiden (day: 68 vs 80 events), so Leiden stays the default.
+- The Leiden branch of `get_clusters()` calls `_absorb_noise_s_picks` before
+  returning (review 2026-11-27), for symmetry with the HDBSCAN path. On
+  2014-07-09 it absorbed 0 picks and the catalogue was identical (77/77
+  events 1:1, Jaccard 1.0); the Leiden P-S union-find also fired 0 times.
+  Its missing size guard is therefore not worth adding without evidence.

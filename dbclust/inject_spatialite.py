@@ -134,7 +134,17 @@ FAKE_SILENCE_MIN = 0.4                 # noise_silent and no_usable_trace_silent
 FAKE_MASS_MOVEMENT_SILENCE_MIN = 0.6   # mass_movement_noise
 FAKE_MASS_MOVEMENT_MAX_NON_NO = 2      # usable traces not labelled NO
 FAKE_SILENT_2_SILENCE_MIN = 0.8        # noise_silent_2: >= 75 % NO with exactly 2 other traces
-FAKE_REASONS = ("noise_silent", "no_usable_trace_silent", "mass_movement_noise", "noise_silent_2")
+# far_silent_big: a few distant stations associated into an event inside a well-covered area. The nearest station
+# with a used automatic pick is far, the active stations around the location stayed silent, and the magnitude, measured
+# on distant stations only, is large for so few stations (a real MLv >= 2.5 is picked by ~30 PhaseNet stations).
+# Alceste 2010-2023 (studies/fake_rule): 150 more fakes, ~2 real events without an agency lost by the agency
+# estimate (6 catalogued events among them, which keep their agency type).
+FAR_SILENT_BIG_DMIN_KM = 120.0         # nearest used automatic pick strictly farther
+FAR_SILENT_BIG_SILENCE_MIN = 0.9
+FAR_SILENT_BIG_MLV_MIN = 2.5
+FAR_SILENT_BIG_MAX_STATIONS = 6        # distinct stations with a used automatic pick
+KM_PER_DEGREE = 111.19
+FAKE_REASONS = ("noise_silent", "no_usable_trace_silent", "mass_movement_noise", "noise_silent_2", "far_silent_big")
 
 # Small-event protection (fake_silence): a small event seen by few PhaseNet stations is never called fake.
 # Blind reviews of Alceste 2010-2023 found 38-88 % real events among the small events (MLv < 0.5, 4-6 stations)
@@ -288,6 +298,7 @@ EVENT_COORDINATES_VIEW = """
         e.event_type_source,
         e.event_type_consensus,
         e.event_type_agencies_json,
+        e.event_type_certainty,
         e.spectrocnn_probability,
         e.spectrocnn_station_count,
         e.spectrocnn_certainty,
@@ -3509,6 +3520,22 @@ def fake_reason(status, skip_reason, pred_class, n, k, n_ok, n_ok_NO, silence) -
     return None
 
 
+def far_silent_big(mlv, n_auto_stations, dmin_auto_km, silence) -> bool:
+    """True for a fake made of distant picks (fake_silence case far_silent_big, see FAR_SILENT_BIG_DMIN_KM).
+
+    mlv: preferred magnitude of the preferred origin; n_auto_stations: distinct stations with a used (time weight > 0)
+    automatic pick; dmin_auto_km: epicentral distance of the nearest of them; silence: silence score. A missing value
+    never makes an event fake.
+    """
+    def _ok(v):
+        return v is not None and not (isinstance(v, float) and math.isnan(v))
+
+    if not all(_ok(v) for v in (mlv, n_auto_stations, dmin_auto_km, silence)):
+        return False
+    return dmin_auto_km > FAR_SILENT_BIG_DMIN_KM and silence >= FAR_SILENT_BIG_SILENCE_MIN \
+        and mlv >= FAR_SILENT_BIG_MLV_MIN and n_auto_stations <= FAR_SILENT_BIG_MAX_STATIONS
+
+
 def small_event(mlv, n_auto_stations) -> bool:
     """True for a small event seen by few PhaseNet stations: never called fake (see SMALL_EVENT_MLV_MAX).
 
@@ -3782,6 +3809,8 @@ def apply_spectrocnn_event_type(
     With noise_rule='fake_silence' the decision uses the silence score too (see fake_reason):
     fake events (skipped ones included) get class NO and type 'not existing', v20 NO events
     that are not fake keep their previous type, and events.spectrocnn_fake_reason is written.
+    Besides the fake_reason cases, fake_silence calls fake an event of distant picks (far_silent_big: nearest used
+    automatic pick > 120 km, silence >= 0.9, MLv >= 2.5, <= 6 automatic stations).
     A would-be fake small event (small_event: MLv < 0.5, <= 6 automatic stations) is protected instead:
     no fake reason, spectrocnn_doubt_reason 'small_event', typed from its v20 class ('earthquake' for NO)
     with events.event_type_certainty 'suspected'; every other event of the run gets 'known'.
@@ -3799,7 +3828,7 @@ def apply_spectrocnn_event_type(
 
     fake_rule = noise_rule == FAKE_SILENCE_RULE
     silence_sql = "NULL"
-    small_sql = "NULL AS mlv, NULL AS n_auto_sta"
+    small_sql = "NULL AS mlv, NULL AS n_auto_sta, NULL AS dmin_auto_km"
     silence_join = ""
     if fake_rule:
         if not cursor.execute(
@@ -3808,12 +3837,16 @@ def apply_spectrocnn_event_type(
             raise ValueError("noise rule fake_silence needs the silence_scores table (--add-silence-score)")
         # raw score of the preferred origin (the event_coordinates view rounds it to 2 decimals)
         silence_sql = "ss.score"
-        small_sql = """(SELECT m.magnitude FROM magnitudes m
+        small_sql = f"""(SELECT m.magnitude FROM magnitudes m
                          WHERE m.origin_id = o.id AND m.preferred = 1 LIMIT 1) AS mlv,
                         (SELECT COUNT(DISTINCT p.station_name)
                          FROM arrivals a JOIN picks p ON p.id = a.pick_id
                          WHERE a.origin_id = o.id AND COALESCE(a.time_weight, 1) > 0
-                           AND COALESCE(p.evaluation_mode, '') != 'manual') AS n_auto_sta"""
+                           AND COALESCE(p.evaluation_mode, '') != 'manual') AS n_auto_sta,
+                        (SELECT MIN(a.distance) * {KM_PER_DEGREE}
+                         FROM arrivals a JOIN picks p ON p.id = a.pick_id
+                         WHERE a.origin_id = o.id AND COALESCE(a.time_weight, 1) > 0
+                           AND COALESCE(p.evaluation_mode, '') != 'manual') AS dmin_auto_km"""
         silence_join = """LEFT JOIN origins o ON o.event_id = e.event_id AND o.preferred = 1
                           LEFT JOIN silence_scores ss ON ss.origin_id = o.id"""
     df = pd.read_sql_query(
@@ -3836,6 +3869,9 @@ def apply_spectrocnn_event_type(
                                          "n_traces_NO", "n_ok", "n_ok_NO", "silence"]]
             .itertuples(index=False, name=None)
         ]
+        far = [fr is None and far_silent_big(m, ns, dk, sil) for fr, m, ns, dk, sil in
+               zip(df["fake_reason"], df["mlv"], df["n_auto_sta"], df["dmin_auto_km"], df["silence"])]
+        df.loc[far, "fake_reason"] = "far_silent_big"
     else:
         df["fake_reason"] = None
     # small-event protection: a would-be fake small event is typed 'suspected' instead

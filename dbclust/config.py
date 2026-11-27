@@ -876,6 +876,26 @@ class RelocationConfig:
     # Absolute threshold: remove picks with time_weight below this value (regardless of MAD)
     # Useful for extreme cases with many zero weights (e.g., 0.1)
     time_weight_outlier_absolute_threshold: Optional[float] = None
+    # --- Time residual outlier detection (MAD-based) ---
+    # Detects two-source clusters that a mixed NLL fit hides behind a
+    # "good" RMS: a compact group of picks fits, the rest is offset by
+    # seconds. The pass-2 (zone-model) residuals make the split visible
+    # even though time_weight stays "normal" on both groups.
+    # MAD rule on the pass-2 residuals (seconds, absolute value): flag
+    # arrivals with |residual| > median + k*MAD, then feed them to the
+    # existing pass-3 machine (relocate without them; reject the event
+    # if it relied on them and too few consistent picks remain).
+    # Off by default: on well-conditioned events the flag set is empty.
+    enable_residual_outlier_filter: Optional[bool] = False
+    # MAD sensitivity factor for the residual filter (higher = less aggressive)
+    residual_outlier_mad_factor: Optional[float] = 3.0
+    # minimum number of weighted arrivals (time_weight > 0) to compute the
+    # residual statistics; null-weight arrivals are excluded from the stats
+    residual_outlier_min_picks: Optional[int] = 5
+    # absolute floor (s) of the residual threshold: on well-fitted events
+    # median + k*MAD stays well below it, so in practice this floor is the
+    # effective threshold; it also makes a null MAD harmless
+    residual_outlier_abs_floor_s: Optional[float] = 2.0
     # --- Fixed depth ---
     # Force the hypocenter depth (km, 0 = surface) on any template: LOCGRID is
     # reduced to a thin depth interval at this depth and LOCSEARCH refined (see
