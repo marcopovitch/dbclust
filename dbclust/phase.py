@@ -801,6 +801,11 @@ def import_phases(
         if pd.isna(agency):
             agency = None
 
+        # A malformed row (missing phase_type) must not abort the whole import.
+        if pd.isna(row.phase_type) or not str(row.phase_type).strip():
+            logger.debug(f"Skipping pick with missing phase_type: {row}")
+            continue
+
         # Time uncertainty
         phase_type = str(row.phase_type).upper()
         time_uncertainty = (
