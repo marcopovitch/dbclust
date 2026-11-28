@@ -1284,11 +1284,7 @@ def dbclust(
                     if not cluster:
                         continue
                     last_pick_ts = max(p.time for p in cluster)
-                    stab = (
-                        float(myclust.clusters_stability[j])
-                        if len(myclust.clusters_stability) > j
-                        else 1.0
-                    )
+                    stab = deferred_source_stability(myclust.clusters_stability, j)
                     if last_pick_ts < overlap_start:
                         ready_clusters.append(cluster)
                         ready_stabilities.append(stab)

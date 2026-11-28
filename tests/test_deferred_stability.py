@@ -54,6 +54,19 @@ def test_deferred_source_stability():
     assert deferred_source_stability([0.3, 0.7], 1) == 0.7
     assert deferred_source_stability([0.3], -1) == ORPHAN_STABILITY
     assert deferred_source_stability([0.3], 5) == ORPHAN_STABILITY
+    assert deferred_source_stability([], 0) == ORPHAN_STABILITY
+
+
+def test_core_never_defaults_stability_to_one():
+    """Project rule: an unknown cluster stability is ORPHAN_STABILITY, never 1.0."""
+    import re
+    from pathlib import Path
+
+    import dbclust.core
+
+    src = Path(dbclust.core.__file__).read_text()
+    # an `else 1.0` within 3 lines after a clusters_stability access
+    assert not re.search(r"clusters_stability[^\n]*(?:\n[^\n]*){0,3}?else\s+1\.0", src)
 
 
 def test_inherit_parent_stability_and_ops():
