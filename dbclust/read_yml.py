@@ -13,7 +13,7 @@ class _ExtendMarker(list):
     pass
 
 
-def make_loader(base_dir: str):
+def make_loader(base_dir: str, _include_stack: tuple = ()):
     """Build a FullLoader that supports !join, !include, and !extend.
 
     !include path  — inserts the file content as-is (scalar, dict, or list).
@@ -24,6 +24,14 @@ def make_loader(base_dir: str):
           - rule1
           - rule2
           - !extend extra_rules.yml   # items merged inline, no extra nesting
+
+    Included files are parsed with the same tags, so includes nest; a relative
+    path is resolved against the directory of the file that contains it. A
+    circular include raises ValueError.
+
+    The seq constructor override is registered on this DBClustLoader subclass
+    only (PyYAML copies the constructor table per class): yaml.FullLoader is
+    not modified.
     """
 
     class DBClustLoader(yaml.FullLoader):
@@ -33,8 +41,13 @@ def make_loader(base_dir: str):
         path = loader.construct_scalar(node)
         if not os.path.isabs(path):
             path = os.path.join(base_dir, path)
+        path = os.path.realpath(path)
+        if path in _include_stack:
+            chain = " -> ".join(_include_stack + (path,))
+            raise ValueError(f"Circular !include: {chain}")
+        nested = make_loader(os.path.dirname(path), _include_stack + (path,))
         with open(path, "r", encoding="utf-8") as f:
-            return yaml.load(f, Loader=yaml.FullLoader)
+            return yaml.load(f, Loader=nested)
 
     def ymlextend(loader, node):
         content = ymlinclude(loader, node)
@@ -61,6 +74,7 @@ def make_loader(base_dir: str):
 
 
 def read_config(conf_file: str):
-    loader = make_loader(os.path.dirname(os.path.abspath(conf_file)))
+    conf_path = os.path.realpath(conf_file)
+    loader = make_loader(os.path.dirname(conf_path), (conf_path,))
     with open(conf_file, "r", encoding="utf-8") as f:
         return yaml.load(f, Loader=loader)
