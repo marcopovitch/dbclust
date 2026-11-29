@@ -1,10 +1,17 @@
 """Regression tests for PLAN_CORRECTIF_review_2026-11-27.md."""
 import logging
+import sqlite3
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
+import pytest
 from obspy import UTCDateTime
+from obspy.core.event import Arrival, Event, Origin, OriginQuality, Pick, WaveformStreamID
 
+import dbclust.localization as loc
+from dbclust.localization import NllLoc
 from dbclust.phase import import_phases
 
 logging.disable(logging.WARNING)
@@ -39,3 +46,143 @@ def test_import_phases_skips_missing_phase_type():
     phases = import_phases(df, info_sta=None, fallback_df=FALLBACK)
 
     assert sorted(p.phase for p in phases) == ["P", "S"]
+
+
+# --- A5: NLL filters tolerate arrivals with None fields ----------------------------
+
+
+def _pick(sta, dt, mode="automatic"):
+    return Pick(
+        time=T0 + dt, phase_hint="P", evaluation_mode=mode,
+        waveform_id=WaveformStreamID(network_code="FR", station_code=sta),
+    )
+
+
+def _arrival(pick, residual=0.1, weight=1.0):
+    return Arrival(pick_id=pick.resource_id, phase="P",
+                   time_residual=residual, time_weight=weight)
+
+
+def _event(picks, arrivals):
+    origin = Origin(time=T0, latitude=48.0, longitude=7.0,
+                    arrivals=arrivals, quality=OriginQuality())
+    ev = Event(picks=picks, origins=[origin])
+    ev.preferred_origin_id = origin.resource_id
+    return ev
+
+
+def test_mad_outlier_filter_ignores_none_time_weight():
+    picks = [_pick(f"S{i}", i) for i in range(6)]
+    weights = [1.0, 0.9, 1.1, 1.0, 0.05, None]
+    ev = _event(picks, [_arrival(p, weight=w) for p, w in zip(picks, weights)])
+    stub = SimpleNamespace(
+        enable_time_weight_outlier_filter=True, keep_manual_picks=False,
+        time_weight_outlier_min_picks=3, time_weight_outlier_mad_factor=3.0,
+        time_weight_outlier_absolute_threshold=None,
+    )
+
+    out = NllLoc._detect_mad_outliers(stub, ev, ev.preferred_origin())
+
+    assert [a.time_weight for a in out] == [0.05]
+
+
+def _cleanup_stub():
+    return SimpleNamespace(
+        _detect_mad_outliers=lambda event, origin: [],
+        keep_manual_picks=False, P_time_residual_threshold=1.0,
+        S_time_residual_threshold=1.5, use_deactivated_arrivals=False,
+        dist_km_cutoff=None,
+    )
+
+
+def test_cleanup_pick_phase_tolerates_none_residual_and_weight():
+    picks = [_pick("S0", 0), _pick("S1", 1), _pick("S2", 2)]
+    arrivals = [
+        _arrival(picks[0], residual=None),
+        _arrival(picks[1], weight=None),
+        _arrival(picks[2]),
+    ]
+    ev = _event(picks, arrivals)
+
+    NllLoc.cleanup_pick_phase(_cleanup_stub(), ev)
+
+    assert len(ev.preferred_origin().arrivals) == 3  # nothing judged, nothing dropped
+
+
+def test_cleanup_pick_phase_duplicates_with_missing_pick_or_residual():
+    keep, drop = _pick("S0", 0.0), _pick("S0", 0.5)  # same station, same phase
+    orphan = Arrival(pick_id=Pick().resource_id, phase="P", time_residual=0.1, time_weight=1.0)
+    arrivals = [_arrival(keep, residual=0.2), _arrival(drop, residual=None), orphan]
+    ev = _event([keep, drop], arrivals)
+
+    NllLoc.cleanup_pick_phase(_cleanup_stub(), ev)
+
+    assert ev.picks == [keep]  # the arrival without residual is the one removed
+
+
+# --- A1: NLL tmp dir removed when the NLLoc call raises -----------------------------
+
+
+def test_nll_tmp_dir_removed_when_nlloc_cannot_start(tmp_path, monkeypatch):
+    obs = tmp_path / "cluster.obs"
+    obs.write_text("")
+    nll_tmp = tmp_path / "nll"
+    nll_tmp.mkdir()
+
+    stub = MagicMock()
+    stub.double_pass = False
+    stub.nll_template = stub.nll_default_template = "tpl.conf"
+    stub.quakeml_settings = None
+    stub.tmpdir = str(nll_tmp)
+    stub.hypout = "SAVE_NLLOC_ALL"
+    stub.fixed_depth_km = None
+    stub.cleanup_tmp_on_error = True
+    stub.nll_bin = "/nonexistent/NLLoc"
+
+    def no_binary(*args, **kwargs):
+        raise FileNotFoundError("/nonexistent/NLLoc")
+
+    monkeypatch.setattr(loc, "safe_subprocess_run", no_binary)
+
+    with pytest.raises(FileNotFoundError):
+        NllLoc.nll_localisation(stub, str(obs), picks=[])
+
+    assert list(nll_tmp.iterdir()) == []
+
+
+# --- A2: executor cleanup runs even when result collection fails -------------------
+
+
+def test_executor_run_cleans_up_on_exception(tmp_path):
+    from test_executor_checkpoint import FakeExecutor, make_cfg  # tests/ is on sys.path
+
+    calls = []
+
+    class Failing(FakeExecutor):
+        def wait_for_results(self, futures):
+            raise RuntimeError("collection failed")
+            yield  # pragma: no cover
+
+        def cleanup(self):
+            calls.append("cleanup")
+
+    ex = Failing(make_cfg(tmp_path, n_partitions=2), outcomes={0: True, 1: True})
+
+    with pytest.raises(RuntimeError, match="collection failed"):
+        ex.run()
+
+    assert calls == ["cleanup"]
+
+
+# --- A6: an origin without coordinates skips the event, not the whole file ---------
+
+
+def test_inject_event_rejects_origin_without_coordinates():
+    from dbclust.inject_spatialite import inject_event
+
+    origin = Origin(time=T0, latitude=None, longitude=None, quality=OriginQuality())
+    ev = Event(origins=[origin])
+    ev.preferred_origin_id = origin.resource_id
+
+    with pytest.raises(ValueError, match="no coordinates"):
+        inject_event(sqlite3.connect(":memory:"), ev, quakeml="")
