@@ -1217,6 +1217,13 @@ def inject_event(
     # Validate and optionally fix event before any insertion
     pick_ids = {p.resource_id.id for p in event.picks}
     for origin in event.origins:
+        # Would otherwise fail later in ST_GeomFromText('POINT(None None)')
+        # with an OperationalError that aborts the import of the whole file.
+        if origin.latitude is None or origin.longitude is None:
+            raise ValueError(
+                f"Malformed QuakeML: origin '{origin.resource_id.id}' "
+                f"has no coordinates (latitude/longitude is None)"
+            )
         if origin.quality is None:
             if fix_quality:
                 repair_origin_quality(origin, event)
