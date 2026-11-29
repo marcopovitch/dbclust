@@ -671,6 +671,43 @@ def validate_eventid_merge_config(cluster: Optional["ClusterConfig"]) -> None:
         )
 
 
+def warn_ignored_relocation_uncertainty(
+    relocation: Optional["RelocationConfig"], config_type: str
+) -> bool:
+    """Warn when relocation.force_uncertainty/P_uncertainty/S_uncertainty are
+    set in a config: no entry point reads them from the YAML.
+
+    The dbclust pipeline sets every pick uncertainty from pick.P_uncertainty /
+    pick.S_uncertainty at import; `relocate` overwrites these three fields from
+    its --force-uncertainty CLI flag (reprocess_event.py). Free function so it
+    can be unit-tested without a configuration file.
+
+    Returns:
+        True if a warning was emitted.
+    """
+    if relocation is None:
+        return False
+    if not (
+        relocation.force_uncertainty
+        or relocation.P_uncertainty is not None
+        or relocation.S_uncertainty is not None
+    ):
+        return False
+    if config_type == "reloc":
+        hint = "use the --force-uncertainty P S flag of `relocate` instead"
+    else:
+        hint = (
+            "dbclust sets pick uncertainties from pick.P_uncertainty / "
+            "pick.S_uncertainty; to override them in `relocate`, use its "
+            "--force-uncertainty P S flag"
+        )
+    logger.warning(
+        "relocation.force_uncertainty / P_uncertainty / S_uncertainty are "
+        f"ignored when read from the config file: {hint}."
+    )
+    return True
+
+
 def validate_reserve_pick_config(
     reserve_pick: Optional[ReservePickConfig],
     S_proba_threshold: Optional[float],
@@ -1507,6 +1544,9 @@ class DBClustConfig:
                 )
 
         validate_eventid_merge_config(getattr(self, "cluster", None))
+        warn_ignored_relocation_uncertainty(
+            getattr(self, "relocation", None), self.config_type
+        )
 
         # Reserve S-pick consolidation: cross-section validation
         # (disable in reloc mode, require double_pass, band/threshold coherence)

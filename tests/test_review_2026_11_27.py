@@ -285,3 +285,22 @@ def test_make_readable_id_origin_without_time_raises_clear_error():
 
     with pytest.raises(ValueError, match="no time"):
         make_readable_id(Catalog(events=[ev]), "p", "smi:x")
+
+
+# --- A4: relocation.*_uncertainty set in the YAML are ignored -> warning -----------
+
+
+@pytest.mark.parametrize("config_type", ["std", "reloc"])
+@pytest.mark.parametrize(
+    "fields, warns",
+    [
+        ({"force_uncertainty": False, "P_uncertainty": None, "S_uncertainty": None}, False),
+        ({"force_uncertainty": True, "P_uncertainty": 0.05, "S_uncertainty": 0.1}, True),
+        ({"force_uncertainty": False, "P_uncertainty": 0.05, "S_uncertainty": None}, True),
+    ],
+)
+def test_warn_ignored_relocation_uncertainty(fields, warns, config_type):
+    from dbclust.config import warn_ignored_relocation_uncertainty
+
+    assert warn_ignored_relocation_uncertainty(SimpleNamespace(**fields), config_type) is warns
+    assert warn_ignored_relocation_uncertainty(None, config_type) is False
