@@ -365,13 +365,20 @@ def run_localization(
     event: Event,
     output_quakeml: str,
 ) -> None:
-    with tempfile.TemporaryDirectory(dir=locator.tmpdir) as tmp_dir:
+    parent_tmpdir = locator.tmpdir
+    with tempfile.TemporaryDirectory(dir=parent_tmpdir) as tmp_dir:
+        # NLL per-run tmp dirs go inside tmp_dir and are removed with it,
+        # as in the main pipeline (core.py), instead of piling up in tmpdir.
+        locator.tmpdir = tmp_dir
         obs_file = Path(tmp_dir) / "picks.obs"
         catalog = Catalog(events=[event])
         catalog.write(str(obs_file), format="NLLOC_OBS")
 
         LOGGER.info("Running NonLinLoc (template: %s)", locator.nll_template)
-        cat = locator.nll_localisation(nll_obs_file=str(obs_file), picks=event.picks)
+        try:
+            cat = locator.nll_localisation(nll_obs_file=str(obs_file), picks=event.picks)
+        finally:
+            locator.tmpdir = parent_tmpdir
 
         if not cat or len(cat.events) == 0:
             raise LocalizationError("NonLinLoc did not return any event")

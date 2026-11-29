@@ -1406,6 +1406,7 @@ class NllLoc(object):
             logger.error(
                 f"Failed to generate NLL config: template={nll_template}, conf={conf_file}, tags={tags}"
             )
+            _abort_localization(Catalog())
             raise
 
         ####################
@@ -1415,10 +1416,15 @@ class NllLoc(object):
         cmde = f"{self.nll_bin} {conf_file}"
         logger.debug(cmde)
 
-        result = safe_subprocess_run(
-            shlex.split(cmde),
-            env={"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
-        )
+        try:
+            result = safe_subprocess_run(
+                shlex.split(cmde),
+                env={"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
+            )
+        except BaseException:
+            # e.g. NLLoc binary missing (posix_spawnp raises): drop the tmp dir.
+            _abort_localization(Catalog())
+            raise
         if result.returncode != 0:
             logger.error(
                 f"!!! Something went wrong using: {cmde}, "
@@ -2807,9 +2813,11 @@ class NllLoc(object):
                 logger.warning(f"cleanup_pick_phase: unknown phase {arrival.phase}")
                 time_residual_threshold = None
 
+            # A missing residual or weight (external arrivals) cannot be judged:
+            # such an arrival is not removed on that criterion.
             bad_time_residual = (
                 False
-                if not time_residual_threshold
+                if not time_residual_threshold or arrival.time_residual is None
                 else (fabs(arrival.time_residual) > time_residual_threshold)
             )
 
@@ -2822,6 +2830,7 @@ class NllLoc(object):
             if (
                 (
                     not self.use_deactivated_arrivals
+                    and arrival.time_weight is not None
                     and isclose(arrival.time_weight, 0, abs_tol=time_weight_tolerance)
                 )
                 or bad_time_residual
@@ -2862,7 +2871,7 @@ class NllLoc(object):
         for a1, a2 in comb:
             p1 = get_pick_from_arrival(event, a1)
             p2 = get_pick_from_arrival(event, a2)
-            if p1 == p2:
+            if p1 is None or p2 is None or p1 == p2:
                 continue
 
             if (
@@ -2870,7 +2879,10 @@ class NllLoc(object):
                 and p1.waveform_id.network_code == p2.waveform_id.network_code
                 and p1.waveform_id.station_code == p2.waveform_id.station_code
             ):
-                if a1.time_residual < a2.time_residual:
+                # A missing residual counts as the worst one (removed first).
+                r1 = a1.time_residual if a1.time_residual is not None else float("inf")
+                r2 = a2.time_residual if a2.time_residual is not None else float("inf")
+                if r1 < r2:
                     # remove a2 and p2
                     p = p2
                     a = a2
@@ -3603,7 +3615,9 @@ class NllLoc(object):
         arrival_list = []
         for arr in origin.arrivals:
             pk = next((p for p in event.picks if p.resource_id == arr.pick_id), None)
-            if pk is None:
+            # External arrivals may carry no time_weight: neither in the
+            # statistics nor a removal candidate (zero weights stay in both).
+            if pk is None or arr.time_weight is None:
                 continue
             time_weights.append(arr.time_weight)
             if not (self.keep_manual_picks and pk.evaluation_mode == "manual"):
