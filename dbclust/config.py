@@ -87,7 +87,6 @@ class PickConfig:
     S_proximity_threshold: float
     start: Optional[Union[datetime, pd.Timestamp]] = None
     end: Optional[Union[datetime, pd.Timestamp]] = None
-    df: Optional[pd.DataFrame] = None
     # Geographic extent filter (optional)
     # bbox: {"min_lat": float, "max_lat": float, "min_lon": float, "max_lon": float}
     bbox: Optional[Dict[str, float]] = None
@@ -265,14 +264,18 @@ class RenameConfig:
 
     def __post_init__(self):
         # Ensures structure is validated if needed
+        # Explicit raises, not assert: asserts vanish under python -O.
         for time_window in self.time_windows:
-            assert (
-                "regex" in time_window
-            ), "Each time_window entry must have a 'regex' key"
-            if "time_window" in time_window and time_window["time_window"] is not None:
-                assert (
-                    "/" in time_window["time_window"]
-                ), "Invalid time_window format, use 'YYYY-MM-DD/YYYY-MM-DD'"
+            if "regex" not in time_window:
+                raise ValueError(
+                    "rename.time_windows: each entry must have a 'regex' key"
+                )
+            window = time_window.get("time_window")
+            if window is not None and "/" not in window:
+                raise ValueError(
+                    f"rename.time_windows: invalid time_window {window!r}, "
+                    "use 'YYYY-MM-DD/YYYY-MM-DD' (or null)"
+                )
 
 
 @dataclass
@@ -1389,8 +1392,16 @@ class ParallelConfig:
     execution_summary_path: Optional[str] = None  # Path to execution_summary.csv
 
     def __post_init__(self):
-        if not self.n_workers:
+        # null = one worker per CPU; 0 or a negative count is a config error
+        # (it used to fall back to cpu_count() silently).
+        if self.n_workers is None:
             self.n_workers = os.cpu_count()
+            logger.info(f"parallel.n_workers not set: using {self.n_workers} (CPU count)")
+        elif self.n_workers <= 0:
+            raise ValueError(
+                f"parallel.n_workers must be > 0, or null for one per CPU "
+                f"(got {self.n_workers})."
+            )
 
     def get_time_partitions(
         self, time_cfg: "TimeConfig", pick_cfg: "PickConfig"
@@ -1402,6 +1413,12 @@ class ParallelConfig:
         end = original_end.replace(second=0, microsecond=0)
         if original_end > end:
             end += pd.Timedelta(minutes=1)
+
+        if start >= end:
+            raise ValueError(
+                f"Empty time range: pick start ({start}) must be before pick "
+                f"end ({end})."
+            )
 
         duration = pd.Timedelta(self.partition_duration)
         total_duration = end - start
@@ -1562,7 +1579,6 @@ class DBClustConfig:
             self.parallel.time_partitions = self.parallel.get_time_partitions(
                 self.time, self.pick
             )
-            assert len(self.parallel.time_partitions)
 
             # Write the fully-resolved config (yaml_data, including any CLI
             # overrides like --pick-start/--pick-end already applied above)
@@ -1627,7 +1643,6 @@ class DBClustConfig:
             if self.config_type == "reloc" and key in self.reloc_no_required_keys:
                 continue
             logger.info(f"{key}=\n{pprint.pformat(getattr(self, key), indent=2)}")
-        logger.info(f"pick.df=\n{pprint.pformat(self.pick.df, indent=2)}")
 
 
 _CONFIG_CACHE: Dict[tuple, "DBClustConfig"] = {}

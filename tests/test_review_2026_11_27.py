@@ -363,3 +363,45 @@ def test_gt5_score_too_few_stations_returns_tuple():
 
     _ev, origin = _gt5_origin([(10.0, 0.5), (None, 0.5)])
     assert compute_gt5_score_obspy(origin) == (False, {"error": "Not enough stations for evaluation"})
+
+
+# --- S5: config validation raises clear ValueErrors ---------------------------------
+
+
+@pytest.mark.parametrize("n_workers", [0, -2])
+def test_parallel_config_rejects_non_positive_n_workers(n_workers):
+    from dbclust.config import ParallelConfig
+
+    with pytest.raises(ValueError, match="n_workers"):
+        ParallelConfig(n_workers=n_workers)
+
+
+def test_parallel_config_null_n_workers_is_cpu_count():
+    import os
+
+    from dbclust.config import ParallelConfig
+
+    assert ParallelConfig(n_workers=None).n_workers == os.cpu_count()
+
+
+@pytest.mark.parametrize("start, end", [("2014-07-09", "2014-07-09"), ("2014-07-10", "2014-07-09")])
+def test_time_partitions_empty_range_raises(start, end):
+    from dbclust.config import ParallelConfig
+
+    pick_cfg = SimpleNamespace(start=start, end=end)
+    with pytest.raises(ValueError, match="Empty time range"):
+        ParallelConfig(n_workers=1).get_time_partitions(None, pick_cfg)
+
+
+@pytest.mark.parametrize(
+    "windows, match",
+    [
+        ([{"time_window": None}], "regex"),
+        ([{"time_window": "2014-01-01", "regex": []}], "invalid time_window"),
+    ],
+)
+def test_rename_config_invalid_time_windows_raise(windows, match):
+    from dbclust.config import RenameConfig
+
+    with pytest.raises(ValueError, match=match):
+        RenameConfig(time_windows=windows)
