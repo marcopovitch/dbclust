@@ -2691,6 +2691,23 @@ def import_catalog_to_sqlite(
                 )
                 continue
 
+            except sqlite3.DatabaseError:
+                # structural (locked DB, disk full, corruption): abort the batch
+                raise
+
+            except Exception as e:
+                # unexpected per-event failure (TypeError, AttributeError, ...):
+                # skip this event only, keep the rest of the file
+                conn.execute("ROLLBACK TO SAVEPOINT sp_event;")
+                conn.execute("RELEASE SAVEPOINT sp_event;")
+                malformed_count += 1
+                logging.warning(
+                    f"Event {event.resource_id.id} skipped (unexpected "
+                    f"{type(e).__name__}): {e}",
+                    exc_info=True,
+                )
+                continue
+
         # Final commit if there are remaining events in the batch
         if batch_count > 0:
             conn.commit()

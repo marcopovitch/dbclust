@@ -86,6 +86,22 @@ class MyTemporaryDirectory:
             logger.info(f"Warning undeleted directory: {self.tmp_dir}")
 
 
+
+def write_catalog_atomic(catalog, filename: str, format: str = "QUAKEML") -> None:
+    """Write a catalog to a temporary file then rename it, so a crash mid-write
+    never leaves a truncated file under the final name."""
+    dirname = os.path.dirname(os.path.abspath(filename))
+    fd, tmp = tempfile.mkstemp(dir=dirname, prefix=".tmp_", suffix=os.path.basename(filename))
+    os.close(fd)
+    try:
+        catalog.write(tmp, format=format)
+        os.replace(tmp, filename)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
 def noisy_station_ids_by_frequency(
     df: pd.DataFrame,
     frequency_threshold: Optional[float],
@@ -1728,7 +1744,7 @@ def save_catalog(
     # Save to QuakeML file if enabled
     if cfg.catalog.enable_quakeml_file and len(catalog) > 0:
         logger.info(f"Writing {len(catalog)} events to {qml_filename}")
-        catalog.write(qml_filename, format="QUAKEML")
+        write_catalog_atomic(catalog, qml_filename, format="QUAKEML")
 
     # Save to a per-worker temporary SQLite database (merged later by finalize_sqlite())
     if cfg.catalog.enable_sqlite and len(catalog) > 0:

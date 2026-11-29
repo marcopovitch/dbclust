@@ -646,7 +646,7 @@ class FdsnwsError(ValueError):
     """FDSNWS station request failed (transient: not cached)."""
 
 
-@functools.lru_cache(maxsize=None)
+@functools.lru_cache(maxsize=4096)
 def get_station_info_from_fdsnws(
     network: str,
     station: str,
