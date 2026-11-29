@@ -423,10 +423,7 @@ class ParslHTEExecutor(ExecutorBase):
         scheduler sees the full workload. For local HTE: uses a sliding window
         to avoid flooding the ZMQ queue with thousands of pending tasks.
         """
-        import csv
         import signal
-
-        from dbclust.core import CSV_FIELDNAMES
 
         self.run_start_time = datetime.now()
         logger.info(f"Starting parallel execution with {self.name}")
@@ -480,7 +477,6 @@ class ParslHTEExecutor(ExecutorBase):
 
             done = self._load_completed()
             already_done = len(done)
-            total_overall = len(indexed_partitions)
             if done:
                 indexed_partitions = [(idx, p) for idx, p in indexed_partitions if idx not in done]
                 logger.info(
@@ -542,44 +538,14 @@ class ParslHTEExecutor(ExecutorBase):
 
                 for job_index, result, duration, peak_memory_mb in result_iter:
                     completed_count += 1
-                    progress_pct = ((already_done + completed_count) / total_overall) * 100
-                    partition_start, partition_end = partition_map.get(job_index, (None, None))
-                    completion_time = datetime.now()
-                    task_start_time = datetime.fromtimestamp(completion_time.timestamp() - duration)
-
-                    with open(self.profile_csv_path, "a", newline="") as f:
-                        writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
-                        writer.writerow({
-                            "task_index": job_index,
-                            "start_time": task_start_time.isoformat(),
-                            "completion_time": completion_time.isoformat(),
-                            "duration_sec": f"{duration:.2f}",
-                            "peak_memory_mb": f"{peak_memory_mb:.1f}" if peak_memory_mb else "N/A",
-                            "completed_count": already_done + completed_count,
-                            "total_tasks": total_overall,
-                            "progress_pct": f"{progress_pct:.1f}",
-                            "time_partition_start": str(partition_start) if partition_start else "N/A",
-                            "time_partition_end": str(partition_end) if partition_end else "N/A",
-                        })
-
-                    elapsed = (datetime.now() - processing_start).total_seconds()
-                    elapsed_str = f"{elapsed/3600:.1f}h" if elapsed > 3600 else f"{elapsed/60:.0f}min"
-                    rate = completed_count / elapsed if elapsed > 0 else 0
-                    remaining = total_tasks - completed_count
-                    eta_sec = remaining / rate if rate > 0 else 0
-                    eta_str = f"{eta_sec/3600:.1f}h" if eta_sec > 3600 else f"{eta_sec/60:.0f}min"
-                    msg = (
-                        f"[{already_done + completed_count}/{total_overall}] ({progress_pct:.1f}%) "
-                        f"task {job_index} done in {duration:.0f}s "
-                        f"— elapsed {elapsed_str} — ETA {eta_str}"
+                    self._record_task_result(
+                        job_index, result, duration, peak_memory_mb, results,
+                        partition_map=partition_map,
+                        run_completed=completed_count,
+                        run_total=total_tasks,
+                        processing_start=processing_start,
+                        done_offset=already_done,
                     )
-                    logger.info(msg)
-                    print(msg, flush=True)
-                    # result is None when the task crashed (worker lost, exception):
-                    # it must be re-run on resume and its temp DB must not be merged.
-                    if job_index >= 0 and result is not None:
-                        self._mark_completed(job_index)
-                    results.append(result)
 
                 logger.info(f"Results loop completed - processed {completed_count} tasks")
 

@@ -405,3 +405,36 @@ def test_rename_config_invalid_time_windows_raise(windows, match):
 
     with pytest.raises(ValueError, match=match):
         RenameConfig(time_windows=windows)
+
+
+# --- S4: shared task-result book-keeping (CSV row, checkpoint) ---------------------
+
+
+def test_record_task_result_resume_offset(tmp_path):
+    import csv
+    from datetime import datetime
+
+    from test_executor_checkpoint import FakeExecutor, make_cfg
+
+    ex = FakeExecutor(make_cfg(tmp_path, n_partitions=4), outcomes={})
+    ex._init_csv()
+    results = []
+
+    ex._record_task_result(
+        2, {"ok": 1}, 3.0, None, results,
+        partition_map={2: ("s", "e")}, run_completed=1, run_total=2,
+        processing_start=datetime.now(), done_offset=2,
+    )
+    ex._record_task_result(
+        3, None, 1.0, None, results,  # crashed task: not checkpointed
+        partition_map={}, run_completed=2, run_total=2,
+        processing_start=datetime.now(), done_offset=2,
+    )
+
+    with open(ex.profile_csv_path) as f:
+        rows = list(csv.DictReader(f))
+    assert [(r["completed_count"], r["total_tasks"], r["progress_pct"]) for r in rows] == [
+        ("3", "4", "75.0"), ("4", "4", "100.0")
+    ]
+    assert results == [{"ok": 1}, None]
+    assert ex._load_completed() == {2}

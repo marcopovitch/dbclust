@@ -470,46 +470,77 @@ class ExecutorBase(ABC):
             pending, submit_iter, submitted_box, total_tasks, log_every
         ):
             completed_count += 1
-            progress_pct = (completed_count / total_tasks) * 100
-            partition_start, partition_end = partition_map.get(job_index, (None, None))
-            completion_time = datetime.now()
-            task_start_time = datetime.fromtimestamp(completion_time.timestamp() - duration)
-
-            with open(self.profile_csv_path, "a", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
-                writer.writerow({
-                    "task_index": job_index,
-                    "start_time": task_start_time.isoformat(),
-                    "completion_time": completion_time.isoformat(),
-                    "duration_sec": f"{duration:.2f}",
-                    "peak_memory_mb": f"{peak_memory_mb:.1f}" if peak_memory_mb else "N/A",
-                    "completed_count": completed_count,
-                    "total_tasks": total_tasks,
-                    "progress_pct": f"{progress_pct:.1f}",
-                    "time_partition_start": str(partition_start) if partition_start else "N/A",
-                    "time_partition_end": str(partition_end) if partition_end else "N/A",
-                })
-
-            elapsed = (datetime.now() - processing_start).total_seconds()
-            elapsed_str = f"{elapsed/3600:.1f}h" if elapsed > 3600 else f"{elapsed/60:.0f}min"
-            rate = completed_count / elapsed if elapsed > 0 else 0
-            remaining = total_tasks - completed_count
-            eta_sec = remaining / rate if rate > 0 else 0
-            eta_str = f"{eta_sec/3600:.1f}h" if eta_sec > 3600 else f"{eta_sec/60:.0f}min"
-            msg = (
-                f"[{completed_count}/{total_tasks}] ({progress_pct:.1f}%) "
-                f"task {job_index} done in {duration:.0f}s "
-                f"— elapsed {elapsed_str} — ETA {eta_str}"
+            self._record_task_result(
+                job_index, result, duration, peak_memory_mb, results,
+                partition_map=partition_map,
+                run_completed=completed_count,
+                run_total=total_tasks,
+                processing_start=processing_start,
             )
-            logger.info(msg)
-            print(msg, flush=True)
-            # result is None when the task crashed (worker lost, exception):
-            # it must be re-run on resume and its temp DB must not be merged.
-            if job_index >= 0 and result is not None:
-                self._mark_completed(job_index)
-            results.append(result)
 
         return results
+
+    def _record_task_result(
+        self,
+        job_index: int,
+        result: Any,
+        duration: float,
+        peak_memory_mb: Any,
+        results: List[Any],
+        *,
+        partition_map: Dict[int, Tuple],
+        run_completed: int,
+        run_total: int,
+        processing_start: datetime,
+        done_offset: int = 0,
+    ) -> None:
+        """Book-keep one finished task: profile CSV row, progress/ETA log,
+        checkpoint, and append to *results*.
+
+        run_completed/run_total count this run's tasks (they drive the ETA);
+        done_offset is the number of tasks already completed by a previous run
+        (resume), added to the reported progress.
+        """
+        done = done_offset + run_completed
+        total = done_offset + run_total
+        progress_pct = (done / total) * 100 if total else 100.0
+        partition_start, partition_end = partition_map.get(job_index, (None, None))
+        completion_time = datetime.now()
+        task_start_time = datetime.fromtimestamp(completion_time.timestamp() - duration)
+
+        with open(self.profile_csv_path, "a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
+            writer.writerow({
+                "task_index": job_index,
+                "start_time": task_start_time.isoformat(),
+                "completion_time": completion_time.isoformat(),
+                "duration_sec": f"{duration:.2f}",
+                "peak_memory_mb": f"{peak_memory_mb:.1f}" if peak_memory_mb else "N/A",
+                "completed_count": done,
+                "total_tasks": total,
+                "progress_pct": f"{progress_pct:.1f}",
+                "time_partition_start": str(partition_start) if partition_start else "N/A",
+                "time_partition_end": str(partition_end) if partition_end else "N/A",
+            })
+
+        elapsed = (datetime.now() - processing_start).total_seconds()
+        elapsed_str = f"{elapsed/3600:.1f}h" if elapsed > 3600 else f"{elapsed/60:.0f}min"
+        rate = run_completed / elapsed if elapsed > 0 else 0
+        remaining = run_total - run_completed
+        eta_sec = remaining / rate if rate > 0 else 0
+        eta_str = f"{eta_sec/3600:.1f}h" if eta_sec > 3600 else f"{eta_sec/60:.0f}min"
+        msg = (
+            f"[{done}/{total}] ({progress_pct:.1f}%) "
+            f"task {job_index} done in {duration:.0f}s "
+            f"— elapsed {elapsed_str} — ETA {eta_str}"
+        )
+        logger.info(msg)
+        print(msg, flush=True)
+        # result is None when the task crashed (worker lost, exception):
+        # it must be re-run on resume and its temp DB must not be merged.
+        if job_index >= 0 and result is not None:
+            self._mark_completed(job_index)
+        results.append(result)
 
     def _inject_future(self, pending, new_future: Any) -> None:
         """Add a refill future to the live wait set so it is actually collected.
@@ -558,75 +589,6 @@ class ExecutorBase(ABC):
                     self._inject_future(pending, new_future)
                 except StopIteration:
                     pass
-
-    def _process_results(
-        self,
-        futures: List[Any],
-        future_to_index: Dict[int, int],
-        partition_map: Dict[int, Tuple],
-    ) -> List[Any]:
-        """Process results with CSV progress tracking.
-
-        Args:
-            futures: List of future objects.
-            future_to_index: Mapping from future id to job index.
-            partition_map: Mapping from job index to (start, end) times.
-
-        Returns:
-            List of results from all tasks.
-        """
-        total_tasks = len(futures)
-        completed_count = 0
-        results = []
-        processing_start = datetime.now()
-
-        for job_index, result, duration, peak_memory_mb in self.wait_for_results(futures):
-            completed_count += 1
-            progress_pct = (completed_count / total_tasks) * 100
-
-            # Get partition times
-            partition_start, partition_end = partition_map.get(job_index, (None, None))
-
-            # Calculate task start_time from completion_time - duration
-            completion_time = datetime.now()
-            task_start_time = datetime.fromtimestamp(
-                completion_time.timestamp() - duration
-            )
-
-            # Write to CSV
-            with open(self.profile_csv_path, "a", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
-                writer.writerow({
-                    "task_index": job_index,
-                    "start_time": task_start_time.isoformat(),
-                    "completion_time": completion_time.isoformat(),
-                    "duration_sec": f"{duration:.2f}",
-                    "peak_memory_mb": f"{peak_memory_mb:.1f}" if peak_memory_mb else "N/A",
-                    "completed_count": completed_count,
-                    "total_tasks": total_tasks,
-                    "progress_pct": f"{progress_pct:.1f}",
-                    "time_partition_start": str(partition_start) if partition_start else "N/A",
-                    "time_partition_end": str(partition_end) if partition_end else "N/A",
-                })
-
-            elapsed = (datetime.now() - processing_start).total_seconds()
-            elapsed_str = f"{elapsed/3600:.1f}h" if elapsed > 3600 else f"{elapsed/60:.0f}min"
-            rate = completed_count / elapsed if elapsed > 0 else 0
-            remaining = total_tasks - completed_count
-            eta_sec = remaining / rate if rate > 0 else 0
-            eta_str = f"{eta_sec/3600:.1f}h" if eta_sec > 3600 else f"{eta_sec/60:.0f}min"
-            logger.info(
-                f"[{completed_count}/{total_tasks}] ({progress_pct:.1f}%) "
-                f"task {job_index} done in {duration:.0f}s "
-                f"— elapsed {elapsed_str} — ETA {eta_str}"
-            )
-            # result is None when the task crashed (worker lost, exception):
-            # it must be re-run on resume and its temp DB must not be merged.
-            if job_index >= 0 and result is not None:
-                self._mark_completed(job_index)
-            results.append(result)
-
-        return results
 
     def _write_execution_summary(self, results: List[Any]) -> None:
         """Write the execution summary CSV file.
