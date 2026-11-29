@@ -10,7 +10,7 @@ Strategy for I/O-bound tasks (NLLoc subprocess, ~80% wait time):
 
 import logging
 import os
-from typing import Any, Generator, List
+from typing import Any, Dict, Generator, List
 
 from dbclust.config import DBClustConfig
 from dbclust.executors.base import ExecutorBase
@@ -94,6 +94,8 @@ class DaskExecutor(ExecutorBase):
         self.cluster = None
         self.client = None
         self._cfg_future = None
+        # future key -> job_index, so a failed task still reports its partition
+        self._future_index: Dict[str, int] = {}
 
     @property
     def name(self) -> str:
@@ -191,13 +193,15 @@ class DaskExecutor(ExecutorBase):
         self._cfg_future = self.client.scatter(self.cfg, broadcast=True)
 
     def submit_task(self, job_index: int) -> Any:
-        return self.client.submit(
+        future = self.client.submit(
             _run_dbclust_task,
             self._cfg_future,
             job_index,
             pure=False,
             retries=1,
         )
+        self._future_index[future.key] = job_index
+        return future
 
     def _inject_future(self, pending, new_future: Any) -> None:
         """Inject a refill future into the live as_completed iterator."""
@@ -210,6 +214,7 @@ class DaskExecutor(ExecutorBase):
         ac = as_completed(futures)
         self._as_completed = ac
         for future in ac:
+            job_index = self._future_index.pop(future.key, -1)
             try:
                 r = future.result()
                 yield (
@@ -219,8 +224,10 @@ class DaskExecutor(ExecutorBase):
                     r["peak_memory_mb"],
                 )
             except Exception as e:
-                logger.error("Task failed", exc_info=e)
-                yield (-1, None, 0.0, 0.0)
+                # result None = failed: not checkpointed, re-run on resume,
+                # its temp DB is not merged.
+                logger.error(f"Task {job_index} failed", exc_info=e)
+                yield (job_index, None, 0.0, 0.0)
         self._as_completed = None
 
     def cleanup(self) -> None:

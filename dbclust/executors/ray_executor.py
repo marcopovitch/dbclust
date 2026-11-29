@@ -8,7 +8,7 @@ import logging
 import os
 import time
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
-from typing import Any, Generator, List
+from typing import Any, Dict, Generator, List
 
 import ray
 
@@ -124,6 +124,8 @@ class RayExecutor(ExecutorBase):
     def __init__(self, cfg: DBClustConfig):
         super().__init__(cfg)
         self.context = None
+        # ObjectRef -> job_index, so a failed task still reports its partition
+        self._future_index: Dict[Any, int] = {}
 
     @property
     def name(self) -> str:
@@ -172,7 +174,9 @@ class RayExecutor(ExecutorBase):
         start, end = self.cfg.parallel.time_partitions[job_index]
         logger.debug(f"Submitting task {job_index} [{start} -- {end}]")
         num_cpus = 1.0 / self.cfg.parallel.oversubscription_factor
-        return _run_dbclust_task.options(num_cpus=num_cpus).remote(self.cfg, job_index)  # type: ignore[union-attr]
+        future = _run_dbclust_task.options(num_cpus=num_cpus).remote(self.cfg, job_index)  # type: ignore[union-attr]
+        self._future_index[future] = job_index
+        return future
 
     def _inject_future(self, pending, new_future: Any) -> None:
         """Inject a refill future into the live ray.wait() list."""
@@ -197,6 +201,7 @@ class RayExecutor(ExecutorBase):
             done, remaining_futures = ray.wait(remaining_futures, num_returns=1)
             self._pending_futures = remaining_futures  # keep reference current
             for future in done:
+                job_index = self._future_index.pop(future, -1)
                 try:
                     r = ray.get(future)
                     yield (
@@ -206,8 +211,10 @@ class RayExecutor(ExecutorBase):
                         r["peak_memory_mb"],
                     )
                 except Exception as e:
-                    logger.error(f"Task failed with error: {e}")
-                    yield (-1, None, 0, 0)
+                    # result None = failed: not checkpointed, re-run on resume,
+                    # its temp DB is not merged.
+                    logger.error(f"Task {job_index} failed with error: {e}")
+                    yield (job_index, None, 0, 0)
         self._pending_futures = None
 
     def cleanup(self) -> None:
