@@ -2,8 +2,6 @@
 # -*- coding: utf-8 -*-
 import argparse
 import os
-import platform
-import subprocess
 import sys
 import warnings
 from multiprocessing import Pool
@@ -11,6 +9,11 @@ from multiprocessing import Pool
 from obspy import Catalog
 from obspy import read_events
 from obspy import UTCDateTime
+
+try:  # imported as a package (Utils.xxx) or run as a script from Utils/
+    from Utils.sc3ml_version import modify_sc3ml_version
+except ImportError:
+    from sc3ml_version import modify_sc3ml_version
 
 
 def process_month(cat: Catalog, year: int, month: int, output_dir: str, split_by_event: bool=False) -> None:
@@ -44,7 +47,6 @@ def process_month(cat: Catalog, year: int, month: int, output_dir: str, split_by
         modify_sc3ml_version(split_file)
 
 
-
 def split(filename: str, output_dir: str, n_jobs: int = 4, split_by_event=False) -> None:
     # read quakeml
     print(f"Reading {filename} ...")
@@ -67,27 +69,6 @@ def split(filename: str, output_dir: str, n_jobs: int = 4, split_by_event=False)
                 for month in range(1, 13)
             ],
         )
-
-
-def modify_sc3ml_version(filename: str) -> None:
-    # Substitute in filename using sed command
-    # String to convert:
-    # xmlns="http://geofon.gfz-potsdam.de/ns/seiscomp3-schema/0.12 by xmlns="http://geofon.gfz-potsdam.de/ns/seiscomp3-schema/0.11
-    # version="0.12" by version="0.11
-    sed_cmd = [
-        "sed",
-        "-i",
-        "-e",
-        's/xmlns="http:\/\/geofon.gfz-potsdam.de\/ns\/seiscomp3-schema\/0.12/xmlns="http:\/\/geofon.gfz-potsdam.de\/ns\/seiscomp3-schema\/0.11/g',
-        "-e",
-        's/version="0.12"/version="0.11"/g',
-        filename,
-    ]
-
-    # On macOS, we need to add an empty argument for the -i option
-    if platform.system() == "Darwin":
-        sed_cmd.insert(2, "")  # insert empty string at index 2
-    subprocess.run(sed_cmd)
 
 
 if __name__ == "__main__":
