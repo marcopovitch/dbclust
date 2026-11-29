@@ -287,20 +287,48 @@ def test_make_readable_id_origin_without_time_raises_clear_error():
         make_readable_id(Catalog(events=[ev]), "p", "smi:x")
 
 
-# --- A4: relocation.*_uncertainty set in the YAML are ignored -> warning -----------
+# --- A4: relocation.*_uncertainty — warning in dbclust, honored by relocate ----------
+
+_UNSET = {"force_uncertainty": False, "P_uncertainty": None, "S_uncertainty": None}
+_FORCED = {"force_uncertainty": True, "P_uncertainty": 0.05, "S_uncertainty": 0.1}
 
 
-@pytest.mark.parametrize("config_type", ["std", "reloc"])
 @pytest.mark.parametrize(
-    "fields, warns",
+    "fields, config_type, warns",
     [
-        ({"force_uncertainty": False, "P_uncertainty": None, "S_uncertainty": None}, False),
-        ({"force_uncertainty": True, "P_uncertainty": 0.05, "S_uncertainty": 0.1}, True),
-        ({"force_uncertainty": False, "P_uncertainty": 0.05, "S_uncertainty": None}, True),
+        (_UNSET, "std", False),
+        (_FORCED, "std", True),
+        ({**_UNSET, "P_uncertainty": 0.05}, "std", True),
+        (_FORCED, "reloc", False),  # relocate applies them
     ],
 )
-def test_warn_ignored_relocation_uncertainty(fields, warns, config_type):
+def test_warn_ignored_relocation_uncertainty(fields, config_type, warns):
     from dbclust.config import warn_ignored_relocation_uncertainty
 
     assert warn_ignored_relocation_uncertainty(SimpleNamespace(**fields), config_type) is warns
     assert warn_ignored_relocation_uncertainty(None, config_type) is False
+
+
+@pytest.mark.parametrize(
+    "yaml_fields, cli, expected",
+    [
+        (_FORCED, None, (True, 0.05, 0.1)),  # YAML kept without the flag
+        (_UNSET, None, (False, None, None)),
+        (_FORCED, [0.2, 0.4], (True, 0.2, 0.4)),  # flag overrides YAML
+        (_UNSET, [0.2, 0.4], (True, 0.2, 0.4)),
+    ],
+)
+def test_relocate_force_uncertainty_yaml_and_cli(yaml_fields, cli, expected):
+    from dbclust.reprocess_event import apply_force_uncertainty
+
+    reloc = SimpleNamespace(**yaml_fields)
+    apply_force_uncertainty(reloc, cli)
+
+    assert (reloc.force_uncertainty, reloc.P_uncertainty, reloc.S_uncertainty) == expected
+
+
+def test_relocate_force_uncertainty_without_values_is_rejected():
+    from dbclust.reprocess_event import apply_force_uncertainty
+
+    with pytest.raises(ValueError, match="force_uncertainty"):
+        apply_force_uncertainty(SimpleNamespace(**{**_UNSET, "force_uncertainty": True}))

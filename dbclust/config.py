@@ -675,17 +675,17 @@ def warn_ignored_relocation_uncertainty(
     relocation: Optional["RelocationConfig"], config_type: str
 ) -> bool:
     """Warn when relocation.force_uncertainty/P_uncertainty/S_uncertainty are
-    set in a config: no entry point reads them from the YAML.
+    set in a dbclust (std) config, which ignores them.
 
     The dbclust pipeline sets every pick uncertainty from pick.P_uncertainty /
-    pick.S_uncertainty at import; `relocate` overwrites these three fields from
-    its --force-uncertainty CLI flag (reprocess_event.py). Free function so it
-    can be unit-tested without a configuration file.
+    pick.S_uncertainty at import; only `relocate` (config_type "reloc") applies
+    the relocation.* values. Free function so it can be unit-tested without a
+    configuration file.
 
     Returns:
         True if a warning was emitted.
     """
-    if relocation is None:
+    if relocation is None or config_type == "reloc":
         return False
     if not (
         relocation.force_uncertainty
@@ -693,17 +693,10 @@ def warn_ignored_relocation_uncertainty(
         or relocation.S_uncertainty is not None
     ):
         return False
-    if config_type == "reloc":
-        hint = "use the --force-uncertainty P S flag of `relocate` instead"
-    else:
-        hint = (
-            "dbclust sets pick uncertainties from pick.P_uncertainty / "
-            "pick.S_uncertainty; to override them in `relocate`, use its "
-            "--force-uncertainty P S flag"
-        )
     logger.warning(
         "relocation.force_uncertainty / P_uncertainty / S_uncertainty are "
-        f"ignored when read from the config file: {hint}."
+        "ignored by dbclust, which sets pick uncertainties from "
+        "pick.P_uncertainty / pick.S_uncertainty; they only apply to `relocate`."
     )
     return True
 

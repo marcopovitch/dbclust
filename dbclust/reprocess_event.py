@@ -26,6 +26,27 @@ from dbclust.core import MyTemporaryDirectory
 logger = logging.getLogger("dbclust.reprocess")
 
 
+
+def apply_force_uncertainty(relocation, cli_values=None) -> None:
+    """Resolve relocation.force_uncertainty / P_uncertainty / S_uncertainty.
+
+    The --force-uncertainty P S flag, when given, overrides the YAML values;
+    otherwise the YAML values are kept.
+
+    Raises:
+        ValueError: force_uncertainty is enabled without both uncertainties.
+    """
+    if cli_values:
+        relocation.force_uncertainty = True
+        relocation.P_uncertainty, relocation.S_uncertainty = cli_values
+    if relocation.force_uncertainty and (
+        relocation.P_uncertainty is None or relocation.S_uncertainty is None
+    ):
+        raise ValueError(
+            "relocation.force_uncertainty is true but relocation.P_uncertainty "
+            "and/or relocation.S_uncertainty is not set."
+        )
+
 def round_to_centisecond(dt: datetime) -> datetime:
     """
     Round a datetime object to the nearest centisecond (10 ms).
@@ -504,14 +525,11 @@ def main():
         if args.use_deactivated_arrivals:
             cfg.relocation.use_deactivated_arrivals = args.use_deactivated_arrivals
 
-        if args.force_uncertainty:
-            cfg.relocation.force_uncertainty = True
-            cfg.relocation.P_uncertainty = args.force_uncertainty[0]
-            cfg.relocation.S_uncertainty = args.force_uncertainty[1]
-        else:
-            cfg.relocation.force_uncertainty = False
-            cfg.relocation.P_uncertainty = None
-            cfg.relocation.S_uncertainty = None
+        try:
+            apply_force_uncertainty(cfg.relocation, args.force_uncertainty)
+        except ValueError as e:
+            logger.error(str(e))
+            sys.exit(1)
 
         if args.single_pass:
             cfg.relocation.double_pass = not args.single_pass
