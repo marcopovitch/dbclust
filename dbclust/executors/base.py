@@ -225,6 +225,18 @@ class ExecutorBase(ABC):
         logger.info(f"Number of time partitions: {len(self.cfg.parallel.time_partitions)}")
 
         self.initialize()
+        try:
+            results = self._run_initialized()
+        finally:
+            # Release workers/cluster even when submission or collection fails.
+            self.cleanup()
+        self._write_execution_summary(results)
+        logger.info(f"Parallel execution completed with {self.name}")
+
+        return results
+
+    def _run_initialized(self) -> List[Any]:
+        """Body of run() between initialize() and cleanup()."""
         if self.on_initialized:
             self.on_initialized()
 
@@ -260,15 +272,9 @@ class ExecutorBase(ABC):
         )
 
         # Process results with progress tracking (windowed submission)
-        results = self._process_results_windowed(
+        return self._process_results_windowed(
             indexed_partitions, partition_map, max_inflight
         )
-
-        self.cleanup()
-        self._write_execution_summary(results)
-        logger.info(f"Parallel execution completed with {self.name}")
-
-        return results
 
     def _sort_longest_first(self, indexed_partitions: List[Tuple]) -> List[Tuple]:
         """Sort partitions longest-first using durations from a previous task_profiles.csv.
