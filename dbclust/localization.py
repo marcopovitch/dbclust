@@ -96,6 +96,11 @@ def _preloc_vel_file(nll_obs_file: str, pass_count: int) -> Optional[str]:
     return vel_file if os.path.exists(vel_file) else None
 
 
+def _fmt_or_dash(value, spec: str) -> str:
+    """Format a possibly-None number; '-' when missing (external origins)."""
+    return "-" if value is None else format(value, spec)
+
+
 def _is_weighted(arrival) -> bool:
     """True when NLLoc actually used the arrival (non-null time_weight)."""
     return arrival.time_weight is not None and not isclose(
@@ -1023,8 +1028,10 @@ class NllLoc(object):
             Exception: If there is an unexpected error during localization.
         """
         myevent = copy.deepcopy(event)
-        show_event(myevent, "****", header=True)
         orig = myevent.preferred_origin()
+        if orig is None:
+            raise LocalizationError("event carries no preferred origin")
+        show_event(myevent, "****", header=True)
         mypicks = []
 
         for arrival in orig.arrivals:
@@ -1425,12 +1432,13 @@ class NllLoc(object):
         # NLL Localization #
         ####################
 
-        cmde = f"{self.nll_bin} {conf_file}"
+        cmde_args = [self.nll_bin, conf_file]
+        cmde = " ".join(map(str, cmde_args))
         logger.debug(cmde)
 
         try:
             result = safe_subprocess_run(
-                shlex.split(cmde),
+                cmde_args,
                 env={"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
             )
         except BaseException:
@@ -2125,10 +2133,15 @@ class NllLoc(object):
         recorded in self.scat_files / self.scat_file.
         """
         # scat2latlon <decim_factor> <output_dir> <hyp_file_list>
-        cmde = f"{self.scat2latlon_bin} {self.scat_decim} {tmp_path} {tmp_path}/last"
-        logger.debug(cmde)
+        cmde_args = [
+            self.scat2latlon_bin,
+            str(self.scat_decim),
+            tmp_path,
+            f"{tmp_path}/last",
+        ]
+        logger.debug(" ".join(map(str, cmde_args)))
         try:
-            safe_subprocess_run(shlex.split(cmde))
+            safe_subprocess_run(cmde_args)
         except Exception as e:
             logger.warning(f"scat2latlon failed to run: {e}")
 
@@ -3852,7 +3865,8 @@ def format_origin(o: Origin, txt: str) -> str:
     Returns:
         Formatted string
     """
-    azimuthal_gap = o.get("quality", {}).get("azimuthal_gap", None)
+    quality = o.quality  # None on origins that carry no quality block
+    azimuthal_gap = quality.azimuthal_gap if quality else None
     if not azimuthal_gap:
         azimuths = [
             arrival.azimuth for arrival in o.arrivals if _is_weighted(arrival)
@@ -3865,7 +3879,7 @@ def format_origin(o: Origin, txt: str) -> str:
     else:
         azimuthal_gap = f"{azimuthal_gap:.1f}"
 
-    secondary_azimuthal_gap = o.get("quality", {}).get("secondary_azimuthal_gap", None)
+    secondary_azimuthal_gap = quality.secondary_azimuthal_gap if quality else None
     if not secondary_azimuthal_gap:
         azimuths = [
             arrival.azimuth for arrival in o.arrivals if _is_weighted(arrival)
@@ -3906,14 +3920,14 @@ def format_origin(o: Origin, txt: str) -> str:
                 f"{o.longitude:.3f}",
                 f"{o.depth:.1f}",
                 (
-                    f"{o.quality.standard_error:.3f}"
-                    if o.quality.standard_error
+                    f"{quality.standard_error:.3f}"
+                    if quality and quality.standard_error
                     else "-"
                 ),
                 erh,
                 erz,
-                o.quality.used_station_count,
-                o.quality.used_phase_count,
+                quality.used_station_count if quality else None,
+                quality.used_phase_count if quality else None,
                 azimuthal_gap,
                 secondary_azimuthal_gap,
                 o.earth_model_id.id.split("/")[-1] if o.earth_model_id else "",
@@ -3954,7 +3968,10 @@ def show_bulletin(
     # get the region name and polygon
     if zones:
         zone, _ = zones.find_zone(origin.latitude, origin.longitude)
-        df_polygons = zone.picks_delimiter
+        if zone is not None and len(zone) > 0:
+            df_polygons = zone.picks_delimiter
+        else:
+            df_polygons = pd.DataFrame()
     else:
         df_polygons = pd.DataFrame()
 
@@ -4044,8 +4061,8 @@ def show_bulletin(
                 used,
                 station_name,
                 phase_name,
-                f"{arrival.time_weight:.2f}",
-                f"{arrival.time_residual:.2f}",
+                _fmt_or_dash(arrival.time_weight, ".2f"),
+                _fmt_or_dash(arrival.time_residual, ".2f"),
                 f"{arrival.distance:.3f}" if arrival.distance else "-",
                 pick.time,
                 pick.time_errors.uncertainty if hasattr(pick, "time_errors") else "-",
