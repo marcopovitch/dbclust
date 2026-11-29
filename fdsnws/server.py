@@ -57,6 +57,18 @@ def iso_to_sqlite(dtstr):
     return dt.strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
+def sqlite_to_iso_utc(value):
+    """Format a stored time (naive UTC, "YYYY-MM-DD HH:MM:SS[.ffffff]", see
+    iso_to_sqlite) as ISO-8601 UTC with a "Z" suffix, so clients do not parse
+    it as local time. Non-string values (None) are returned unchanged."""
+    if not isinstance(value, str) or not value:
+        return value
+    value = value.replace(" ", "T")
+    if value.endswith("Z") or "+" in value[10:]:
+        return value
+    return value + "Z"
+
+
 # (freqmin, freqmax) per allowed /api/waveforms filter key; "none" is the passthrough.
 WAVEFORM_FILTERS = {
     "none": None,
@@ -294,7 +306,7 @@ def create_app(
                 {
                     "station": row[0],
                     "phase": row[1],
-                    "time": row[2].replace(" ", "T") + "Z",
+                    "time": sqlite_to_iso_utc(row[2]),
                 }
                 for row in cursor.fetchall()
             ]
@@ -498,9 +510,14 @@ def create_app(
                         f"limit<={cap} and offset."
                     ),
                 )
-            # get rid of geometry column
+            # get rid of geometry column; machine-readable formats get
+            # ISO-8601 UTC times ("Z"), like /api/picks (the html template
+            # keeps the stored value it already parses).
+            to_iso = format.lower() != "html"
             for row in results:
                 del row["geometry"]
+                if to_iso and "time" in row:
+                    row["time"] = sqlite_to_iso_utc(row["time"])
 
             # Format-specific responses
             if format.lower() == "json":

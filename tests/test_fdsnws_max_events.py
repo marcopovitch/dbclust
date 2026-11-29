@@ -1,4 +1,4 @@
-"""fdsnws event query: server-side cap on the number of returned events (A7)."""
+"""fdsnws event query: server-side cap on returned events (A7), UTC times (S7)."""
 import inspect
 import json
 import logging
@@ -69,3 +69,22 @@ def test_query_events_max_events(db_path, max_events, params, status, n):
         assert len(payload["events"]) == n
     else:
         assert "limit" in payload["detail"]
+
+
+# --- S7: event times are ISO-8601 UTC ("Z") in machine-readable formats -----------
+
+
+def test_sqlite_to_iso_utc():
+    from fdsnws.server import sqlite_to_iso_utc
+
+    assert sqlite_to_iso_utc("2014-07-09 00:01:00.250000") == "2014-07-09T00:01:00.250000Z"
+    assert sqlite_to_iso_utc("2014-07-09T00:01:00Z") == "2014-07-09T00:01:00Z"
+    assert sqlite_to_iso_utc("2014-07-09T00:01:00+00:00") == "2014-07-09T00:01:00+00:00"
+    assert sqlite_to_iso_utc(None) is None
+
+
+def test_query_events_json_times_are_utc(db_path):
+    code, payload = _query(db_path, None)
+
+    assert code == 200
+    assert all(ev["time"].endswith("Z") and "T" in ev["time"] for ev in payload["events"])
