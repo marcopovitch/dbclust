@@ -1,0 +1,71 @@
+"""fdsnws event query: server-side cap on the number of returned events (A7)."""
+import inspect
+import json
+import logging
+import sqlite3
+
+import pytest
+from fastapi import HTTPException
+
+from fdsnws.server import create_app
+
+logging.disable(logging.WARNING)
+
+N_EVENTS = 5
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    path = tmp_path / "events.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE event_coordinates (event_id TEXT, time TEXT, latitude REAL, "
+            "longitude REAL, depth_km REAL, magnitude REAL, geometry BLOB)"
+        )
+        conn.executemany(
+            "INSERT INTO event_coordinates VALUES (?, ?, 48.0, 7.0, 5.0, 1.0, NULL)",
+            [(f"ev{i}", f"2014-07-09T00:0{i}:00") for i in range(N_EVENTS)],
+        )
+    return str(path)
+
+
+def _query(db_path, max_events, **params):
+    """Call the route function directly (no httpx/TestClient dependency).
+
+    Returns (status_code, payload)."""
+    app = create_app(db_path, max_events=max_events)
+    route = next(r for r in app.routes if getattr(r, "path", "") == "/fdsnws/event/1/query")
+    kwargs = {
+        name: getattr(p.default, "default", p.default)
+        for name, p in inspect.signature(route.endpoint).parameters.items()
+        if name != "request"
+    }
+    kwargs.update(format="json", **params)
+    try:
+        resp = route.endpoint(request=None, **kwargs)
+    except HTTPException as e:
+        return e.status_code, {"detail": e.detail}
+    return resp.status_code, json.loads(resp.body)
+
+
+@pytest.mark.parametrize(
+    "max_events, params, status, n",
+    [
+        (None, {}, 200, N_EVENTS),  # no cap: whole catalogue (FDSN default)
+        (0, {}, 200, N_EVENTS),  # 0 disables the cap
+        (N_EVENTS, {}, 200, N_EVENTS),  # exactly at the cap
+        (3, {}, 413, None),  # more matches than the cap
+        (3, {"limit": 2}, 200, 2),  # explicit limit under the cap
+        (3, {"limit": 3, "offset": 3}, 200, 3),  # paging under the cap
+        (3, {"limit": 10}, 413, None),  # explicit limit above the cap, too many rows
+        (10, {"limit": 20}, 200, N_EVENTS),  # limit above cap but few rows
+    ],
+)
+def test_query_events_max_events(db_path, max_events, params, status, n):
+    code, payload = _query(db_path, max_events, **params)
+
+    assert code == status
+    if status == 200:
+        assert len(payload["events"]) == n
+    else:
+        assert "limit" in payload["detail"]

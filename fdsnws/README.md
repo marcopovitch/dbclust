@@ -34,6 +34,11 @@ fdsnws-server --db /path/to/db --port 51243 --debug
 - `--db /path/to/db` : Path to your SQLite database file
 - `--port 51243`     : Port to serve the API on (default: 8000)
 - `--debug`          : Enable debug mode for verbose logging
+- `--max-events N`   : Maximum number of events one event query may return
+  (default: 50000, `0` = no cap). A query matching more events, without an
+  explicit `limit` at or below N, gets HTTP 413: narrow it, or page through
+  it with `limit` and `offset`. The FDSN standard sets no default limit; this
+  is a server-side safety bound, never a silent truncation.
 
 `fdsnws-server` is the console script installed by this package (see
 `pyproject.toml`'s `[project.scripts]`, backed by `fdsnws.server:main`).

@@ -132,12 +132,24 @@ def _decode_and_filter_waveforms(mseed_content: bytes, filter: str, window_s: fl
     return traces
 
 
+# Server-side cap on events per query (see create_app); 0/None disables it.
+DEFAULT_MAX_EVENTS = 50000
+
 def create_app(
     db_path: str,
     debug=False,
     spectrocnn_url: Optional[str] = None,
     waveforms_window_s: float = 60.0,
+    max_events: Optional[int] = DEFAULT_MAX_EVENTS,
 ):
+    """Build the FastAPI app.
+
+    max_events caps the number of events a single event query may return
+    (None or 0 = no cap). A query matching more events than the cap, without
+    an explicit limit at or below it, gets HTTP 413 instead of loading the
+    whole catalogue in memory. The FDSN standard sets no default limit, so
+    this is a server-side safety bound, not a silent truncation.
+    """
     app = FastAPI(
         debug=debug,
         title="FDSN Web Service (Spatialite)",
@@ -149,6 +161,7 @@ def create_app(
     app.state.db_name = os.path.basename(db_path)
     app.state.spectrocnn_url = spectrocnn_url
     app.state.waveforms_window_s = waveforms_window_s
+    app.state.max_events = max_events or None
 
     app.add_middleware(NormalizeSlashesMiddleware)
 
@@ -456,9 +469,14 @@ def create_app(
                 # Default and "time"/"time-desc"
                 sql += " ORDER BY time DESC"
 
-            if limit is not None:
+            # Server-side cap: fetch one row past it to detect an oversized
+            # result, then answer 413 rather than truncating silently.
+            cap = app.state.max_events
+            over_cap_check = cap is not None and (limit is None or limit > cap)
+            sql_limit = cap + 1 if over_cap_check else limit
+            if sql_limit is not None:
                 sql += " LIMIT ?"
-                params.append(limit)
+                params.append(sql_limit)
             elif offset is not None:
                 sql += " LIMIT -1"  # SQLite requires LIMIT before OFFSET; -1 = unlimited
             if offset is not None:
@@ -471,6 +489,15 @@ def create_app(
             cursor = conn.execute(sql, params)
             columns = [desc[0] for desc in cursor.description]
             results = [dict(zip(columns, row)) for row in cursor.fetchall()]
+            if over_cap_check and len(results) > cap:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"Request too large: more than {cap} events match. "
+                        f"Narrow the query, or page through it with "
+                        f"limit<={cap} and offset."
+                    ),
+                )
             # get rid of geometry column
             for row in results:
                 del row["geometry"]
@@ -577,6 +604,14 @@ def main():
         help="Duration in seconds of the waveform window shown in the Waveforms modal",
     )
 
+    parser.add_argument(
+        "--max-events",
+        type=int,
+        default=DEFAULT_MAX_EVENTS,
+        help="Maximum number of events one event query may return; a larger "
+        "result gets HTTP 413 (use limit/offset). 0 = no cap",
+    )
+
     # Parse arguments
     args = parser.parse_args()
 
@@ -621,6 +656,7 @@ def main():
         debug=args.debug,
         spectrocnn_url=args.spectrocnn_url or None,
         waveforms_window_s=args.waveforms_window,
+        max_events=args.max_events,
     )
 
     if args.debug:
