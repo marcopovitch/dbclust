@@ -2879,9 +2879,10 @@ class NllLoc(object):
                 and p1.waveform_id.network_code == p2.waveform_id.network_code
                 and p1.waveform_id.station_code == p2.waveform_id.station_code
             ):
-                # A missing residual counts as the worst one (removed first).
-                r1 = a1.time_residual if a1.time_residual is not None else float("inf")
-                r2 = a2.time_residual if a2.time_residual is not None else float("inf")
+                # Keep the smallest |residual| (a signed comparison kept -0.9 s
+                # over +0.1 s); a missing residual counts as the worst one.
+                r1 = fabs(a1.time_residual) if a1.time_residual is not None else float("inf")
+                r2 = fabs(a2.time_residual) if a2.time_residual is not None else float("inf")
                 if r1 < r2:
                     # remove a2 and p2
                     p = p2

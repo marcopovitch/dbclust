@@ -186,3 +186,21 @@ def test_inject_event_rejects_origin_without_coordinates():
 
     with pytest.raises(ValueError, match="no coordinates"):
         inject_event(sqlite3.connect(":memory:"), ev, quakeml="")
+
+
+# --- cleanup_pick_phase keeps the duplicate with the smallest |residual| -----------
+
+
+@pytest.mark.parametrize(
+    "r_keep, r_drop",
+    # all below the 1 s P threshold, so they reach the duplicate detection
+    [(0.1, -0.8), (-0.2, -0.9), (0.3, 0.6), (-0.1, 0.4)],
+)
+def test_cleanup_pick_phase_keeps_smallest_absolute_residual(r_keep, r_drop):
+    keep, drop = _pick("S0", 0.0), _pick("S0", 0.5)  # same station, same phase
+    arrivals = [_arrival(drop, residual=r_drop), _arrival(keep, residual=r_keep)]
+    ev = _event([keep, drop], arrivals)
+
+    NllLoc.cleanup_pick_phase(_cleanup_stub(), ev)
+
+    assert ev.picks == [keep]
