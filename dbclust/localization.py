@@ -84,6 +84,18 @@ phase_order = ["Pg", "Sg", "Pn", "Sn", "P", "S"]
 time_weight_tolerance = 0.01
 
 
+def _preloc_vel_file(nll_obs_file: str, pass_count: int) -> Optional[str]:
+    """Return the PyOcto preloc .vel path, or None if it must not be used.
+
+    The preloc only guides the first pass (pass_count == 0). Nested passes
+    receive their template/model explicitly (force_*) and must never re-read it.
+    """
+    if pass_count != 0:
+        return None
+    vel_file = os.path.splitext(nll_obs_file)[0] + ".vel"
+    return vel_file if os.path.exists(vel_file) else None
+
+
 def _is_weighted(arrival) -> bool:
     """True when NLLoc actually used the arrival (non-null time_weight)."""
     return arrival.time_weight is not None and not isclose(
@@ -1244,11 +1256,11 @@ class NllLoc(object):
         # check if .vel file is available to force localization
         # using this model/template
         # create an origin associated to this prelocalization
-        vel_file = os.path.splitext(nll_obs_file)[0] + ".vel"
+        vel_file = _preloc_vel_file(nll_obs_file, pass_count)
         preloc_origin = None
         preloc_picks_list = []
         # get velocity model to use thanks to preliminary location
-        if os.path.exists(vel_file):
+        if vel_file:
             with open(vel_file, encoding="utf-8") as vel:
                 model_id = vel.readline().strip()
                 nll_template = vel.readline().strip()
@@ -1262,7 +1274,7 @@ class NllLoc(object):
         if pass_count == 0:
             # get info to create a full Origin for preliminary location
             # (only on the first location iteration)
-            if os.path.exists(vel_file):
+            if vel_file:
                 logger.info("Creating a preliminary location from pyocto.")
                 picks_file = os.path.splitext(nll_obs_file)[0] + "-picks.csv"
                 sta_file = os.path.splitext(nll_obs_file)[0] + "-sta.csv"
@@ -1746,7 +1758,7 @@ class NllLoc(object):
                 model_id = zone_model_id
                 logger.info(
                     f"Second pass: using zone '{zone['name']}' template: {nll_template}, model: {model_id}"
-                    + (" [overrides preloc zone]" if os.path.exists(vel_file) else "")
+                    + (" [overrides preloc zone]" if vel_file else "")
                 )
 
             # Clean up picks based on zone polygons
