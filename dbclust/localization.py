@@ -3702,7 +3702,7 @@ class NllLoc(object):
         candidates = []
         for arr in origin.arrivals:
             pk = picks_by_id.get(arr.pick_id)
-            if pk is None or arr.time_residual is None:
+            if pk is None or arr.time_residual is None or not np.isfinite(arr.time_residual):
                 continue
             if _is_weighted(arr):
                 weighted_abs_resid.append(abs(arr.time_residual))
@@ -3843,7 +3843,7 @@ def format_origin(o: Origin, txt: str) -> str:
     azimuthal_gap = o.get("quality", {}).get("azimuthal_gap", None)
     if not azimuthal_gap:
         azimuths = [
-            arrival.azimuth for arrival in o.arrivals if arrival.time_weight > 0
+            arrival.azimuth for arrival in o.arrivals if _is_weighted(arrival)
         ]
         azimuthal_gap = compute_azimuthal_gap(azimuths)
         if azimuthal_gap:
@@ -3856,7 +3856,7 @@ def format_origin(o: Origin, txt: str) -> str:
     secondary_azimuthal_gap = o.get("quality", {}).get("secondary_azimuthal_gap", None)
     if not secondary_azimuthal_gap:
         azimuths = [
-            arrival.azimuth for arrival in o.arrivals if arrival.time_weight > 0
+            arrival.azimuth for arrival in o.arrivals if _is_weighted(arrival)
         ]
         secondary_azimuthal_gap = compute_secondary_azimuthal_gap(azimuths)
         if secondary_azimuthal_gap:

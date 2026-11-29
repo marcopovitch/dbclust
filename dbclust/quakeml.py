@@ -310,6 +310,8 @@ def make_readable_id(cat: Catalog, prefix: str, smi_base: str) -> Catalog:
         if o is None:
             raise ValueError(f"Event {e.resource_id.id} has no preferred origin.")
 
+        if o.time is None:
+            raise ValueError(f"Event {e.resource_id.id} preferred origin has no time.")
         event_id = make_event_id(o.time, prefix, smi_base)
         e.resource_id = event_id
 

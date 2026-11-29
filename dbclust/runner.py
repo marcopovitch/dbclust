@@ -170,8 +170,10 @@ def finalize_sqlite(cfg: DBClustConfig, completed_job_indices=None) -> bool:
                 f"No temp DBs to merge and {final_db} already exists: nothing to finalize."
             )
             return True
+        # No worker produced a temp DB: no event was found. That is a valid
+        # outcome; crashed jobs are reported separately by the caller.
         logger.warning("No temp DBs found to merge, skipping SQLite finalization.")
-        return False
+        return True
 
     if completed_job_indices is not None:
         temp_db_paths = []

@@ -220,7 +220,8 @@ def test_finalize_sqlite_rerun_of_merged_run(tmp_path):
             sqlite_db_fullpath=str(final_db),
         )
     )
-    assert finalize_sqlite(cfg, completed_job_indices={0}) is False  # nothing at all
+    # no temp DB and no final DB: a run that found no event, not a failure
+    assert finalize_sqlite(cfg, completed_job_indices={0}) is True
     final_db.write_bytes(b"")
     assert finalize_sqlite(cfg, completed_job_indices={0}) is True
 

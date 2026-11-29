@@ -346,6 +346,11 @@ The silence score measures the fraction of active nearby stations that did not
 contribute to the event detection (0 = all active stations contributed,
 1 = none did). High values indicate suspicious or poorly located events.
 
+dbclust never imports the silence-score code (that package depends on dbclust,
+not the other way round): the CSV below is the only interface between the two,
+and silence_score's `tests/test_dbclust_contract.py` checks that its output keeps
+carrying these columns.
+
 The CSV must contain at least: `event_id`, `score`, `n_candidates`, `n_excluded`,
 `n_used`, `n_used_outside_radius`, `n_active`, `n_active_missing`,
 `expected_weight`, `missing_weight`, `effective_radius_km`, `reason`,

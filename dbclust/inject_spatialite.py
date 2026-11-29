@@ -143,7 +143,6 @@ FAR_SILENT_BIG_DMIN_KM = 120.0         # nearest used automatic pick strictly fa
 FAR_SILENT_BIG_SILENCE_MIN = 0.9
 FAR_SILENT_BIG_MLV_MIN = 2.5
 FAR_SILENT_BIG_MAX_STATIONS = 6        # distinct stations with a used automatic pick
-KM_PER_DEGREE = 111.19
 FAKE_REASONS = ("noise_silent", "no_usable_trace_silent", "mass_movement_noise", "noise_silent_2", "far_silent_big")
 
 # Small-event protection (fake_silence): a small event seen by few PhaseNet stations is never called fake.
@@ -3848,11 +3847,11 @@ def apply_spectrocnn_event_type(
                          WHERE m.origin_id = o.id AND m.preferred = 1 LIMIT 1) AS mlv,
                         (SELECT COUNT(DISTINCT p.station_name)
                          FROM arrivals a JOIN picks p ON p.id = a.pick_id
-                         WHERE a.origin_id = o.id AND COALESCE(a.time_weight, 1) > 0
+                         WHERE a.origin_id = o.id AND a.time_weight > 0
                            AND COALESCE(p.evaluation_mode, '') != 'manual') AS n_auto_sta,
                         (SELECT MIN(a.distance) * {KM_PER_DEGREE}
                          FROM arrivals a JOIN picks p ON p.id = a.pick_id
-                         WHERE a.origin_id = o.id AND COALESCE(a.time_weight, 1) > 0
+                         WHERE a.origin_id = o.id AND a.time_weight > 0
                            AND COALESCE(p.evaluation_mode, '') != 'manual') AS dmin_auto_km"""
         silence_join = """LEFT JOIN origins o ON o.event_id = e.event_id AND o.preferred = 1
                           LEFT JOIN silence_scores ss ON ss.origin_id = o.id"""
@@ -4790,8 +4789,6 @@ def apply_database_enhancements(args) -> None:
                 add_silence_score(
                     conn,
                     args.add_silence_score,
-                    args.add_spectrocnn_run,
-                    args.apply_spectrocnn_event_type,
                     replace=args.replace_silence_scores,
                 )
 

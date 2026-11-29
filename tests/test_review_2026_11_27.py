@@ -204,3 +204,84 @@ def test_cleanup_pick_phase_keeps_smallest_absolute_residual(r_keep, r_drop):
     NllLoc.cleanup_pick_phase(_cleanup_stub(), ev)
 
     assert ev.picks == [keep]
+
+
+# --- injectdb CLI: --add-silence-score wiring matches the function signature ------
+
+
+def test_injectdb_cli_add_silence_score_call_matches_signature(tmp_path, monkeypatch):
+    import inspect
+    import sys
+
+    import dbclust.inject_spatialite as inj
+
+    real = inj.add_silence_score
+    calls = []
+
+    def checked(*args, **kwargs):
+        inspect.signature(real).bind(*args, **kwargs)  # TypeError on a bad call
+        calls.append((args, kwargs))
+
+    csv = tmp_path / "s.csv"
+    csv.write_text("origin_id,score\n")
+    db = tmp_path / "e.db"
+    sqlite3.connect(db).close()
+    monkeypatch.setattr(inj, "add_silence_score", checked)
+    monkeypatch.setattr(
+        sys, "argv", ["injectdb", "-d", str(db), "--add-silence-score", str(csv)]
+    )
+
+    inj.main()
+
+    assert len(calls) == 1
+
+
+# --- residual MAD filter / format_origin robustness --------------------------------
+
+
+def test_residual_filter_ignores_nan_residuals():
+    picks = [_pick(f"S{i}", i) for i in range(8)]
+    resid = [0.1, -0.1, 0.2, 0.0, 0.1, float("nan"), 5.0, -0.2]
+    # obspy's Arrival rejects NaN, so use plain objects (e.g. foreign origins)
+    arrs = [
+        SimpleNamespace(pick_id=p.resource_id, phase="P", time_residual=r, time_weight=1.0)
+        for p, r in zip(picks, resid)
+    ]
+    ev = Event(picks=picks)
+    origin = SimpleNamespace(arrivals=arrs)
+    stub = SimpleNamespace(
+        enable_residual_outlier_filter=True, keep_manual_picks=False,
+        residual_outlier_min_picks=3, residual_outlier_mad_factor=3.0,
+        residual_outlier_abs_floor_s=2.0,
+    )
+
+    out = NllLoc._detect_residual_outliers(stub, ev, origin)
+
+    assert [a.time_residual for a in out] == [5.0]
+
+
+def test_format_origin_tolerates_none_time_weight():
+    picks = [_pick("S0", 0), _pick("S1", 1)]
+    arr = [_arrival(picks[0], weight=1.0), _arrival(picks[1], weight=None)]
+    for a, az in zip(arr, (10.0, 200.0)):
+        a.azimuth = az
+    ev = _event(picks, arr)
+    origin = ev.preferred_origin()
+    origin.depth = 5000.0
+
+    assert isinstance(loc.format_origin(origin, "x"), str)
+
+
+# --- silence score / readable ids / SQL: arrivals without time_weight --------------
+
+
+def test_make_readable_id_origin_without_time_raises_clear_error():
+    from obspy.core.event import Catalog
+
+    from dbclust.quakeml import make_readable_id
+
+    ev = _event([], [])
+    ev.preferred_origin().time = None
+
+    with pytest.raises(ValueError, match="no time"):
+        make_readable_id(Catalog(events=[ev]), "p", "smi:x")
