@@ -8,6 +8,8 @@ by Python's GIL for CPU-bound tasks.
 
 import logging
 import os
+import sys
+import threading
 from concurrent.futures import FIRST_COMPLETED
 from concurrent.futures import wait
 from typing import Any, Dict, Generator, List
@@ -23,12 +25,48 @@ from dbclust.executors.base import ExecutorBase
 logger = logging.getLogger("dbclust")
 
 
+# --- Per-task log routing -----------------------------------------------------
+# Tasks are threads of one process, so the shared logging/stdout state must not
+# be changed per task (a task finishing would restore it under a running one).
+# The executor installs the routing once (initialize) and removes it once
+# (cleanup); a task only registers its thread -> log stream.
+_task_streams: Dict[int, Any] = {}  # thread ident -> open task log file
+
+
+class _NotTaskThread(logging.Filter):
+    """Keep task-thread records out of the pre-existing (console) handlers."""
+
+    def filter(self, record):
+        return threading.get_ident() not in _task_streams
+
+
+class _ThreadRoutedStream:
+    """sys.stdout/stderr proxy: a task thread writes to its own log file,
+    every other thread to the original stream."""
+
+    def __init__(self, original):
+        self._original = original
+
+    def _target(self):
+        return _task_streams.get(threading.get_ident(), self._original)
+
+    def write(self, data):
+        return self._target().write(data)
+
+    def flush(self):
+        self._target().flush()
+
+    def __getattr__(self, name):
+        return getattr(self._original, name)
+
+
 @python_app
 def _run_dbclust_task(cfg: DBClustConfig, job_index: int) -> Dict:
     """Parsl python_app wrapper for dbclust task execution.
 
-    This function is decorated with @python_app to enable parallel execution
-    through Parsl. It imports dbclust from core to avoid serialization issues.
+    Logs and print() output of the task thread go to
+    <worker_log_dir>/dbclust_task_<job_index>.log, through the routing that
+    ParslThreadExecutor.initialize() installs.
 
     Args:
         cfg: DBClustConfig object with all parameters.
@@ -43,58 +81,39 @@ def _run_dbclust_task(cfg: DBClustConfig, job_index: int) -> Dict:
     import time
 
     from dbclust.core import dbclust
+    from dbclust.executors import parsl_thread as routing
 
-    # Configure logging to file
     log_dir = cfg.parallel.worker_log_dir if cfg.parallel.worker_log_dir else "runinfo"
     os.makedirs(log_dir, exist_ok=True)
     log_file = os.path.join(log_dir, f"dbclust_task_{job_index}.log")
 
-    # Create a filter that only allows logs from the current thread
-    current_thread = threading.current_thread()
+    ident = threading.get_ident()
 
-    class ThreadFilter(logging.Filter):
+    class ThisThread(logging.Filter):
         def filter(self, record):
-            return threading.current_thread() == current_thread
+            return threading.get_ident() == ident
 
-    # Create file handler with thread filter
-    file_handler = logging.FileHandler(log_file, mode="w")
+    stream = open(log_file, "w", buffering=1)
+    file_handler = logging.StreamHandler(stream)
     file_handler.setFormatter(
         logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
     )
     # Honour the level requested on the command line (-l)
     file_handler.setLevel(getattr(cfg, "log_level", logging.INFO))
-    file_handler.addFilter(ThreadFilter())
-
-    # Create a filter to block current thread logs from existing handlers
-    class BlockThreadFilter(logging.Filter):
-        def filter(self, record):
-            return threading.current_thread() != current_thread
+    file_handler.addFilter(ThisThread())
 
     root_logger = logging.getLogger()
-    original_level = root_logger.level
-    root_logger.setLevel(logging.INFO)
+    routing._task_streams[ident] = stream
     root_logger.addHandler(file_handler)
-
-    # Add blocking filter to existing handlers to prevent console output
-    existing_handlers = root_logger.handlers[:]
-    for handler in existing_handlers:
-        if handler != file_handler:
-            handler.addFilter(BlockThreadFilter())
 
     start_time = time.time()
     try:
         result = dbclust(cfg=cfg, job_index=job_index)
     finally:
-        # Clean up: remove blocking filters from existing handlers
-        for handler in existing_handlers:
-            if handler != file_handler:
-                for f in list(handler.filters):
-                    if isinstance(f, BlockThreadFilter):
-                        handler.removeFilter(f)
-        # Clean up file handler
-        file_handler.close()
         root_logger.removeHandler(file_handler)
-        root_logger.setLevel(original_level)
+        routing._task_streams.pop(ident, None)
+        file_handler.close()
+        stream.close()
 
     duration_sec = time.time() - start_time
 
@@ -123,6 +142,33 @@ class ParslThreadExecutor(ExecutorBase):
         super().__init__(cfg)
         self._future_index: Dict[Any, int] = {}
         self._pending_futures: set = set()
+        self._routing_state = None
+
+    def _install_task_routing(self) -> None:
+        """Install, once for the whole run, the shared logging/stdout state
+        the task threads rely on (see _task_streams)."""
+        root_logger = logging.getLogger()
+        block = _NotTaskThread()
+        handlers = root_logger.handlers[:]
+        for handler in handlers:
+            handler.addFilter(block)
+        self._routing_state = (
+            root_logger.level, handlers, block, sys.stdout, sys.stderr
+        )
+        root_logger.setLevel(logging.INFO)
+        sys.stdout = _ThreadRoutedStream(sys.stdout)
+        sys.stderr = _ThreadRoutedStream(sys.stderr)
+
+    def _remove_task_routing(self) -> None:
+        if self._routing_state is None:
+            return
+        level, handlers, block, stdout, stderr = self._routing_state
+        self._routing_state = None
+        root_logger = logging.getLogger()
+        for handler in handlers:
+            handler.removeFilter(block)
+        root_logger.setLevel(level)
+        sys.stdout, sys.stderr = stdout, stderr
 
     @property
     def name(self) -> str:
@@ -167,6 +213,7 @@ class ParslThreadExecutor(ExecutorBase):
         )
 
         parsl.load(config)
+        self._install_task_routing()
         logger.info(
             "Parsl ThreadPoolExecutor initialized with "
             f"{max_threads} threads ({worker_source})"
@@ -229,3 +276,5 @@ class ParslThreadExecutor(ExecutorBase):
             logger.info("Parsl ThreadPoolExecutor cleaned up")
         except Exception as e:
             logger.warning(f"Error during Parsl cleanup: {e}")
+        finally:
+            self._remove_task_routing()
