@@ -332,3 +332,34 @@ def test_relocate_force_uncertainty_without_values_is_rejected():
 
     with pytest.raises(ValueError, match="force_uncertainty"):
         apply_force_uncertainty(SimpleNamespace(**{**_UNSET, "force_uncertainty": True}))
+
+
+# --- S8: GT5 scores ignore arrivals without azimuth/distance -----------------------
+
+
+def _gt5_origin(az_dist):
+    picks = [_pick(f"S{i}", i) for i in range(len(az_dist))]
+    arrivals = [
+        Arrival(pick_id=p.resource_id, phase="P", time_weight=1.0, azimuth=az, distance=d)
+        for p, (az, d) in zip(picks, az_dist)
+    ]
+    ev = _event(picks, arrivals)  # keeps picks referable
+    return ev, ev.preferred_origin()
+
+
+@pytest.mark.parametrize("fn_name", ["compute_gt5_score_obspy", "compute_gallacher_gt5_score_obspy"])
+def test_gt5_scores_skip_none_azimuth_and_distance(fn_name):
+    import dbclust.gt5 as gt5
+
+    _ev, origin = _gt5_origin([(0.0, 0.5), (90.0, 0.5), (180.0, 0.5), (270.0, 0.5), (None, 0.5), (45.0, None)])
+    ok, details = getattr(gt5, fn_name)(origin)
+
+    assert isinstance(ok, bool) and isinstance(details, dict)
+    assert "error" not in details
+
+
+def test_gt5_score_too_few_stations_returns_tuple():
+    from dbclust.gt5 import compute_gt5_score_obspy
+
+    _ev, origin = _gt5_origin([(10.0, 0.5), (None, 0.5)])
+    assert compute_gt5_score_obspy(origin) == (False, {"error": "Not enough stations for evaluation"})

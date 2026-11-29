@@ -81,8 +81,15 @@ def compute_cpq(azimuths: List[float]) -> Union[float, None]:
     return cpq
 
 
-def compute_gt5_score_obspy(origin: Origin) -> Union[bool, dict]:
-    """Determine if an event meets the GT5 criteria."""
+def compute_gt5_score_obspy(origin: Origin) -> Tuple[bool, dict]:
+    """Determine if an event meets the GT5 criteria.
+
+    Arrivals without azimuth or distance are ignored.
+
+    Returns:
+        Tuple of (bool, dict): whether the GT5 criteria are met, and the
+        metrics (or an "error" entry when too few stations remain).
+    """
 
     arrivals = [a for a in origin.arrivals if a.time_weight and a.time_weight > 0]
     azimuths = []
@@ -90,13 +97,18 @@ def compute_gt5_score_obspy(origin: Origin) -> Union[bool, dict]:
 
     for arrival in arrivals:
         pick = arrival.pick_id.get_referred_object()
-        if pick and pick.waveform_id:
+        if (
+            pick
+            and pick.waveform_id
+            and arrival.azimuth is not None
+            and arrival.distance is not None
+        ):
             distance_km = arrival.distance * KM_PER_DEGREE  # Approximate conversion
             azimuths.append(arrival.azimuth)
             distances.append(distance_km)
 
     if len(azimuths) < 2:
-        return False  # Not enough stations for an evaluation
+        return False, {"error": "Not enough stations for evaluation"}
 
     # GT5 criteria
     primary_gap = compute_azimuthal_gap(azimuths)
@@ -111,6 +123,7 @@ def compute_gt5_score_obspy(origin: Origin) -> Union[bool, dict]:
         and num_stations_10km >= 1
         and primary_gap <= 110
         and secondary_gap <= 160
+        and delta_U is not None
         and delta_U <= 0.35
     )
 
@@ -159,7 +172,12 @@ def compute_gallacher_gt5_score_obspy(origin: Origin) -> Tuple[bool, dict]:
 
     for arrival in arrivals:
         pick = arrival.pick_id.get_referred_object()
-        if pick and pick.waveform_id and arrival.distance is not None:
+        if (
+            pick
+            and pick.waveform_id
+            and arrival.distance is not None
+            and arrival.azimuth is not None
+        ):
             distance_deg = arrival.distance
             distance_km = distance_deg * KM_PER_DEGREE
             azimuths.append(arrival.azimuth)
