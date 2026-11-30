@@ -287,6 +287,101 @@ def adjust_associator_tolerance(
         associator.pick_match_tolerance = original_tolerance
 
 
+def _merge_cross_cluster_duplicates(myclust: Clusterize, min_com_phases: int) -> None:
+    """Merge clusters that share >= ``min_com_phases`` picks before PyOcto.
+
+    merge_cluster_with_common_phases() (clusterize.py) absorbs each new-window
+    cluster into the first carried-over cluster that matches, then breaks: when
+    the same new-window community overlaps several carried-over clusters, the
+    losers keep copies of picks that the merged winner also holds. Nothing
+    downstream repairs this (neither the promotion append nor this function's
+    entry enforced "one pick <= one cluster"), the window overlap re-reads the
+    same picks at every boundary, and PyOcto ends up processing the same picks
+    twice (PERF_pyocto_duplicate_picks.md: 478/1622 picks duplicated in one
+    window; one attempt cut from 366.8 s to 167.2 s after merging).
+
+    Applies the pipeline's own "same event" criterion (>= ``min_com_phases``
+    shared picks by physical identity (network, station, phase family, time))
+    transitively to every surviving cluster pair, with the usual identity
+    de-duplication preferring the pick carrying an event_id and a size-weighted
+    stability (same conventions as merge_cluster_with_common_phases). Pairs
+    sharing fewer picks stay separate, mirroring the merge's granularity.
+    ``myclust.noise`` is untouched; ``clusters``, ``n_clusters``,
+    ``clusters_stability`` and ``preloc`` stay index-aligned (``preloc`` keeps
+    the largest member's entry, cluster_merge()'s convention).
+    """
+    clusters = myclust.clusters
+    n = len(clusters)
+    if n < 2:
+        return
+
+    def _find(x, parent):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _key(p):
+        return (p.network, p.station, p.phase[0].upper(), p.time.datetime)
+
+    parent = list(range(n))
+    keys = [set(_key(p) for p in c) for c in clusters]
+    for i in range(n):
+        ki = keys[i]
+        for j in range(i + 1, n):
+            if len(ki & keys[j]) >= min_com_phases:
+                parent[_find(j, parent)] = _find(i, parent)
+
+    groups: Dict[int, List[int]] = {}
+    for i in range(n):
+        groups.setdefault(_find(i, parent), []).append(i)
+    if len(groups) == n:
+        return  # no cross-cluster duplicate above the threshold
+
+    stabs = myclust.clusters_stability
+    has_stab = stabs is not None and len(stabs) == n
+    prelocs = myclust.preloc
+    merged: List[List[Phase]] = []
+    merged_stabs: List[float] = []
+    merged_prelocs: List = []
+    for members in groups.values():
+        merged.append(
+            list(_dedup_picks_prefer_event_id(chain(*(clusters[i] for i in members))))
+        )
+        if has_stab or prelocs is not None:
+            # sizes measured pre-dedup, consistent with merge_cluster_with_common_phases()
+            sizes = [len(clusters[i]) for i in members]
+            if has_stab:
+                merged_stabs.append(
+                    float(np.average([float(stabs[i]) for i in members], weights=sizes))
+                )
+            if prelocs is not None:
+                big = members[int(np.argmax(sizes))]
+                merged_prelocs.append(prelocs[big] if big < len(prelocs) else None)
+
+    n_before = sum(len(c) for c in clusters)
+    n_after = sum(len(m) for m in merged)
+    logger.warning(
+        f"Cross-cluster duplicate picks: merged {n - len(groups)} cluster(s) sharing "
+        f">= {min_com_phases} picks ({n_before} -> {n_after} picks, "
+        f"{n_before - n_after} duplicate pick instance(s) removed); "
+        f"{len(groups)} cluster(s) handed to PyOcto."
+    )
+
+    myclust.clusters = merged
+    myclust.n_clusters = len(merged)
+    if has_stab:
+        myclust.clusters_stability = np.array(merged_stabs, dtype=float)
+    else:
+        # no parent stability to inherit: explicit ORPHAN_STABILITY defaults
+        # rather than leaving a stale array misaligned with the merged clusters
+        myclust.clusters_stability = np.array(
+            [ORPHAN_STABILITY] * len(merged), dtype=float
+        )
+    if prelocs is not None:
+        myclust.preloc = merged_prelocs
+
+
 def dbclust2pyocto(
     myclust: Clusterize,
     model_name: str,
@@ -335,6 +430,11 @@ def dbclust2pyocto(
     logger.info(
         f"Using pyocto to process clusters ({sum(len(c) for c in myclust.clusters)} picks)"
     )
+
+    # Merge clusters sharing >= min_com_phases picks so no pick is handed to
+    # PyOcto twice: the cross-window merge in clusterize.py can leave the same
+    # pick in two carried-over clusters (see _merge_cross_cluster_duplicates).
+    _merge_cross_cluster_duplicates(myclust, min_com_phases)
 
     noise_picks = list(myclust.noise) if include_noise_in_aggregation else []
     if noise_picks:
