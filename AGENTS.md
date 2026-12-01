@@ -106,3 +106,33 @@ docker-compose up -d dbclust
   2014-07-09 it absorbed 0 picks and the catalogue was identical (77/77
   events 1:1, Jaccard 1.0); the Leiden P-S union-find also fired 0 times.
   Its missing size guard is therefore not worth adding without evidence.
+
+## Orphan pick re-injection after PyOcto (commit 983cdcb, 2026-12-01)
+
+`_dedup_cross_cluster_picks` (= former `_merge_cross_cluster_duplicates`)
+removes cross-cluster duplicate picks before PyOcto instead of merging: one
+pick shared by two carried-over clusters went to PyOcto twice and fostered
+spurious splits. The duplicate goes to the fragile (all-shared) cluster; a
+fragile carrier beats a robust one, then the larger carrier wins.
+
+After PyOcto, `_reinject_orphan_picks` re-injects unemitted picks by
+travel-time/station coherence (two attach passes, then grid
+reconstruction). Reconstruction rejects coincidental alignments with TWO
+filters, both applied during selection (continue on the bucket), not on
+output:
+- **P&S filter**: ≥2 stations in the elected group carry BOTH a P and an S
+  pick. This is the central discriminant (35/35 real vs 0/8 coincidental on
+  2012-10-05 19:00-19:30). Picks from these stations are generated with
+  `ps_stations` in the unit tests.
+- **spatial majority filter**: median station distance ≤
+  `MAX_ORIGIN_STATION_KM` = 150 km (median, not min — a 7-pick group had only
+  2/7 ≤ 300 km).
+Plus a `_surplus_match` guard that absorbs an already-emitted event's tail
+instead of re-emitting it as a ghost.
+
+E2E 2012-10-05 19:00-19:30 (fix branch): catalogue stays at 35 events — 34
+match v6 1:1, +`sihex2012BMtUzjLTPA` is a real PyOcto-native event (a true
+gain, would not pass the P&S filter on a single station), and
+`sihex2012BMtUnkbGhg` is a pre-PyOcto loss identical to v6 (NOT a regression
+of the fix — do not over-tune the filters for it). **0 ghost
+pseudo-events**: all 35 distinct v9 events have a native PyOcto origin/0.
