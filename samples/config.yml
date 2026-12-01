@@ -209,6 +209,10 @@ pyocto:
   default_model_name: haslach
   # directory to store velocity model
   path: !join [*DATA, "/", "vmodels"]
+  # Number of clusters whose PyOcto associate() may run at once (threads, one
+  # associator each). Same catalogue whatever the value; each call of a short
+  # cluster uses one core, so raise it only when cores are free. Default 1.
+  associate_threads: 1
   models:
     - name: haslach
       associator:

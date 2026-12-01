@@ -6,7 +6,9 @@ import math
 import os
 import statistics
 import sys
+import threading
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import chain
 from itertools import combinations
@@ -177,6 +179,7 @@ def adjust_associator_tolerance(
                 delegate_dbclust=cfg.pyocto.delegate_dbclust,
                 include_noise_in_aggregation=include_noise_in_aggregation,
                 log_level=log_level,
+                associate_threads=getattr(cfg.pyocto, "associate_threads", 1),
             )
             logger.info(
                 f"Success with pick_match_tolerance: {tolerance:.2f} "
@@ -889,6 +892,61 @@ def _surplus_match(best_group, pyocto_clusters, pyocto_preloc, vp, vs,
     return best_ci, best_n
 
 
+def _with_task_log_routing(fn):
+    """Wrap ``fn`` so a worker thread logs where the calling thread does.
+
+    The parsl_thread executor routes each task's log records and stdout by
+    thread ident (``_task_streams``); a thread started by the task would
+    otherwise write to the console instead of the task log. No-op outside
+    that executor.
+    """
+    routing = sys.modules.get("dbclust.executors.parsl_thread")
+    stream = routing._task_streams.get(threading.get_ident()) if routing else None
+    if stream is None:
+        return fn
+
+    def wrapped(*args, **kwargs):
+        ident = threading.get_ident()
+        routing._task_streams[ident] = stream
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            routing._task_streams.pop(ident, None)
+
+    return wrapped
+
+
+def _associate_batch(batch, first_index, prepare, associate, postprocess, n_threads):
+    """Process ``batch`` (cluster #first_index onward) with parallel associate().
+
+    prepare() and postprocess() run on the calling thread, in cluster order;
+    only associate() runs in up to ``n_threads`` worker threads. Returns the
+    concatenated sub-clusters postprocess() produced, in cluster order.
+    """
+    jobs = []
+    for k, cluster in enumerate(batch):
+        i = first_index + k
+        job = prepare(i, cluster)
+        if job is not None:
+            jobs.append((i, cluster, job))
+    if not jobs:
+        return []
+
+    run = _with_task_log_routing(associate)
+    with ThreadPoolExecutor(
+        max_workers=min(n_threads, len(jobs)), thread_name_prefix="pyocto"
+    ) as pool:
+        futures = [pool.submit(run, job) for _, _, job in jobs]
+        # result() in submission order: re-raises the first failing cluster's
+        # error, exactly as the sequential loop would have.
+        results = [f.result() for f in futures]
+
+    produced = []
+    for (i, cluster, job), (events, assignments) in zip(jobs, results):
+        produced.extend(postprocess(i, cluster, job, events, assignments))
+    return produced
+
+
 def dbclust2pyocto(
     myclust: Clusterize,
     model_name: str,
@@ -898,6 +956,7 @@ def dbclust2pyocto(
     delegate_dbclust: bool = False,
     include_noise_in_aggregation: bool = False,
     log_level=logging.INFO,
+    associate_threads: int = 1,
 ) -> Optional[Clusterize]:
     """
     Processes clusters using the pyocto library to check, split, and filter them.
@@ -915,6 +974,9 @@ def dbclust2pyocto(
             whose picks were classified as noise because they overlapped with a larger event.
             Defaults to False.
         log_level (int, optional): Logging level. Defaults to logging.INFO.
+        associate_threads (int, optional): Number of clusters whose PyOcto
+            associate() call may run at the same time (threads). 1 (default)
+            keeps the sequential loop. The result does not depend on it.
 
     Returns:
         Clusterize: A new Clusterize object with processed clusters.
@@ -961,7 +1023,16 @@ def dbclust2pyocto(
         clusters_to_process.append(myclust.noise)
     n_first_pass_clusters = len(clusters_to_process)  # only first-pass clusters generate a second pass
 
-    for i, cluster in enumerate(clusters_to_process):
+    # The loop over clusters is split in three steps so that the only
+    # expensive one, PyOcto's associate() (C++, releases the GIL, runs on a
+    # single core for a short cluster — see PERF_pyocto_tolerance_search.md),
+    # can run for several clusters at once: _prepare() and _postprocess()
+    # stay on this thread, in cluster order, so the outputs (pyocto_clusters,
+    # pyocto_preloc, re-clustered sub-clusters) are appended exactly as the
+    # sequential loop did. Each cluster gets its own OctoAssociator; sharing
+    # one between threads crashes the C++ backend.
+    def _prepare(i, cluster):
+        """Build (associator, picks, stations) for cluster #i, or None to skip it."""
         # Extract station and pick data for the cluster
         stations = get_stations_from_cluster(cluster)
         picks = get_picks_from_cluster(cluster)
@@ -1043,7 +1114,7 @@ def dbclust2pyocto(
             logger.warning(
                 f"Cluster#{i}: no stations left after range filtering, skipping."
             )
-            continue
+            return None
 
         # Filter picks to only keep those whose station is still in the stations df
         valid_station_ids = set(stations["id"])
@@ -1052,7 +1123,7 @@ def dbclust2pyocto(
             logger.warning(
                 f"Cluster#{i}: no picks left after station range filtering, skipping."
             )
-            continue
+            return None
 
         # Step 2: define a safe range around the remaining stations coordinates
         range_percent = 0.01  # 1%
@@ -1176,6 +1247,11 @@ def dbclust2pyocto(
             )
             raise
 
+        return associator, picks, stations
+
+    def _associate(job):
+        """Run PyOcto on one prepared cluster. Safe to call from a worker thread."""
+        associator, picks, stations = job
         # Associate picks and generate events
         events, assignments = associator.associate(picks, stations)
         if len(events):
@@ -1183,7 +1259,11 @@ def dbclust2pyocto(
             events["time"] = events["time"].apply(
                 datetime.datetime.fromtimestamp, tz=datetime.timezone.utc
             )
+        return events, assignments
 
+    def _postprocess(i, cluster, job, events, assignments):
+        """Store cluster #i's PyOcto events; return its re-clustered sub-clusters."""
+        _, picks, stations = job
         # Store events and update clusters
         pyocto_preloc.extend(get_events_list(events, assignments, stations, model_name))
 
@@ -1317,8 +1397,34 @@ def dbclust2pyocto(
                 leiden_min_stability=myclust.leiden_min_stability,
                 hdbscan_min_samples=getattr(myclust, "hdbscan_min_samples", 1),
             )
-            for sp_cluster in sp_clusters:
-                clusters_to_process.append(sp_cluster)
+            return list(sp_clusters)
+        return []
+
+    if associate_threads <= 1:
+        # Sequential: one cluster at a time, prepare -> associate -> postprocess,
+        # appending second-pass sub-clusters to the list being iterated.
+        for i, cluster in enumerate(clusters_to_process):
+            job = _prepare(i, cluster)
+            if job is None:
+                continue
+            events, assignments = _associate(job)
+            clusters_to_process.extend(
+                _postprocess(i, cluster, job, events, assignments)
+            )
+    else:
+        # Same order of results, in two batches: the first-pass clusters,
+        # then every sub-clusters they produced (second-pass clusters never
+        # produce more, see n_first_pass_clusters) — the order in which the
+        # sequential loop would have reached them.
+        second_pass = _associate_batch(
+            clusters_to_process, 0, _prepare, _associate, _postprocess,
+            associate_threads,
+        )
+        leftover = _associate_batch(
+            second_pass, n_first_pass_clusters, _prepare, _associate, _postprocess,
+            associate_threads,
+        )
+        assert not leftover, "second-pass clusters must not be re-clustered"
 
     # Merge clusters with common picks or event IDs
     pyocto_clusters, pyocto_preloc = cluster_merge(

@@ -1270,8 +1270,18 @@ class PyoctoConfig:
     travel_time_grid_filename: Optional[str] = None
     velocity_model: Optional[VelocityModel1D] = None
     delegate_dbclust: Optional[bool] = False
+    # Number of clusters whose PyOcto associate() may run at once, in threads
+    # (one OctoAssociator each). 1 = sequential. Same catalogue whatever the
+    # value; each associate() of a short cluster uses a single core, so only
+    # raise it when cores are free (PERF_pyocto_tolerance_search.md).
+    associate_threads: int = 1
 
     def __post_init__(self) -> None:
+        if not isinstance(self.associate_threads, int) or self.associate_threads < 1:
+            raise ValueError(
+                f"pyocto.associate_threads must be an integer >= 1, "
+                f"got {self.associate_threads!r}"
+            )
         if not self.default_model_name:
             self.current_model = None
             return

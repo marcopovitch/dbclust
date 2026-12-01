@@ -88,12 +88,15 @@ def _run_dbclust_task(cfg: DBClustConfig, job_index: int) -> Dict:
     log_file = os.path.join(log_dir, f"dbclust_task_{job_index}.log")
 
     ident = threading.get_ident()
+    stream = open(log_file, "w", buffering=1)
 
     class ThisThread(logging.Filter):
+        # Records of every thread routed to this task's stream: the task
+        # thread itself and the helper threads it starts (e.g. parallel PyOcto
+        # associate(), see dbclust2pyocto._with_task_log_routing).
         def filter(self, record):
-            return threading.get_ident() == ident
+            return routing._task_streams.get(threading.get_ident()) is stream
 
-    stream = open(log_file, "w", buffering=1)
     file_handler = logging.StreamHandler(stream)
     file_handler.setFormatter(
         logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
