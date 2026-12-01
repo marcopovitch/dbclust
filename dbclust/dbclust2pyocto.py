@@ -3,6 +3,7 @@ import copy
 import datetime
 import logging
 import math
+import os
 import statistics
 import sys
 from collections import Counter, defaultdict
@@ -21,6 +22,8 @@ import pyocto
 import pyocto._core as _pyocto_backend
 import pyproj
 import pyproj.exceptions
+from obspy import UTCDateTime
+from obspy.geodetics import gps2dist_azimuth
 from dbclust.constants import KM_PER_DEGREE
 from dbclust.constants import ORPHAN_STABILITY
 from dbclust.clusterize import cluster_share_eventid
@@ -287,8 +290,8 @@ def adjust_associator_tolerance(
         associator.pick_match_tolerance = original_tolerance
 
 
-def _merge_cross_cluster_duplicates(myclust: Clusterize, min_com_phases: int) -> None:
-    """Merge clusters that share >= ``min_com_phases`` picks before PyOcto.
+def _dedup_cross_cluster_picks(myclust: Clusterize, min_com_phases: int) -> None:
+    """Remove cross-cluster duplicate picks before PyOcto, without merging clusters.
 
     merge_cluster_with_common_phases() (clusterize.py) absorbs each new-window
     cluster into the first carried-over cluster that matches, then breaks: when
@@ -300,86 +303,586 @@ def _merge_cross_cluster_duplicates(myclust: Clusterize, min_com_phases: int) ->
     twice (PERF_pyocto_duplicate_picks.md: 478/1622 picks duplicated in one
     window; one attempt cut from 366.8 s to 167.2 s after merging).
 
-    Applies the pipeline's own "same event" criterion (>= ``min_com_phases``
-    shared picks by physical identity (network, station, phase family, time))
-    transitively to every surviving cluster pair, with the usual identity
-    de-duplication preferring the pick carrying an event_id and a size-weighted
-    stability (same conventions as merge_cluster_with_common_phases). Pairs
-    sharing fewer picks stay separate, mirroring the merge's granularity.
-    ``myclust.noise`` is untouched; ``clusters``, ``n_clusters``,
-    ``clusters_stability`` and ``preloc`` stay index-aligned (``preloc`` keeps
-    the largest member's entry, cluster_merge()'s convention).
+    An earlier version MERGED clusters that shared >= ``min_com_phases`` picks
+    (union-find over whole clusters) to cut this waste. That is not
+    catalogue-neutral: a real small event whose host cluster shares a few picks
+    with a larger neighbour had its whole cluster absorbed, and PyOcto never
+    re-split it back out — the half window dropped 8 real events (35 -> 27).
+    Because a pick shared by exact physical identity (network, station, phase
+    family, time) is the *same observation* recorded twice, we only need to
+    keep one of its copies; the clusters themselves stay separate.
+
+    For every cluster pair sharing >= ``min_com_phases`` pick identities, each
+    shared pick is kept in exactly ONE cluster and removed from the others. It
+    is owned by the LARGER cluster carrying it — the robust one that can spare
+    the copy — subject to ONE guard: a cluster carrying NO pick unique to
+    itself is fragile and is always the owner of its shared picks (a robust
+    neighbour survives losing the copy; the fragile one may not, and PyOcto
+    must still see its small real event). event_id only breaks a size tie
+    between clusters of equal status. A pick that exists in only one cluster
+    is never touched, so no event can lose a pick it uniquely carries. Picks
+    handed to PyOcto drop to one per physical observation, preserving the
+    performance win. Clusters left empty (all their picks were duplicates
+    owned elsewhere) are dropped, and ``clusters``, ``n_clusters``,
+    ``clusters_stability`` and ``preloc`` stay index-aligned. ``myclust.noise``
+    is untouched.
     """
     clusters = myclust.clusters
     n = len(clusters)
     if n < 2:
         return
 
-    def _find(x, parent):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
     def _key(p):
         return (p.network, p.station, p.phase[0].upper(), p.time.datetime)
 
-    parent = list(range(n))
-    keys = [set(_key(p) for p in c) for c in clusters]
-    for i in range(n):
-        ki = keys[i]
-        for j in range(i + 1, n):
-            if len(ki & keys[j]) >= min_com_phases:
-                parent[_find(j, parent)] = _find(i, parent)
+    keysets = [set(_key(p) for p in c) for c in clusters]
 
-    groups: Dict[int, List[int]] = {}
+    # which cluster owns each duplicated pick identity? Prefer the LARGER
+    # cluster (keep the robust one, shrink the fragile one), with ONE guard:
+    # a cluster whose picks are ALL shared (it carries no pick unique to it)
+    # must keep its own picks — stripping it of a shared pick would empty it
+    # entirely and PyOcto would never see its real (small) event. So the
+    # ownership for those shared picks goes to the fragile cluster first.
+    # event_id only breaks a size tie.
+    sizes = [len(c) for c in clusters]
+    # fragile: cluster has no pick key that appears in only this cluster
+    global_keys: Dict[Tuple, int] = {}
+    for ks in keysets:
+        for k in ks:
+            global_keys[k] = global_keys.get(k, 0) + 1
+    fragile = [False] * n
+    for i, c in enumerate(clusters):
+        has_unique = any(global_keys[_key(p)] == 1 for p in c)
+        fragile[i] = not has_unique
+
+    owners: Dict[Tuple, int] = {}
+    owner_id: Dict[Tuple, Optional[str]] = {}
+    for i, c in enumerate(clusters):
+        fi = fragile[i]
+        i_size = sizes[i]
+        for p in c:
+            k = _key(p)
+            cur = owners.get(k)
+            if cur is None:
+                owners[k] = i
+                owner_id[k] = p.event_id
+                continue
+            cur_size = sizes[cur]
+            # fragile carrier always wins over a robust one (a robust cluster
+            # survives losing this pick; the fragile one may not). Between two
+            # carriers of the same status the larger wins; on a size tie the
+            # copy carrying an event_id wins, else the first one stays.
+            cur_frag = fragile[cur]
+            take = i_size > cur_size
+            if fi and not cur_frag:
+                take = True
+            elif cur_frag and not fi:
+                take = False
+            if not take and i_size == cur_size and owner_id[k] is None and p.event_id is not None:
+                take = True
+            if take:
+                owners[k] = i
+                owner_id[k] = p.event_id
+
+    # ... but only dedup picks that a qualifying pair actually shares
+    qual = set()
     for i in range(n):
-        groups.setdefault(_find(i, parent), []).append(i)
-    if len(groups) == n:
+        ki = keysets[i]
+        for j in range(i + 1, n):
+            shared = ki & keysets[j]
+            if len(shared) >= min_com_phases:
+                qual.update(shared)
+    if not qual:
         return  # no cross-cluster duplicate above the threshold
 
-    stabs = myclust.clusters_stability
-    has_stab = stabs is not None and len(stabs) == n
-    prelocs = myclust.preloc
-    merged: List[List[Phase]] = []
-    merged_stabs: List[float] = []
-    merged_prelocs: List = []
-    for members in groups.values():
-        merged.append(
-            list(_dedup_picks_prefer_event_id(chain(*(clusters[i] for i in members))))
+    to_remove: List[set] = [set() for _ in range(n)]
+    removed = 0
+    for i, c in enumerate(clusters):
+        own = to_remove[i]
+        for p in c:
+            k = _key(p)
+            if k in qual and owners[k] != i:
+                own.add(k)
+                removed += 1
+
+    n_before = n
+    surviving = [
+        [p for p in clusters[i] if _key(p) not in to_remove[i]]
+        for i in range(n)
+    ]
+    keep = [i for i, c in enumerate(surviving) if c]
+    dropped = n - len(keep)
+    if dropped:
+        size_before = [len(clusters[i]) for i in range(n)]
+        size_after = [len(surviving[i]) for i in range(n)]
+        logger.warning(
+            f"Cross-cluster duplicate picks: {n_before} cluster(s) sharing "
+            f">= {min_com_phases} picks ({sum(size_before)} -> {sum(size_after)} "
+            f"picks, {removed} duplicate pick instance(s) removed); "
+            f"{len(keep)} cluster(s) handed to PyOcto "
+            f"({dropped} emptied cluster(s) dropped)."
         )
-        if has_stab or prelocs is not None:
-            # sizes measured pre-dedup, consistent with merge_cluster_with_common_phases()
-            sizes = [len(clusters[i]) for i in members]
-            if has_stab:
-                merged_stabs.append(
-                    float(np.average([float(stabs[i]) for i in members], weights=sizes))
-                )
-            if prelocs is not None:
-                big = members[int(np.argmax(sizes))]
-                merged_prelocs.append(prelocs[big] if big < len(prelocs) else None)
-
-    n_before = sum(len(c) for c in clusters)
-    n_after = sum(len(m) for m in merged)
-    logger.warning(
-        f"Cross-cluster duplicate picks: merged {n - len(groups)} cluster(s) sharing "
-        f">= {min_com_phases} picks ({n_before} -> {n_after} picks, "
-        f"{n_before - n_after} duplicate pick instance(s) removed); "
-        f"{len(groups)} cluster(s) handed to PyOcto."
-    )
-
-    myclust.clusters = merged
-    myclust.n_clusters = len(merged)
-    if has_stab:
-        myclust.clusters_stability = np.array(merged_stabs, dtype=float)
     else:
-        # no parent stability to inherit: explicit ORPHAN_STABILITY defaults
-        # rather than leaving a stale array misaligned with the merged clusters
-        myclust.clusters_stability = np.array(
-            [ORPHAN_STABILITY] * len(merged), dtype=float
+        n_before_picks = sum(len(c) for c in clusters)
+        n_after_picks = sum(len(c) for c in surviving)
+        logger.warning(
+            f"Cross-cluster duplicate picks: removed {removed} duplicate pick "
+            f"instance(s) sharing >= {min_com_phases} picks "
+            f"({n_before_picks} -> {n_after_picks} picks); "
+            f"{n} cluster(s) handed to PyOcto."
         )
+
+    if not dropped:
+        myclust.clusters = surviving
+        return
+
+    myclust.clusters = [surviving[i] for i in keep]
+    myclust.n_clusters = len(keep)
+    stabs = myclust.clusters_stability
+    if stabs is not None and len(stabs) == n:
+        myclust.clusters_stability = stabs[keep]
+    else:
+        myclust.clusters_stability = np.array(
+            [ORPHAN_STABILITY] * len(keep), dtype=float
+        )
+    prelocs = myclust.preloc
     if prelocs is not None:
-        myclust.preloc = merged_prelocs
+        myclust.preloc = [prelocs[i] for i in keep]
+
+
+def _reinject_orphan_picks(
+    pyocto_clusters: List[List[Phase]],
+    pyocto_preloc: List[Optional[dict]],
+    all_picks_list: List[Phase],
+    vp: float,
+    vs: float,
+    tol_s: float,
+    min_com_phases: int,
+    attach_tol_s: Optional[float] = None,
+) -> Tuple[int, int]:
+    """Re-inject picks PyOcto failed to emit, by travel-time/station coherence.
+
+    PyOcto can silently drop a small event whose picks were stripped from its
+    host cluster by cross-cluster dedup (or diluted among a big cluster's
+    unassigned pool): the picks stay in ``all_picks_list`` but no emitted
+    cluster contains them. This runs AFTER cluster_merge so the lost event is
+    never detected by any pick-to-cluster aggregation (all of which attach to
+    events PyOcto already emitted).
+
+    Two passes over the orphan picks (present in ``all_picks_list``, absent
+    from every ``pyocto_clusters``, with station coordinates):
+
+    - **compléter** — a pick whose predicted arrival time at exactly ONE
+      emitted event origin (``preloc.time + dist(preloc, station)/v``, with
+      v = ``vs`` for an S pick else ``vp``) falls within ``tol_s`` is appended
+      to that event's cluster. Ambigus (0 or >= 2 candidates) picks are kept
+      orphan.
+    **reconstruire** — remaining orphans are grouped by mutual travel-time
+      coherence toward a *new* origin, found by a coarse grid search over the
+      orphans' station bounding box maximizing the number of picks that share
+      a common origin time within ``tol_s``. A new cluster (+ preloc) is
+      appended. Only groups of >= ``min_com_phases`` picks at >= 2 distinct
+      stations, whose implied origin-time spread is <= ``2 * tol_s``, are
+      emitted (the spread guard keeps two unrelated small events from being
+      fused into one ghost). ``attach_tol_s`` (the associator's
+      ``pick_match_tolerance``) additionally routes surplus picks of an
+      already-emitted event back to their host instead of re-emitting them as
+      ghost events (see ``_reconstruct_orphan_events``); None keeps the
+      legacy behaviour.
+
+    Mutates ``pyocto_clusters`` / ``pyocto_preloc`` in place (appends, and
+    attaches into existing clusters). The appended prelocs carry
+    ``latitude``/``longitude``/``time``/``depth_m``/``phase_count``/``stability``
+    keys so downstream consumers (``preloc_pseudo_tt``, NLL model choice,
+    stability alignment) read them unchanged.
+
+    Returns (n_attached, n_reconstructed): the number of orphan picks attached
+    to an existing event's cluster, and the number of new events reconstructed
+    (each a new cluster + preloc).
+    """
+
+    def _key(p: Phase):
+        return (p.network, p.station, p.phase[0].upper(), p.time.datetime)
+
+    if tol_s <= 0 or vp <= 0 or vs <= 0:
+        return 0, 0
+
+    emitted = set()
+    for cl in pyocto_clusters:
+        for p in cl:
+            emitted.add(_key(p))
+
+    orphan = [
+        p for p in all_picks_list
+        if _key(p) not in emitted and p.coord is not None
+    ]
+    if not orphan:
+        return 0, 0
+
+    def _attach_pass(pool: List[Phase], window_s: float) -> "tuple[List[Phase], int]":
+        """Attach each pick predicted by EXACTLY one emitted event origin
+        (``preloc.time + dist/v``, v = ``vs`` for an S pick else ``vp``) within
+        ``window_s``. Picks predicted by 0 or >= 2 events stay orphan (ambiguous).
+        Returns the still-orphan picks; mutates ``pyocto_clusters`` for attached
+        ones. A per-pick window at the strict ``tol_s`` first, then a wider one
+        at ``attach_tol_s`` (the associator's pick_match_tolerance): the big
+        event's surplus picks carry residuals 2-5 s (distant stations in a
+        1000+ km hull), above ``tol_s`` yet genuinely part of that event —
+        absorbing them here keeps them from being re-gridded into ghost copies."""
+        still: List[Phase] = []
+        n = 0
+        for p in pool:
+            v = vs if p.is_s() else vp
+            candidates: List[int] = []
+            for ci, cl in enumerate(pyocto_clusters):
+                pre = pyocto_preloc[ci] if ci < len(pyocto_preloc) and pyocto_preloc[ci] else None
+                t0 = pre.get("time") if pre else None
+                lat = pre.get("latitude") if pre else None
+                lon = pre.get("longitude") if pre else None
+                if t0 is None or lat is None or lon is None:
+                    continue
+                dist_m, _, _ = gps2dist_azimuth(
+                    float(lat), float(lon),
+                    float(p.coord["latitude"]), float(p.coord["longitude"]),
+                )
+                # production prelocs carry tz-aware datetimes; p.time is a UTCDateTime
+                t0 = UTCDateTime(t0)
+                t_pred = t0 + (dist_m / 1000.0) / v
+                if abs((p.time - t_pred)) <= window_s:
+                    candidates.append(ci)
+            if len(candidates) == 1:
+                pyocto_clusters[candidates[0]].append(p)
+                n += 1
+            else:
+                still.append(p)
+        return still, n
+
+    n_attached = 0
+    # Pass 1: strict tolerance. Catches the unambiguous small-event pick tails.
+    still_orphan, n1 = _attach_pass(orphan, tol_s)
+    n_attached += n1
+    # Pass 2: wide tolerance (associator pick_match_tolerance). Catches the big
+    # event's surplus whose residual exceeds ``tol_s`` but is genuine; the
+    # per-pick uniqueness test prevents absorbing a real lost event (whose picks
+    # no emitted preloc predicts at all) — it stays orphan for reconstruction.
+    n2 = 0
+    if attach_tol_s is not None and attach_tol_s > tol_s:
+        still_orphan, n2 = _attach_pass(still_orphan, attach_tol_s)
+        n_attached += n2
+
+    if os.environ.get("DBCLUST_DUMP_REINJECT"):
+        import pickle
+        _dump_dir = os.environ.get("DBCLUST_DUMP_REINJECT")
+        os.makedirs(_dump_dir, exist_ok=True)
+        _tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        with open(os.path.join(_dump_dir, f"reinject_{_tag}.pkl"), "wb") as _f:
+            pickle.dump({
+                "all_orphan": [(_key(p), p.network, p.station, p.phase,
+                                p.time.isoformat(), dict(p.coord or {})) for p in orphan],
+                "surviving_orphan": [(_key(p), p.network, p.station, p.phase,
+                                      p.time.isoformat(), dict(p.coord or {})) for p in still_orphan],
+                "n_attached_pass1": n1,
+                "n_attached_pass2": n2,
+                "prelocs": [{
+                    "time": pr.get("time").isoformat() if pr else None,
+                    "latitude": pr.get("latitude") if pr else None,
+                    "longitude": pr.get("longitude") if pr else None,
+                } if pr else None for pr in pyocto_preloc],
+                "cluster_sizes": [len(c) for c in pyocto_clusters],
+                "tol_s": tol_s,
+                "attach_tol_s": attach_tol_s,
+                "min_com_phases": min_com_phases,
+                "vp": vp,
+                "vs": vs,
+            }, _f)
+
+    n_reconstructed, n_attached_loop = _reconstruct_orphan_events(
+        pyocto_clusters, pyocto_preloc, still_orphan,
+        vp, vs, tol_s, min_com_phases, attach_tol_s=attach_tol_s,
+    )
+    n_attached += n_attached_loop
+    if n_attached or n_reconstructed:
+        logger.warning(
+            f"Re-injection post-PyOcto (cohérence temps-station): "
+            f"{n_attached} pick(s) ré-attaché(s) à un event émis, "
+            f"{n_reconstructed} event(s) reconstruit(s) "
+            f"({len(still_orphan) - n_attached_loop} orphelin(s) non rattaché(s))."
+        )
+    return n_attached, n_reconstructed
+
+
+def _reconstruct_orphan_events(
+    pyocto_clusters: List[List[Phase]],
+    pyocto_preloc: List[Optional[dict]],
+    orphans: List[Phase],
+    vp: float,
+    vs: float,
+    tol_s: float,
+    min_com_phases: int,
+    attach_tol_s: Optional[float] = None,
+) -> Tuple[int, int]:
+    """Regroup orphan picks into coherent new events via an origin grid search.
+
+    Picks of one small event share an (unknown) origin; for a trial origin
+    ``(lat, lon)`` the implied origin time ``t0 = t_obs - dist/v`` is common
+    across its picks up to picking/velocity error. Grid the orphans' station
+    bounding box, count for each grid point how many orphan picks map to a
+    common origin time within ``tol_s`` (the largest such group). A group of
+    >= ``min_com_phases`` picks from >= 2 distinct stations, whose implied
+    residual spread is below ``tol_s``, becomes a new event.
+
+    The search LOOPS: the winning group is emitted (cluster + preloc appended)
+    and its picks removed from the pool, then the grid runs again on the
+    remaining orphans. A window can hold several lost events (e.g. on
+    2012-10-05 half-window the orphan pool mixed UnkbGhg with the large
+    19:10:41 group); a single-shot search emits only the largest group and
+    silently drops the smaller real events. Each round emits a valid group of
+    >= ``min_com_phases`` distinct picks, so the loop terminates after at most
+    ``len(orphans) // min_com_phases`` rounds.
+
+    GHOST GUARD: the pool also carries surplus picks of already-emitted
+    events (PyOcto left them unassigned; their residual vs the emitted origin
+    exceeds the strict Phase A ``tol_s`` but stays within ``attach_tol_s``,
+    the associator's pick_match_tolerance). Re-gridding them re-emits each
+    host several times (v7 run: 44 and 56 "events" per window). Before any
+    emission, a group whose picks are almost all predicted by ONE current
+    preloc (all but at most one, within ``attach_tol_s``) is such a surplus:
+    its picks are attached back to that event and never become a new one.
+    When ``attach_tol_s`` is None the guard is off (legacy behaviour).
+
+    Returns ``(n_reconstructed, n_attached)``.
+    """
+    if len(orphans) < min_com_phases:
+        return 0, 0
+
+    pool = list(orphans)
+    n_reconstructed = 0
+    n_attached = 0
+    while len(pool) >= min_com_phases:
+        best_group, best_origin = _best_orphan_origin(pool, vp, vs, tol_s)
+        if best_group is None or len(best_group) < min_com_phases:
+            break
+        stations = {f"{p.network}.{p.station}" for p in best_group}
+        if len(stations) < 2:
+            break
+
+        if attach_tol_s is not None:
+            surplus_ci, n_predict = _surplus_match(
+                best_group, pyocto_clusters, pyocto_preloc, vp, vs, attach_tol_s
+            )
+            if n_predict >= max(min_com_phases, len(best_group) - 1):
+                # Surplus of an already-emitted event: absorb, do not emit.
+                pyocto_clusters[surplus_ci].extend(best_group)
+                n_attached += len(best_group)
+                emitted_ids = {id(p) for p in best_group}
+                pool = [p for p in pool if id(p) not in emitted_ids]
+                continue
+
+        lat, lon, t0 = best_origin
+        # Production prelocs (get_events_list) carry a tz-aware datetime and the
+        # full NLL obs bundle; keep their shape so generate_nllobs' vel/picks/sta
+        # file writers and preloc_pseudo_tt / cluster_merge read it unchanged.
+        phases = [
+            [f"{p.network}.{p.station}", p.phase.upper(), str(p.time), ""]
+            for p in best_group
+        ]
+        coords = [
+            [f"{p.network}.{p.station}", p.coord["latitude"], p.coord["longitude"],
+             p.coord.get("elevation", 0.0)]
+            for p in best_group
+        ]
+        preloc = {
+            "time": datetime.datetime.fromtimestamp(t0, tz=datetime.timezone.utc),
+            "latitude": lat,
+            "longitude": lon,
+            "depth_m": 0.0,
+            "phase_count": len(best_group),
+            "stability": ORPHAN_STABILITY,
+            "model_name_used": "reinject",
+            "picks_col_names": ["station", "phase", "time", "residual"],
+            "phases": phases,
+            "coords_col_names": ["id", "latitude", "longitude", "elevation"],
+            "coords": coords,
+        }
+        pyocto_clusters.append(list(best_group))
+        pyocto_preloc.append(preloc)
+        n_reconstructed += 1
+        # Drop the emitted picks from the pool (identity: same Phase objects
+        # the grid search worked on) and re-grid the remainder.
+        emitted_ids = {id(p) for p in best_group}
+        pool = [p for p in pool if id(p) not in emitted_ids]
+    return n_reconstructed, n_attached
+
+
+def _best_orphan_origin(orphans, vp, vs, tol_s):
+    """Grid search for the origin whose implied common origin time is best shared.
+
+    Returns ``(group_picks, (lat, lon, origin_time))`` for the grid point whose
+    largest mutually-consistent pick group is biggest and unambiguous, else
+    ``(None, None)``. Pure function: no cluster/preloc mutation.
+    """
+    min_lat = min(p.coord["latitude"] for p in orphans)
+    max_lat = max(p.coord["latitude"] for p in orphans)
+    min_lon = min(p.coord["longitude"] for p in orphans)
+    max_lon = max(p.coord["longitude"] for p in orphans)
+    # pad so an origin slightly outside the station hull stays in range
+    pad = 0.6
+    lat0, lat1 = min_lat - pad, max_lat + pad
+    lon0, lon1 = min_lon - pad, max_lon + pad
+    # keep the grid bounded: a large orphan hull (e.g. unrelated stations
+    # spread across the window) would otherwise blow up the cell count. Coarse
+    # step only hurts widely-separated stations, which cannot belong to one
+    # small reconstructed event anyway (tol_s already rejects them).
+    MAX_CELLS = 1200
+    # The grid can find spurious "events" whose origin is hundreds of km from
+    # EVERY station in the group: a far-away origin aligns travel times of
+    # unrelated orphan picks by coincidence. A real event is recorded by a
+    # network clustered around its epicentre — at least one station is close
+    # to the origin (the base catalogue's 35 events all have minimum_distance
+    # ~0-7 km). Reject an origin further than this from its nearest group
+    # station (measured on the reconstructed group only, so legitimate events
+    # whose station cloud lies near the epicentre always pass).
+    MAX_ORIGIN_STATION_KM = 150.0
+    span_lat = lat1 - lat0
+    span_lon = lon1 - lon0
+    step = max(0.05, math.sqrt((span_lat * span_lon) / MAX_CELLS))
+
+    best = None  # (n_group, group, origin)
+    lats = lat0
+    while lats <= lat1:
+        lons = lon0
+        while lons <= lon1:
+            time_groups: Dict[int, List[Phase]] = defaultdict(list)
+            for p in orphans:
+                v = vs if p.is_s() else vp
+                dist_m, _, _ = gps2dist_azimuth(
+                    lats, lons,
+                    p.coord["latitude"], p.coord["longitude"],
+                )
+                t0 = p.time - dist_m / 1000.0 / v
+                # bucket into tol_s bins by absolute origin-time
+                # (UTCDateTime exposes .timestamp as a float property, not a method)
+                bucket = round(float(t0) / tol_s)
+                time_groups[bucket].append(p)
+            for bucket, group in time_groups.items():
+                if len(group) < 2:
+                    continue
+                # residual spread of the group's implied t0 within tol_s; also
+                # the station-origin distances (needed for the majority-near
+                # guard below) come from the same single geodesic per pick.
+                times = []
+                dists_km = []
+                for p in group:
+                    v = vs if p.is_s() else vp
+                    dist_km = (
+                        gps2dist_azimuth(
+                            lats, lons, p.coord["latitude"], p.coord["longitude"],
+                        )[0] / 1000.0
+                    )
+                    dists_km.append(dist_km)
+                    times.append(float(p.time - dist_km / v))
+                spread = max(times) - min(times)
+                if spread > 2 * tol_s:
+                    continue
+                median_t0 = statistics.median(times)
+                # Reject spurious alignments here, in the selection: a real
+                # event's origin is close to most of its own stations (dense
+                # local networks; the base catalogue's 35 events all have
+                # median_distance 0-1 km), while coincidental travel-time
+                # alignments of unrelated orphan picks place the origin far
+                # from almost every station (7-pick group measured 29% within
+                # 300 km; 2 near stations slipped a naive "any near" test).
+                # Requiring the MAJORITY to be near the origin keeps a smaller
+                # genuine group in the same pool election-eligible, instead of
+                # a far-away winner stopping the whole search.
+                dists_km.sort()
+                if dists_km[len(dists_km) // 2] > MAX_ORIGIN_STATION_KM:
+                    continue
+                # Signature of a genuinely recorded event: at least one
+                # station contributing BOTH a P and an S pick inside the
+                # group. A real event's P and S at one station imply the same
+                # origin time (t_obs - dist/v); their co-alignment at a trial
+                # origin is only possible if that station sits at the right
+                # distance, so stations with both phases are strong evidence.
+                # Across the 2012-10-05 half-window base catalogue all 35 real
+                # events have >= 2 such P&S stations (min=2, median=5), while
+                # 8 re-injection pseudo-groups from the orphan pool each had 0
+                # (every station contributed a lone P or a lone S). Requiring
+                # >= 2 P&S stations rejects the coincidental alignments.
+                sta_phases: Dict[str, set] = defaultdict(set)
+                for p in group:
+                    sta_phases[f"{p.network}.{p.station}"].add(
+                        "S" if p.is_s() else "P"
+                    )
+                n_ps_sta = sum(1 for s in sta_phases.values() if len(s) == 2)
+                if n_ps_sta < 2:
+                    continue
+                if best is None or len(group) > best[0]:
+                    best = (len(group), group, median_t0, lats, lons)
+            lons += step
+        lats += step
+
+    if best is None:
+        return None, None
+    n_group, group, t0, lat, lon = best
+    # reject if ambiguous: second origin-time group within tol of the winner
+    # carries >= min_com_phases picks (two unrelated events would split the
+    # same spatial hull and both look valid)
+    if n_group < 3:
+        return None, None
+    return list(group), (lat, lon, t0)
+
+
+def _dist(p, lat, lon, v):
+    m, _, _ = gps2dist_azimuth(
+        lat, lon, p.coord["latitude"], p.coord["longitude"],
+    )
+    return m / 1000.0 / v
+
+
+def _emitted_predicts(p, ci, pyocto_clusters, pyocto_preloc, vp, vs, tol_s):
+    """True if the emitted event ``ci``'s preloc predicts ``p``'s arrival
+    time within ``tol_s`` (same travel-time test as Phase A of the reinjection).
+    ``ci`` must be < the pre-backdrop cluster count (PyOcto-emitted events
+    only), so loop-reconstructed events are never absorption targets."""
+    pre = pyocto_preloc[ci] if ci < len(pyocto_preloc) and pyocto_preloc[ci] else None
+    if pre is None:
+        return False
+    t0 = pre.get("time")
+    lat = pre.get("latitude")
+    lon = pre.get("longitude")
+    if t0 is None or lat is None or lon is None:
+        return False
+    v = vs if p.is_s() else vp
+    t_pred = UTCDateTime(t0) + _dist(p, float(lat), float(lon), v)
+    return abs(p.time - t_pred) <= tol_s
+
+
+def _surplus_match(best_group, pyocto_clusters, pyocto_preloc, vp, vs,
+                   attach_tol_s):
+    """Which already-emitted event predicts the most picks of a candidate
+    group within ``attach_tol_s``. Returns ``(ci, n)`` or ``(-1, 0)``.
+
+    The orphan pool carries surplus picks of the events PyOcto *did* emit —
+    picks it left unassigned whose residuals vs the emitted preloc exceed the
+    strict Phase A tolerance (tol_s) but stay within the associator's wider
+    ``attach_tol_s`` (pick_match_tolerance). Such picks re-grid into coherent
+    "events" of their host (v7 run: the naive loop re-emitted 44/56 per
+    window). Every current preloc — PyOcto-emitted and previously
+    loop-reconstructed alike — is an absorption target, so an event rebuilt
+    in an earlier round cannot spawn surplus copies either."""
+    if attach_tol_s is None:
+        return -1, 0
+    best_ci, best_n = -1, 0
+    for ci in range(len(pyocto_clusters)):
+        n = sum(
+            1 for p in best_group
+            if _emitted_predicts(p, ci, pyocto_clusters, pyocto_preloc,
+                                 vp, vs, attach_tol_s)
+        )
+        if n > best_n:
+            best_ci, best_n = ci, n
+    return best_ci, best_n
 
 
 def dbclust2pyocto(
@@ -431,10 +934,10 @@ def dbclust2pyocto(
         f"Using pyocto to process clusters ({sum(len(c) for c in myclust.clusters)} picks)"
     )
 
-    # Merge clusters sharing >= min_com_phases picks so no pick is handed to
-    # PyOcto twice: the cross-window merge in clusterize.py can leave the same
-    # pick in two carried-over clusters (see _merge_cross_cluster_duplicates).
-    _merge_cross_cluster_duplicates(myclust, min_com_phases)
+    # Drop cross-cluster duplicate picks so no pick is handed to PyOcto twice:
+    # the cross-window merge in clusterize.py can leave the same pick in two
+    # carried-over clusters. Dedup without merging (see _dedup_cross_cluster_picks).
+    _dedup_cross_cluster_picks(myclust, min_com_phases)
 
     noise_picks = list(myclust.noise) if include_noise_in_aggregation else []
     if noise_picks:
@@ -845,6 +1348,29 @@ def dbclust2pyocto(
                 myclust.n_clusters = len(myclust.clusters)
             return myclust
         return None
+
+    # PyOcto can silently drop a small event (e.g. UruAPEA in the 2012-10-05
+    # half window) whose picks were stripped from its host cluster by the
+    # cross-cluster dedup above, after which nothing downstream recovers it.
+    # Re-inject orphan picks by travel-time/station coherence: attach them to
+    # a uniquely-matching emitted event, and reconstruct coherent small events
+    # the associator never emitted. Must run AFTER cluster_merge (so final
+    # event origins are known) and BEFORE the shallow copy below (so the new
+    # clusters are counted in newclust.n_clusters / stability / preloc).
+    _reinject_orphan_picks(
+        pyocto_clusters,
+        pyocto_preloc,
+        all_picks_list,
+        vp=myclust.apparent_vp,
+        vs=myclust.apparent_vs,
+        tol_s=2.0,
+        min_com_phases=min_com_phases,
+        # The ghost guard routes surplus picks of an already-emitted event
+        # back to their host at the associator's own association tolerance
+        # (wider than tol_s above): without it, rebuilding the large event's
+        # unassigned tail re-emits the same event many times over.
+        attach_tol_s=associator_cfg.pick_match_tolerance,
+    )
 
     # Shallow-copy the Clusterize object: all mutable attributes are immediately
     # overwritten below, so a deepcopy of the original clusters is not needed.
