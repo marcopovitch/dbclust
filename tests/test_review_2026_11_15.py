@@ -205,6 +205,72 @@ def test_tolerance_search_does_not_mutate_shared_associator(monkeypatch):
     assert shared.pick_match_tolerance == 1.5
 
 
+def _tolerance_search_fixture(monkeypatch, fails):
+    """Run adjust_associator_tolerance with a fake dbclust2pyocto.
+
+    ``fails(tolerance)`` decides which attempts raise the agency conflict;
+    a failing attempt returns a partial result whose n_clusters is
+    10 * tolerance, so the best partial result is the highest failing one.
+    """
+    from types import SimpleNamespace
+
+    import dbclust.dbclust2pyocto as d2p
+
+    cfg = SimpleNamespace(
+        pyocto=SimpleNamespace(
+            current_model=SimpleNamespace(
+                associator=SimpleNamespace(pick_match_tolerance=1.5)
+            ),
+            default_model_name="m",
+            velocity_model=None,
+            delegate_dbclust=False,
+        ),
+        cluster=SimpleNamespace(min_picks_common=3),
+    )
+    myclust = SimpleNamespace(clusters=[], noise=[], preloc=None, n_clusters=0)
+    calls = []
+
+    def fake_dbclust2pyocto(myclust_copy, model_name, associator, *args, **kwargs):
+        tol = associator.pick_match_tolerance
+        calls.append(tol)
+        myclust_copy.tolerance = tol
+        if fails(tol):
+            myclust_copy.n_clusters = round(10 * tol)
+            err = d2p.MultipleEventIDsWithSameAgencyError("conflict")
+            err.partial_result = myclust_copy
+            raise err
+        return myclust_copy
+
+    monkeypatch.setattr(d2p, "dbclust2pyocto", fake_dbclust2pyocto)
+    result = d2p.adjust_associator_tolerance(
+        myclust, cfg, tolerance_steps={1: 0.5, 0: 0.1}, min_tolerance=0.5
+    )
+    candidates = d2p._tolerance_candidates(1.5, {1: 0.5, 0: 0.1}, 0.5)
+    return result, calls, candidates
+
+
+def test_tolerance_search_all_failed_probes_each_candidate_once(monkeypatch):
+    """The fallback linear scan must not replay tolerances already tried."""
+    result, calls, candidates = _tolerance_search_fixture(monkeypatch, lambda t: True)
+
+    assert len(calls) == len(set(calls))  # no tolerance attempted twice
+    assert sorted(calls) == sorted(candidates)  # ...but every one attempted
+    # best partial result is unchanged: the highest-n_clusters failure
+    assert result is not None and result.tolerance == candidates[0]
+
+
+def test_tolerance_search_fallback_finds_skipped_success(monkeypatch):
+    """A success skipped by a monotonicity violation is still found, once."""
+    # only 1.0 succeeds: the binary search probes lower values first, all
+    # fail, so it reaches the fallback scan, which must find 1.0
+    result, calls, candidates = _tolerance_search_fixture(
+        monkeypatch, lambda t: t != 1.0
+    )
+
+    assert result is not None and result.tolerance == 1.0
+    assert len(calls) == len(set(calls))
+
+
 def test_finalize_sqlite_rerun_of_merged_run(tmp_path):
     """B10g: re-running an already merged run is not a failure."""
     from types import SimpleNamespace

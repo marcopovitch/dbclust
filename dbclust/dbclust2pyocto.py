@@ -150,9 +150,11 @@ def adjust_associator_tolerance(
     candidates = _tolerance_candidates(original_tolerance, tolerance_steps, min_tolerance)
     best_result = None
     best_n_clusters = 0
+    tried = set()
 
     def try_tolerance(tolerance):
         nonlocal best_result, best_n_clusters
+        tried.add(tolerance)
         logger.info(f"Trying pick_match_tolerance: {tolerance:.2f}")
         associator.pick_match_tolerance = tolerance
         try:
@@ -257,11 +259,13 @@ def adjust_associator_tolerance(
         # search happened to visit, and (b) a real success skipped by a
         # monotonicity violation is still found. This only runs in the
         # already-slow all-failed case, so it doesn't affect the common-case
-        # cost. try_tolerance() is idempotent per tolerance value, so
-        # re-probing any candidate the binary search already tried is
-        # wasted but not incorrect; skipping that bookkeeping keeps this
-        # fallback simple.
+        # cost. try_tolerance() is deterministic per tolerance value, and
+        # every candidate the binary search probed failed (and already
+        # contributed its partial result to best_result), so re-probing one
+        # would only repeat its — most expensive, low-tolerance — attempt.
         for tolerance in candidates[1:]:
+            if tolerance in tried:
+                continue
             attempts += 1
             result_myclust = try_tolerance(tolerance)
             if result_myclust is not None:
