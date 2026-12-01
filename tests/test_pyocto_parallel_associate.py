@@ -101,6 +101,28 @@ def test_task_log_routing_is_inherited_by_worker_threads(monkeypatch):
     assert list(routing._task_streams) == [threading.get_ident()]  # cleaned up
 
 
+def test_pooled_leftover_groups_needs_two_clusters_and_min_size():
+    from types import SimpleNamespace
+    from obspy import UTCDateTime
+
+    t0 = UTCDateTime("2012-10-05T19:18:00")
+
+    def p(dt, sta):
+        return SimpleNamespace(time=t0 + dt, network="XX", station=sta)
+
+    leftovers = [
+        # group 1: 4 picks from clusters 0 and 1 within 30 s -> candidate
+        (0, p(0, "A")), (0, p(2, "B")), (1, p(5, "C")), (1, p(9, "D")),
+        # group 2: 4 picks but all from cluster 2 -> not a pooling candidate
+        (2, p(100, "A")), (2, p(101, "B")), (2, p(102, "C")), (2, p(103, "D")),
+        # group 3: 2 clusters but only 2 picks -> below min size
+        (3, p(300, "A")), (4, p(301, "B")),
+    ]
+    groups = d2p._pooled_leftover_groups(leftovers, min_cluster_size=4)
+    assert len(groups) == 1
+    assert {i for i, _ in groups[0]} == {0, 1}
+
+
 def test_task_log_routing_noop_outside_parsl_thread(monkeypatch):
     import sys
 

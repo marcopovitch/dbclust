@@ -916,6 +916,64 @@ def _with_task_log_routing(fn):
     return wrapped
 
 
+def _pooled_leftover_groups(leftovers, min_cluster_size, max_gap_s=30.0):
+    """Group below-threshold leftovers of DIFFERENT clusters by time proximity.
+
+    ``leftovers`` is a list of (cluster index, pick). Picks sorted by time are
+    split wherever two consecutive picks are more than ``max_gap_s`` apart.
+    Returns the groups that reach ``min_cluster_size`` picks AND mix picks of
+    at least 2 clusters: candidates that pooling the leftovers before
+    re-clustering could turn into an event (no cluster alone could). A crude
+    time-only proxy, for diagnosis — not a coherence test.
+    """
+    items = sorted(leftovers, key=lambda ip: ip[1].time)
+    groups, cur = [], []
+    for ip in items:
+        if cur and ip[1].time - cur[-1][1].time > max_gap_s:
+            groups.append(cur)
+            cur = []
+        cur.append(ip)
+    if cur:
+        groups.append(cur)
+    return [
+        g for g in groups
+        if len(g) >= min_cluster_size and len({i for i, _ in g}) >= 2
+    ]
+
+
+def _log_unassigned_fate(fate, below_min_leftovers, all_picks_list,
+                         pyocto_clusters, min_cluster_size, tolerance):
+    """Diagnostic log: where the picks PyOcto left unassigned ended up."""
+
+    def _key(p):
+        return (p.network, p.station, p.phase[0].upper(), p.time.datetime)
+
+    emitted = {_key(p) for c in pyocto_clusters for p in c}
+    n_orphan = sum(1 for p in {_key(q): q for q in all_picks_list}.values()
+                   if _key(p) not in emitted)
+    pooled = _pooled_leftover_groups(below_min_leftovers, min_cluster_size)
+    pooled_desc = ", ".join(
+        f"{g[0][1].time.strftime('%H:%M:%S')} {len(g)} picks/"
+        f"{len({i for i, _ in g})} clusters/"
+        f"{len({(p.network, p.station) for _, p in g})} sta"
+        for g in pooled
+    ) or "none"
+    logger.debug(
+        f"Unassigned pick fate [tolerance={tolerance:.2f}]: "
+        f"re-clustered={fate['reclustered']}, "
+        f"dropped: below_min_cluster_size={fate['below_min_cluster_size_dropped']} "
+        f"(min_cluster_size={min_cluster_size}), "
+        f"recluster_noise={fate['recluster_noise_dropped']}, "
+        f"recluster_other={fate['recluster_other_dropped']}, "
+        f"second_level={fate['second_level_dropped']}, "
+        f"min_ps_ratio_filtered={fate['min_ps_ratio_filtered']}, "
+        f"skipped_cluster={fate['skipped_cluster']}; "
+        f"final orphans after merge={n_orphan}/{len(all_picks_list)}; "
+        f"pooling candidates (>= {min_cluster_size} leftover picks from >= 2 "
+        f"clusters within 30 s): {pooled_desc}"
+    )
+
+
 def _associate_batch(batch, first_index, prepare, associate, postprocess, n_threads):
     """Process ``batch`` (cluster #first_index onward) with parallel associate().
 
@@ -1031,6 +1089,14 @@ def dbclust2pyocto(
     # pyocto_preloc, re-clustered sub-clusters) are appended exactly as the
     # sequential loop did. Each cluster gets its own OctoAssociator; sharing
     # one between threads crashes the C++ backend.
+    # Diagnostic only (no effect on the result): what happens to the picks
+    # PyOcto leaves unassigned. Counted in picks, per attempt; updated by
+    # _prepare/_postprocess, which always run on this thread.
+    unassigned_fate = Counter()
+    # (cluster index, pick) left unassigned in a first-pass cluster whose
+    # leftover is below min_cluster_size, hence never re-clustered
+    below_min_leftovers = []
+
     def _prepare(i, cluster):
         """Build (associator, picks, stations) for cluster #i, or None to skip it."""
         # Extract station and pick data for the cluster
@@ -1114,6 +1180,7 @@ def dbclust2pyocto(
             logger.warning(
                 f"Cluster#{i}: no stations left after range filtering, skipping."
             )
+            unassigned_fate["skipped_cluster"] += len(cluster)
             return None
 
         # Filter picks to only keep those whose station is still in the stations df
@@ -1123,6 +1190,7 @@ def dbclust2pyocto(
             logger.warning(
                 f"Cluster#{i}: no picks left after station range filtering, skipping."
             )
+            unassigned_fate["skipped_cluster"] += len(cluster)
             return None
 
         # Step 2: define a safe range around the remaining stations coordinates
@@ -1326,6 +1394,7 @@ def dbclust2pyocto(
                 if ps_ratio >= associator_cfg.min_ps_ratio:
                     filtered_clusters.append(c)
                 else:
+                    unassigned_fate["min_ps_ratio_filtered"] += len(c)
                     logger.info(
                         f"PyOcto cluster#{i} filtered: ps_ratio"
                         f" {stations_with_both}/{total_stations} stations with P+S"
@@ -1350,6 +1419,14 @@ def dbclust2pyocto(
             f"{len(events)} events found with {len(cluster)} picks"
             f" ({n_unassigned} unassigned by PyOcto)"
         )
+
+        if n_unassigned and i >= n_first_pass_clusters:
+            unassigned_fate["second_level_dropped"] += n_unassigned
+        elif n_unassigned and n_unassigned < myclust.min_cluster_size:
+            unassigned_fate["below_min_cluster_size_dropped"] += n_unassigned
+            below_min_leftovers.extend(
+                (i, p) for j, p in enumerate(cluster) if j not in assigned_cluster_ids
+            )
 
         if n_unassigned >= myclust.min_cluster_size and i < n_first_pass_clusters:
             unassigned = [p for j, p in enumerate(cluster) if j not in assigned_cluster_ids]
@@ -1397,6 +1474,13 @@ def dbclust2pyocto(
                 leiden_min_stability=myclust.leiden_min_stability,
                 hdbscan_min_samples=getattr(myclust, "hdbscan_min_samples", 1),
             )
+            n_sub = sum(len(c) for c in sp_clusters)
+            unassigned_fate["reclustered"] += n_sub
+            unassigned_fate["recluster_noise_dropped"] += len(_sp_noise)
+            # picks neither in a sub-cluster nor reported as noise
+            unassigned_fate["recluster_other_dropped"] += max(
+                0, n_unassigned - n_sub - len(_sp_noise)
+            )
             return list(sp_clusters)
         return []
 
@@ -1438,6 +1522,10 @@ def dbclust2pyocto(
 
     logger.info(
         f"PyOcto found {len(pyocto_clusters)} clusters, dbclust found {myclust.n_clusters} clusters."
+    )
+    _log_unassigned_fate(
+        unassigned_fate, below_min_leftovers, all_picks_list, pyocto_clusters,
+        myclust.min_cluster_size, associator_cfg.pick_match_tolerance,
     )
 
     if len(pyocto_clusters) == 0 and myclust.n_clusters > 0:
