@@ -213,6 +213,9 @@ pyocto:
   # associator each). Same catalogue whatever the value; each call of a short
   # cluster uses one core, so raise it only when cores are free. Default 1.
   associate_threads: 1
+  # Attach picks PyOcto left unassigned to the one emitted event predicting
+  # them (post-PyOcto). Off by default: no net gain measured.
+  reinject_orphan_picks: false
   models:
     - name: haslach
       associator:

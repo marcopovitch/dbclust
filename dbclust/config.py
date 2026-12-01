@@ -1275,6 +1275,10 @@ class PyoctoConfig:
     # value; each associate() of a short cluster uses a single core, so only
     # raise it when cores are free (PERF_pyocto_tolerance_search.md).
     associate_threads: int = 1
+    # Post-PyOcto attachment of orphan picks to the one emitted event
+    # predicting them (_attach_orphan_picks). Off: on 2012-10-05 and
+    # 2014-07-09 it gained one real event but added two doubtful ones.
+    reinject_orphan_picks: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.associate_threads, int) or self.associate_threads < 1:

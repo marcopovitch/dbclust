@@ -107,32 +107,33 @@ docker-compose up -d dbclust
   events 1:1, Jaccard 1.0); the Leiden P-S union-find also fired 0 times.
   Its missing size guard is therefore not worth adding without evidence.
 
-## Orphan pick re-injection after PyOcto (commit 983cdcb, 2026-12-01)
+## Cross-cluster pick dedup and orphan picks after PyOcto (2026-12-01)
 
 `_dedup_cross_cluster_picks` (= former `_merge_cross_cluster_duplicates`)
 removes cross-cluster duplicate picks before PyOcto instead of merging: one
 pick shared by two carried-over clusters went to PyOcto twice and fostered
 spurious splits. The duplicate goes to the fragile (all-shared) cluster; a
-fragile carrier beats a robust one, then the larger carrier wins.
+fragile carrier beats a robust one, then the larger carrier wins. With this
+rule `sihex2012BMtUruAPEA` (2012-10-05 19:14:38, B) is found by PyOcto
+itself.
 
-After PyOcto, `_reinject_orphan_picks` re-injects unemitted picks by
-travel-time/station coherence (two attach passes, then grid
-reconstruction). Reconstruction rejects coincidental alignments with TWO
-filters, both applied during selection (continue on the bucket), not on
-output:
-- **P&S filter**: ≥2 stations in the elected group carry BOTH a P and an S
-  pick. This is the central discriminant (35/35 real vs 0/8 coincidental on
-  2012-10-05 19:00-19:30). Picks from these stations are generated with
-  `ps_stations` in the unit tests.
-- **spatial majority filter**: median station distance ≤
-  `MAX_ORIGIN_STATION_KM` = 150 km (median, not min — a 7-pick group had only
-  2/7 ≤ 300 km).
-Plus a `_surplus_match` guard that absorbs an already-emitted event's tail
-instead of re-emitting it as a ghost.
+The post-PyOcto **grid reconstruction** of "lost" events from orphan picks
+(983cdcb) was **removed**: measured ON vs OFF on 2012-10-05 pair/half and
+2014-07-09, it produced 0 event in any final catalogue. Orphans are picks
+PyOcto examined and rejected (88-100 % of the re-clustered picks are
+rejected again at the second pass; pooling leftovers of several clusters
+would yield at most one 4-pick group over the three windows), so rebuilding
+them only bypasses PyOcto's criteria. Do not re-add it without an event it
+recovers in a final catalogue.
 
-E2E 2012-10-05 19:00-19:30 (fix branch): catalogue stays at 35 events — 34
-match v6 1:1, +`sihex2012BMtUzjLTPA` is a real PyOcto-native event (a true
-gain, would not pass the P&S filter on a single station), and
-`sihex2012BMtUnkbGhg` is a pre-PyOcto loss identical to v6 (NOT a regression
-of the fix — do not over-tune the filters for it). **0 ghost
-pseudo-events**: all 35 distinct v9 events have a native PyOcto origin/0.
+Only the **attachment** of orphan picks to the one emitted event predicting
+them remains, as `pyocto.reinject_orphan_picks` (`_attach_orphan_picks`),
+**off by default**. ON vs OFF: +1 real event on pair (19:18:45, C, an
+aftershock of ISTerre 002875: the attached CT31 P let reserve consolidation
+add two S picks, passing the 2 P+S stations rule), but +2 doubtful events on
+half (19:18:36 E; `sihex2012BMtUzjLTPA` D, whose only P+S station PY25 fits
+the 19:23:24.7 Pyrenees A event within 0.5 s — NOT the "true gain" an
+earlier note claimed), and only a reshuffle of PHASENET-only events on
+2014-07-09 (same quality counts). Same tolerances retained either way. The
+real gain case is an event PyOcto found with too few picks; the intended
+fix is extending reserve consolidation, not this attachment.

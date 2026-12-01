@@ -263,9 +263,9 @@ def test_single_cluster_or_no_overlap_is_noop():
     assert mc.n_clusters == 2
 
 
-# --- re-injection post-PyOcto (_reinject_orphan_picks) -----------------------
+# --- orphan pick attachment post-PyOcto (_attach_orphan_picks) ---------------
 # An emitted event's origin and a few orphan picks near it (travel-time
-# coherent) exercise Phase A (attach) and Phase B (reconstruct).
+# coherent).
 
 _ORIGIN_LAT, _ORIGIN_LON = 44.55, 6.75
 _ORIGIN_T = "2012-10-05T19:14:38"
@@ -309,264 +309,46 @@ def _preloc(t=_ORIGIN_T, lat=_ORIGIN_LAT, lon=_ORIGIN_LON):
             "phase_count": 1, "stability": d2p.ORPHAN_STABILITY}
 
 
-def test_best_orphan_origin_groups_travel_time_coherent_picks():
-    # 4 picks with REAL arrival times (origin + dist/v) around one un-emitted
-    # event: the grid search must recover a single coherent group and an
-    # origin consistent with the true one.
-    pairs = _pick_at([
-        ("YP.C1", 0.25, 0.15), ("YP.C2", -0.2, -0.15),
-        ("YP.C3", 0.12, -0.28), ("YP.C4", -0.15, 0.35),
-    ], ps_stations=2)
-    picks = [p for p, _ in pairs]
-    group, origin = d2p._best_orphan_origin(picks, _VP, _VS, _TOL)
-    assert group is not None
-    assert len(group) == 6
-    lat, lon, t0 = origin
-    assert abs(lat - _ORIGIN_LAT) < 0.3
-    assert abs(lon - _ORIGIN_LON) < 0.3
-    # origin time within a couple of seconds of the true origin
-    assert abs(float(UTCDateTime(t0)) - float(UTCDateTime(_ORIGIN_T))) < 5.0
-
-
-def test_best_orphan_origin_isolated_foreign_pick_is_not_grouped():
-    # 2 coherent + 1 out-of-time foreign pick: the foreign one adds to no group
-    # and the group is not large enough to pass min_com_phases=3 → None.
-    pairs = _pick_at([
-        ("YP.C1", 0.2, 0.1), ("YP.C2", -0.1, -0.2),
-    ])
-    good = [p for p, _ in pairs]
-    foreign = _pick_c("CH", "SULZ", "S", "2012-10-05T19:30:00", *_sta_at("SU", -0.5, 0.5))
-    group, origin = d2p._best_orphan_origin(good + [foreign], _VP, _VS, _TOL)
-    assert group is None or len(group) < 3
-
-
-def test_reinject_attaches_orphan_to_lone_emitted_event():
+def test_attach_orphan_to_lone_emitted_event():
     # E1 emitted; an orphan pick coherent with E1's origin (nearby station,
-    # real arrival time) must be appended to E1's cluster (Phase A).
+    # real arrival time) must be appended to E1's cluster.
     e1_pick = _pick_c("YP", "E1", "P", _ORIGIN_T, *_sta_at("E1", 0.02, 0.01))
     (orphan, _), = _pick_at([("YP.C1", 0.03, 0.02)])
     clusters = [[e1_pick]]
     prelocs = [_preloc()]
-    n_att, n_rec = d2p._reinject_orphan_picks(
-        clusters, prelocs, [orphan], _VP, _VS, _TOL, min_com_phases=3
-    )
+    n_att = d2p._attach_orphan_picks(clusters, prelocs, [orphan], _VP, _VS, _TOL)
     assert n_att == 1
     assert clusters[0] == [e1_pick, orphan]
 
 
-def test_reinject_ambiguous_orphan_is_not_attached():
+def test_attach_ambiguous_orphan_is_not_attached():
     # orphan coherent with TWO emitted origins → ambiguous → not attached.
     e1_pick = _pick_c("YP", "E1", "P", _ORIGIN_T, *_sta_at("E1", 0.02, 0.01))
     e2_pick = _pick_c("YP", "E2", "P", _ORIGIN_T, *_sta_at("E2", 0.05, 0.03))
     (orphan, _), = _pick_at([("YP.C1", 0.04, 0.02)])
     clusters = [[e1_pick], [e2_pick]]
     prelocs = [_preloc(), _preloc()]
-    n_att, n_rec = d2p._reinject_orphan_picks(
-        clusters, prelocs, [orphan], _VP, _VS, _TOL, min_com_phases=3
-    )
+    n_att = d2p._attach_orphan_picks(clusters, prelocs, [orphan], _VP, _VS, _TOL)
     assert n_att == 0
     for c in clusters:
         assert orphan not in c
 
 
-def test_reinject_reconstructs_coherent_orphan_event():
-    # 4 orphans with real arrival times coherent with an un-emitted event →
-    # Phase B builds a new cluster.
-    pairs = _pick_at([
-        ("YP.C1", 0.2, 0.1), ("YP.C2", -0.2, -0.1),
-        ("YP.C3", 0.1, -0.3), ("YP.C4", -0.1, 0.4),
-    ], ps_stations=2)
-    orphans = [p for p, _ in pairs]
-    clusters = []
-    prelocs = []
-    n_att, n_rec = d2p._reinject_orphan_picks(
-        clusters, prelocs, orphans, _VP, _VS, _TOL, min_com_phases=3
+def test_attach_wide_pass_and_never_creates_events():
+    # +4 s residual: missed by tol_s=2, caught by attach_tol_s=5. An orphan
+    # predicted by no emitted event stays orphan: no cluster is ever created.
+    e1_pick = _pick_c("YP", "E1", "P", _ORIGIN_T, *_sta_at("E1", 0.02, 0.01))
+    (late, _), = _pick_at([("YP.C1", 0.1, 0.1)], delay=4.0)
+    far = _pick_c("CH", "SULZ", "S", "2012-10-05T19:30:00", *_sta_at("SU", -0.5, 0.5))
+    clusters = [[e1_pick]]
+    prelocs = [_preloc()]
+    assert d2p._attach_orphan_picks(clusters, prelocs, [late, far], _VP, _VS, _TOL) == 0
+    n_att = d2p._attach_orphan_picks(
+        clusters, prelocs, [late, far], _VP, _VS, _TOL, attach_tol_s=5.0
     )
-    assert n_att == 0
-    assert n_rec == 1
-    assert len(clusters) == 1
-    assert len(clusters[0]) == 6
+    assert n_att == 1
+    assert clusters == [[e1_pick, late]]
     assert len(prelocs) == 1
-    # reconstructed preloc keeps production shape: tz-aware datetime with a
-    # callable .timestamp(), and the numeric origin time consistent with input.
-    t = prelocs[0]["time"]
-    assert isinstance(t, datetime.datetime)
-    assert callable(t.timestamp)
-    assert abs(t.timestamp() - float(UTCDateTime(_ORIGIN_T))) < 5.0
-    # origin within a grid step of the true one
-    assert abs(prelocs[0]["latitude"] - _ORIGIN_LAT) < 0.3
-    assert abs(prelocs[0]["longitude"] - _ORIGIN_LON) < 0.3
-    # reconstructed preloc must carry the full NLL obs bundle that
-    # generate_nllobs reads (vel/picks/sta writers) or it crashes with
-    # KeyError at clusterize.generate_nllobs.
-    for k in ["model_name_used", "picks_col_names", "phases",
-              "coords_col_names", "coords"]:
-        assert k in prelocs[0], f"preloc manque la clé {k}"
-    assert prelocs[0]["phase_count"] == len(clusters[0])
-
-
-def test_reinject_foreign_orphan_is_left_out():
-    # 4 coherent orphans + a foreign pick: only the coherent group is emitted,
-    # the foreign pick stays un-attached (not merged into the new event).
-    pairs = _pick_at([
-        ("YP.C1", 0.2, 0.1), ("YP.C2", -0.2, -0.1),
-        ("YP.C3", 0.1, -0.3), ("YP.C4", -0.1, 0.4),
-    ], ps_stations=2)
-    orphans = [p for p, _ in pairs]
-    orphans.append(_pick_c("CH", "SULZ", "S", "2012-10-05T19:30:00",
-                           *_sta_at("SU", -0.5, 0.7)))
-    clusters = []
-    prelocs = []
-    n_att, n_rec = d2p._reinject_orphan_picks(
-        clusters, prelocs, orphans, _VP, _VS, _TOL, min_com_phases=3
-    )
-    assert n_rec == 1
-    assert len(clusters[0]) == 6
-    keys = {(p.network, p.station) for p in clusters[0]}
-    assert ("CH", "SULZ") not in keys
-
-
-def test_reinject_reconstructs_several_coherent_orphan_events():
-    # TWO separate un-emitted events in the SAME orphan pool: the loop must
-    # emit both, not just the largest (win=1 regression: 19:10:41 group won
-    # and UnkbGhg stayed orphan). Event A (5 picks, _ORIGIN) and event B
-    # (4 picks, far in time AND space) are travel-time coherent internally.
-    pairs_a = _pick_at([
-        ("YP.C1", 0.2, 0.1), ("YP.C2", -0.2, -0.1),
-        ("YP.C3", 0.1, -0.3), ("YP.C4", -0.1, 0.4),
-        ("YP.C5", 0.0, 0.0),
-    ], ps_stations=2)
-    pairs_b = _pick_at([
-        ("YP.D1", 0.2, 0.1), ("YP.D2", -0.2, -0.1),
-        ("YP.D3", 0.1, -0.3), ("YP.D4", -0.1, 0.4),
-    ], ps_stations=2,
-        origin_t="2012-10-05T20:00:00",  # ~45 min later: separate t0 buckets
-        lat=_ORIGIN_LAT + 2.0, lon=_ORIGIN_LON - 2.0)
-    orphans = [p for p, _ in pairs_a + pairs_b]
-    clusters = []
-    prelocs = []
-    n_att, n_rec = d2p._reinject_orphan_picks(
-        clusters, prelocs, orphans, _VP, _VS, _TOL, min_com_phases=3
-    )
-    assert n_att == 0
-    assert n_rec == 2
-    assert len(clusters) == 2
-    assert sorted(len(c) for c in clusters) == [6, 7]
-    assert len(prelocs) == 2
-    # the two emitted groups share no pick (nothing emitted twice)
-    keys = [{_key(p) for p in c} for c in clusters]
-    assert keys[0].isdisjoint(keys[1])
-
-
-def test_reinject_loop_stops_when_second_group_is_too_small():
-    # event A (5 picks) is emitted; the remaining 2-pick pair is below
-    # min_com_phases=3 and must NOT become a ghost event (no infinite loop,
-    # no sub-threshold emission).
-    pairs_a = _pick_at([
-        ("YP.C1", 0.2, 0.1), ("YP.C2", -0.2, -0.1),
-        ("YP.C3", 0.1, -0.3), ("YP.C4", -0.1, 0.4),
-        ("YP.C5", 0.0, 0.0),
-    ], ps_stations=2)
-    pairs_b = _pick_at([
-        ("YP.D1", 0.2, 0.1), ("YP.D2", -0.2, -0.1),
-    ],
-        origin_t="2012-10-05T20:00:00",
-        lat=_ORIGIN_LAT + 0.5, lon=_ORIGIN_LON - 0.5)
-    orphans = [p for p, _ in pairs_a + pairs_b]
-    clusters = []
-    prelocs = []
-    n_att, n_rec = d2p._reinject_orphan_picks(
-        clusters, prelocs, orphans, _VP, _VS, _TOL, min_com_phases=3
-    )
-    assert n_rec == 1
-    assert len(clusters) == 1
-    assert len(clusters[0]) == 7
-
-
-def test_reinject_surplus_of_emitted_event_is_attached_not_reconstructed():
-    # E is emitted. The pool then holds SURPLUS of E (picks of E PyOcto left
-    # unassigned: their residual vs E's origin exceeds Phase A's tol_s=2.0 but
-    # stays within the associator's attach_tol_s=5.0, so Phase A skips them
-    # and the grid re-groups them into a coherent "event") plus a REAL event B
-    # far in time/space. The ghost guard must absorb the surplus into E and
-    # reconstruct only B (v7 run regression: 44/56 "events" per window were
-    # exactly these re-emitted surpluses).
-    e_pick = _pick_c("YP", "E1", "P", _ORIGIN_T, *_sta_at("E1", 0.02, 0.01))
-    clusters = [[e_pick]]
-    prelocs = [_preloc()]
-
-    surplus = _pick_at([
-        ("YP.C1", 0.2, 0.1), ("YP.C2", -0.2, -0.1),
-        ("YP.C3", 0.1, -0.3), ("YP.C4", -0.1, 0.4),
-    ], delay=4.0)  # +4 s: > tol_s (2), <= attach_tol_s (5); t0 19:14:42 pair → bucket round(t0/2) stable
-    pairs_b = _pick_at([
-        ("YP.D1", 0.2, 0.1), ("YP.D2", -0.2, -0.1),
-        ("YP.D3", 0.1, -0.3), ("YP.D4", -0.1, 0.4),
-    ], ps_stations=2,
-        origin_t="2012-10-05T20:00:00",  # ~45 min later: separate t0 buckets
-        lat=_ORIGIN_LAT + 0.35, lon=_ORIGIN_LON + 0.35)
-    orphans = [p for p, _ in surplus] + [p for p, _ in pairs_b]
-
-    n_att, n_rec = d2p._reinject_orphan_picks(
-        clusters, prelocs, orphans, _VP, _VS, _TOL, min_com_phases=3,
-        attach_tol_s=5.0,
-    )
-    # surplus absorbed into E, only B reconstructed: NO ghost of E
-    assert n_rec == 1
-    assert n_att == len(surplus)
-    assert len(clusters) == 2
-    assert len(prelocs) == 2  # E (pre-existing) + B (reconstructed)
-    keys = [{_key(p) for p in c} for c in clusters]
-    assert keys[0].isdisjoint(keys[1])
-    surplus_keys = {_key(p) for p, _ in surplus}
-    assert surplus_keys.issubset(keys[0])  # E absorbed its surplus
-    assert not surplus_keys.issubset(keys[1])
-
-
-def test_reinject_two_separate_events_still_reconstructed_with_surplus_in_pool():
-    # Same setup with TWO real un-emitted events (B at 20:00, C at 21:00):
-    # the ghost guard must absorb only the surplus into E and still
-    # reconstruct both real events (regression: the naive loop absorbed
-    # nothing and re-emitted the surplus as a ghost while real events waited
-    # behind it).
-    e_pick = _pick_c("YP", "E1", "P", _ORIGIN_T, *_sta_at("E1", 0.02, 0.01))
-    clusters = [[e_pick]]
-    prelocs = [_preloc()]
-
-    surplus = _pick_at([
-        ("YP.C1", 0.2, 0.1), ("YP.C2", -0.2, -0.1),
-        ("YP.C3", 0.1, -0.3), ("YP.C4", -0.1, 0.4),
-    ], delay=4.0)  # +4 s: > tol_s, <= attach_tol_s; t0 pair → bucket stable
-    pairs_b = _pick_at([
-        ("YP.D1", 0.2, 0.1), ("YP.D2", -0.2, -0.1),
-        ("YP.D3", 0.1, -0.3), ("YP.D4", -0.1, 0.4),
-    ], ps_stations=2,
-        origin_t="2012-10-05T20:00:00",
-        lat=_ORIGIN_LAT + 0.35, lon=_ORIGIN_LON + 0.35)
-    pairs_c = _pick_at([
-        ("YP.F1", 0.2, 0.1), ("YP.F2", -0.2, -0.1),
-        ("YP.F3", 0.1, -0.3), ("YP.F4", -0.1, 0.4),
-        ("YP.F5", 0.0, 0.0),
-    ], ps_stations=2,
-        origin_t="2012-10-05T21:00:00",
-        lat=_ORIGIN_LAT - 0.35, lon=_ORIGIN_LON - 0.35)
-    orphans = [p for p, _ in surplus] + [p for p, _ in pairs_b] \
-        + [p for p, _ in pairs_c]
-
-    n_att, n_rec = d2p._reinject_orphan_picks(
-        clusters, prelocs, orphans, _VP, _VS, _TOL, min_com_phases=3,
-        attach_tol_s=5.0,
-    )
-    assert n_rec == 2  # B and C
-    assert n_att == len(surplus)  # surplus absorbed into E, nothing else
-    assert len(clusters) == 3
-    assert len(prelocs) == 3  # E (pre-existing) + B + C (reconstructed)
-    keys = [{_key(p) for p in c} for c in clusters]
-    for i in range(3):
-        for j in range(i + 1, 3):
-            assert keys[i].isdisjoint(keys[j])
-    surplus_keys = {_key(p) for p, _ in surplus}
-    assert surplus_keys.issubset(keys[0])
 
 
 def test_dbclust2pyocto_entry_dedups_before_processing(monkeypatch):
