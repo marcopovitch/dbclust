@@ -633,6 +633,21 @@ def nllloc_kwargs_from_config(cfg: DBClustConfig) -> dict:
         reserve_p_tt_tolerance_s=(
             reserve_pick.p_tt_tolerance_s if reserve_enabled else 0.5
         ),
+        reserve_tt_bias_correction=(
+            reserve_pick.tt_bias_correction if reserve_enabled else "none"
+        ),
+        reserve_tt_bias_min_picks=(
+            reserve_pick.tt_bias_min_picks if reserve_enabled else 3
+        ),
+        reserve_tt_bias_linear_min_picks=(
+            reserve_pick.tt_bias_linear_min_picks if reserve_enabled else 5
+        ),
+        reserve_tt_bias_linear_min_span_km=(
+            reserve_pick.tt_bias_linear_min_span_km if reserve_enabled else 20.0
+        ),
+        reserve_tt_bias_max_abs_s=(
+            reserve_pick.tt_bias_max_abs_s if reserve_enabled else 1.5
+        ),
     )
 
 

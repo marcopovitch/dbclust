@@ -137,3 +137,26 @@ earlier note claimed), and only a reshuffle of PHASENET-only events on
 2014-07-09 (same quality counts). Same tolerances retained either way. The
 real gain case is an event PyOcto found with too few picks; the intended
 fix is extending reserve consolidation, not this attachment.
+
+## Reserve consolidation from orphan picks, travel-time bias (2026-12-01)
+
+`reserve_pick.include_orphan_picks` (+ `complete_p`) feeds PyOcto's orphan
+picks to reserve consolidation. Alone it changed no catalogue: on pair the
+CT31 P of the 19:18:45 aftershock missed its window by 0.51 s because the
+homogeneous vp/vs prediction is offset from NLL's 1D model.
+
+`reserve_pick.tt_bias_correction` (`none` default, `median`, `linear`)
+shifts the predictions (and the predicted S-P) by the event's own offset,
+measured on its active arrivals. With `tt_bias_min_picks: 2` (the
+aftershock has only 2 active P) and the `tt_bias_max_abs_s: 1.5` cap,
+both modes give: pair +1 C (19:18:45, same as attachment ON), half 0
+gained/lost with 2 quality upgrades (19:16:05 B→A, 19:17:39 C→B),
+2014-07-09 identical; witnesses as the reference. Median and linear are
+indistinguishable on these windows.
+
+The cap is required: without it, 2014-07-09 showed biases up to 117 s
+(bad pass-1 origins) and a −2.4 s offset on a regional (Pn, 30 km)
+PHASENET-only event let in a D event (10:36:45, 45.71/4.27) through two
+reserve S picks. Do not remove or loosen the cap without that window.
+The aftershock is absent from half because PyOcto emits no cluster for it
+there (upstream of the reserve).

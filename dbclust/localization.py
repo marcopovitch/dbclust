@@ -535,6 +535,11 @@ class NllLoc(object):
         reserve_vs: float = 3.5,  # homogeneous S velocity (km/s) for S-time prediction
         reserve_complete_p: bool = False,  # also complete P picks from orphan picks in the pool
         reserve_p_tt_tolerance_s: float = 0.5,  # tolerance (s) around the predicted absolute P travel time
+        reserve_tt_bias_correction: str = "none",  # none | median | linear (see _travel_time_bias)
+        reserve_tt_bias_min_picks: int = 3,  # active picks needed for the median correction
+        reserve_tt_bias_linear_min_picks: int = 5,  # active picks needed for the linear correction
+        reserve_tt_bias_linear_min_span_km: float = 20.0,  # distance span needed for the linear correction
+        reserve_tt_bias_max_abs_s: float = 1.5,  # no correction when |median bias| exceeds it
         fixed_depth_km: Optional[float] = None,  # force hypocenter depth (km); None = free depth
         fixed_depth_xy_refine: int = 2,  # LOCSEARCH OCT nx,ny multiplier when depth is fixed
         fixed_depth_search_thickness_km: float = FIXED_DEPTH_SEARCH_THICKNESS_KM,  # thickness of the searched depth interval
@@ -610,6 +615,11 @@ class NllLoc(object):
         self.reserve_vs = reserve_vs
         self.reserve_complete_p = reserve_complete_p
         self.reserve_p_tt_tolerance_s = reserve_p_tt_tolerance_s
+        self.reserve_tt_bias_correction = reserve_tt_bias_correction
+        self.reserve_tt_bias_min_picks = reserve_tt_bias_min_picks
+        self.reserve_tt_bias_linear_min_picks = reserve_tt_bias_linear_min_picks
+        self.reserve_tt_bias_linear_min_span_km = reserve_tt_bias_linear_min_span_km
+        self.reserve_tt_bias_max_abs_s = reserve_tt_bias_max_abs_s
         # id() of the pool entries that are ORPHAN picks of the current window
         # (active picks PyOcto put in no event, see
         # ReservePickConfig.include_orphan_picks), set by the pipeline around
@@ -634,7 +644,8 @@ class NllLoc(object):
                 f", reserve_pick={'enabled' if reserve_enabled else 'disabled'} "
                 f"(tt_tol={reserve_tt_tolerance_s}s, ps_diff_tol={reserve_ps_diff_tolerance_s}s, "
                 f"ps_weight={reserve_ps_count_weight}, vp={reserve_vp}, vs={reserve_vs}, "
-                f"complete_p={reserve_complete_p}, p_tt_tol={reserve_p_tt_tolerance_s}s)"
+                f"complete_p={reserve_complete_p}, p_tt_tol={reserve_p_tt_tolerance_s}s, "
+                f"tt_bias={reserve_tt_bias_correction})"
                 if reserve_enabled
                 else ""
             )
@@ -739,6 +750,107 @@ class NllLoc(object):
             return None
         depth_km = (origin.depth or 0.0) / 1000.0
         return sqrt((epicentral_m / 1000.0) ** 2 + depth_km**2)
+
+    # Plausible apparent velocity range (km/s) for the linear bias fit: a fit
+    # implying a velocity outside it is rejected (fallback to the median).
+    _TT_BIAS_VELOCITY_RANGE = {"P": (4.5, 7.5), "S": (2.5, 4.5)}
+
+    def _travel_time_bias(self, event: Event, origin: Origin, phase: str):
+        """Systematic offset of the homogeneous-model prediction for one event.
+
+        Consolidation predicts ``origin.time + d / v`` with a homogeneous
+        velocity, while the pass-1 origin was fit by NLL with its own 1D
+        model (and its depth may be off): every prediction of the event is
+        shifted by roughly the same, distance-dependent amount. Measure it on
+        the event's own ACTIVE arrivals of the same phase family:
+        r_i = t_obs_i - (origin.time + d_i / v), d_i the hypocentral distance
+        (NLL arrival.distance + origin depth).
+
+        Modes (self.reserve_tt_bias_correction):
+        - "none": no correction.
+        Whatever the mode, no correction when |median| exceeds
+        reserve_tt_bias_max_abs_s (the line, too, must stay within it).
+        - "median": r(d) = median(r_i), needs reserve_tt_bias_min_picks picks.
+        - "linear": r(d) = a + b*d (Theil-Sen, robust to a bad pick), needs
+          reserve_tt_bias_linear_min_picks picks spanning
+          reserve_tt_bias_linear_min_span_km, and an implied velocity
+          1 / (1/v + b) in _TT_BIAS_VELOCITY_RANGE; applied only within the
+          fitted distance range (no extrapolation), the median outside.
+          Falls back to "median" when these conditions fail.
+
+        Returns:
+            (correction, description): ``correction(d_km) -> seconds`` to add
+            to the homogeneous prediction, or (None, reason) when no
+            correction applies.
+        """
+        mode = self.reserve_tt_bias_correction
+        if mode not in ("median", "linear"):
+            return None, "off"
+        v = self.reserve_vp if phase == "P" else self.reserve_vs
+        depth_km = (origin.depth or 0.0) / 1000.0
+        picks_by_id = {p.resource_id: p for p in event.picks}
+        pts = []
+        for arrival in origin.arrivals:
+            if not arrival.time_weight or not arrival.phase or arrival.distance is None:
+                continue
+            if not arrival.phase.upper().startswith(phase):
+                continue
+            pick = picks_by_id.get(arrival.pick_id)
+            if pick is None:
+                continue
+            d = sqrt((arrival.distance * KM_PER_DEGREE) ** 2 + depth_km**2)
+            pts.append((d, float(pick.time) - float(origin.time + d / v)))
+        if len(pts) < self.reserve_tt_bias_min_picks:
+            return None, f"{len(pts)} active {phase} pick(s) < {self.reserve_tt_bias_min_picks}"
+
+        dists = np.array([d for d, _ in pts])
+        resid = np.array([r for _, r in pts])
+        med = float(np.median(resid))
+
+        def _median(_d):
+            return med
+
+        desc = f"median {med:+.2f}s (n={len(pts)})"
+        cap = self.reserve_tt_bias_max_abs_s
+        if abs(med) > cap:
+            # Such an offset is not a velocity-model mismatch but a bad pass-1
+            # origin (or a homogeneous model unfit for the event, e.g. Pn at
+            # regional distance): shifting the windows by it lets unrelated
+            # picks in. Measured on 2014-07-09: up to 117 s, and -2.4 s on a
+            # PHASENET-only D event it would have added.
+            return None, desc + f" exceeds {cap:.2f}s: no correction"
+        if mode == "median":
+            return _median, desc
+
+        d_min, d_max = float(dists.min()), float(dists.max())
+        if (
+            len(pts) < self.reserve_tt_bias_linear_min_picks
+            or d_max - d_min < self.reserve_tt_bias_linear_min_span_km
+        ):
+            return _median, desc + f" [linear fallback: n={len(pts)}, span={d_max - d_min:.0f}km]"
+        from scipy.stats import theilslopes
+
+        b = float(theilslopes(resid, dists)[0])
+        # Intercept as the median of the detrended residuals: scipy's
+        # median(r) - b*median(d) shifts by one rank step when a single pick
+        # is aberrant, this one does not.
+        a = float(np.median(resid - b * dists))
+        slowness = 1.0 / v + b
+        lo, hi = self._TT_BIAS_VELOCITY_RANGE[phase]
+        if slowness <= 0 or not lo <= 1.0 / slowness <= hi:
+            return _median, desc + " [linear fallback: implied velocity out of range]"
+        if max(abs(a + b * d_min), abs(a + b * d_max)) > cap:
+            return _median, desc + f" [linear fallback: line exceeds {cap:.2f}s]"
+
+        def _linear(d):
+            if d_min <= d <= d_max:
+                return float(a + b * d)
+            return med
+
+        return _linear, (
+            f"linear {a:+.2f}s {b * 100:+.2f}s/100km over {d_min:.0f}-{d_max:.0f}km "
+            f"(n={len(pts)}, implied v={1.0 / slowness:.2f}km/s; median {med:+.2f}s outside)"
+        )
 
     def _consolidate_reserve_s_picks(
         self,
@@ -873,6 +985,28 @@ class NllLoc(object):
 
         ps_diff_factor = 1.0 / self.reserve_vs - 1.0 / self.reserve_vp
 
+        # Systematic offset of the homogeneous prediction, measured on the
+        # event's own active arrivals BEFORE anything is added (see
+        # _travel_time_bias). None -> no correction.
+        bias_p, desc_p = self._travel_time_bias(event, origin, "P")
+        bias_s, desc_s = self._travel_time_bias(event, origin, "S")
+        if self.reserve_tt_bias_correction != "none":
+            logger.info(
+                f"Reserve consolidation: travel-time bias P: {desc_p}; S: {desc_s}."
+            )
+
+        def _bias(fn, d):
+            return fn(d) if fn is not None else 0.0
+
+        def _ps_diff_pred(d):
+            # The S-P delay predicted by the homogeneous model carries the
+            # same model bias: bias_S(d) - bias_P(d). Corrected only when
+            # BOTH are measured (a one-sided correction would be worse).
+            sp = d * ps_diff_factor
+            if bias_p is not None and bias_s is not None:
+                sp += bias_s(d) - bias_p(d)
+            return sp
+
         # --- 1. P completion from orphan P picks (opt-in) -------------------
         added_p = {}  # station_code -> consolidated P pick (S-P anchor below)
         if self.reserve_complete_p:
@@ -893,7 +1027,8 @@ class NllLoc(object):
                     )
                     if epi_m / 1000.0 > max_epi_km:
                         continue
-                t_pred = origin.time + d / self.reserve_vp
+                p_bias = _bias(bias_p, d)
+                t_pred = origin.time + d / self.reserve_vp + p_bias
                 candidate = _unique_in_window(
                     candidates, t_pred, self.reserve_p_tt_tolerance_s, station_code, "P"
                 )
@@ -902,14 +1037,16 @@ class NllLoc(object):
                 s_pick = active_s_pick.get(station_code)
                 if s_pick is not None:
                     ps_diff_obs = float(s_pick.time) - float(candidate.time)
-                    if fabs(ps_diff_obs - d * ps_diff_factor) > self.reserve_ps_diff_tolerance_s:
+                    if fabs(ps_diff_obs - _ps_diff_pred(d)) > self.reserve_ps_diff_tolerance_s:
                         logger.info(
                             f"Reserve consolidation: {station_code} P skipped "
                             f"(S-P observed {ps_diff_obs:.2f}s vs predicted "
-                            f"{d * ps_diff_factor:.2f}s)."
+                            f"{_ps_diff_pred(d):.2f}s)."
                         )
                         continue
-                pick, residual = _accept(candidate, d, t_pred, "P", "orphan", {})
+                pick, residual = _accept(
+                    candidate, d, t_pred, "P", "orphan", {"tt_bias": round(p_bias, 3)}
+                )
                 added_p[station_code] = pick
                 stations_with_p_pick.add(station_code)
                 logger.info(
@@ -950,7 +1087,8 @@ class NllLoc(object):
                     f"Reserve consolidation: no coordinates for {station_code}, skipping."
                 )
                 continue
-            t_pred = origin.time + d / self.reserve_vs
+            s_bias = _bias(bias_s, d)
+            t_pred = origin.time + d / self.reserve_vs + s_bias
 
             candidate = _unique_in_window(
                 candidates, t_pred, self.reserve_tt_tolerance_s, station_code, "S"
@@ -959,7 +1097,7 @@ class NllLoc(object):
                 continue
 
             # S-P coherence: observed vs predicted d*(1/vs - 1/vp)
-            ps_diff_pred = d * ps_diff_factor
+            ps_diff_pred = _ps_diff_pred(d)
             ps_diff_obs = float(candidate.time) - float(p_pick.time)
             if fabs(ps_diff_obs - ps_diff_pred) > self.reserve_ps_diff_tolerance_s:
                 logger.info(
@@ -974,7 +1112,7 @@ class NllLoc(object):
                 candidate, d, t_pred, "S", "orphan" if orphan else "reserve",
                 # read back by inject_spatialite (weighted ps_station_count
                 # and station_score stay coherent with this run's gate)
-                {"ps_count_weight": weight},
+                {"ps_count_weight": weight, "tt_bias": round(s_bias, 3)},
             )
             n_consolidated += 1
             logger.info(

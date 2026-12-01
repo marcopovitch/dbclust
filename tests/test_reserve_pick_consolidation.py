@@ -1030,3 +1030,124 @@ def test_orphan_picks_helper_excludes_emitted_and_duplicates():
     orphans = d2p._orphan_picks([a, a_copy, b, c], clusters=[[b]])
     assert orphans == [a, c] or orphans == [a_copy, c]
     assert len(orphans) == 2
+
+
+# --------------------------------------------------------------------------
+# Travel-time bias correction (tt_bias_correction)
+# --------------------------------------------------------------------------
+
+
+def _event_with_active_p(locator, epi_kms, v_true, delay=0.0, outlier=None):
+    """Event whose active P arrivals (arrival.distance set) arrive with a true
+    velocity ``v_true`` (+ ``delay``): their offset to the homogeneous
+    prediction is the bias to measure."""
+    from math import sqrt
+
+    entries = []
+    for k, epi in enumerate(epi_kms):
+        d = sqrt(epi**2 + (ORIGIN_DEPTH_M / 1000.0) ** 2)
+        t = T0 + d / v_true + delay + (outlier if outlier and k == 0 else 0.0)
+        entries.append((make_pick(f"FR.K{k:02d}", "P", t), "P", 1.0))
+    event, origin = make_event_with_origin(entries)
+    for arrival, epi in zip(origin.arrivals, epi_kms):
+        arrival.distance = epi / 111.195
+    return event, origin
+
+
+def test_tt_bias_median_recovers_constant_offset():
+    for mode, expected in (("none", 1), ("median", 2)):
+        loc = make_locator(reserve_complete_p=True, reserve_p_tt_tolerance_s=0.3,
+                           reserve_tt_bias_correction=mode)
+        d, t_s, t_p = predicted_times(loc)
+        event, origin = _event_with_active_p(loc, [10, 20, 30], 6.0, delay=0.5)
+        orphan = make_orphan_phase("FR.AAA", "P", t_p + 0.5)
+        loc.reserve_orphan_ids = {id(orphan)}
+        event = loc._consolidate_reserve_s_picks(event, origin, [orphan])
+        n_aaa = sum(1 for p in event.picks if p.waveform_id.station_code == "AAA")
+        assert n_aaa == expected - 1, mode
+        if mode == "median":
+            info = _reserve_pick_comment(event.picks[-1])
+            assert info["tt_bias"] == pytest.approx(0.5, abs=0.01)
+            assert info["residual_at_accept"] == pytest.approx(0.0, abs=0.01)
+
+
+def test_tt_bias_linear_beats_median_for_a_wrong_velocity():
+    far = {"latitude": 45.5, "longitude": 5.0, "elevation": 0.0}  # ~55.6 km
+    accepted = {}
+    for mode in ("median", "linear"):
+        loc = make_locator(reserve_complete_p=True, reserve_p_tt_tolerance_s=0.1,
+                           reserve_tt_bias_correction=mode)
+        event, origin = _event_with_active_p(loc, range(10, 90, 10), 5.4)
+        d = loc._hypocentral_distance_km(origin, far)
+        orphan = make_orphan_phase("FR.FAR", "P", T0 + d / 5.4, coord=far)
+        loc.reserve_orphan_ids = {id(orphan)}
+        event = loc._consolidate_reserve_s_picks(event, origin, [orphan])
+        accepted[mode] = any(p.waveform_id.station_code == "FAR" for p in event.picks)
+    assert accepted == {"median": False, "linear": True}
+
+
+def test_tt_bias_fallbacks():
+    # cap lifted: this test covers the other fallbacks
+    loc = make_locator(reserve_tt_bias_correction="linear",
+                       reserve_tt_bias_max_abs_s=100.0)
+    # too few picks -> no correction
+    event, origin = _event_with_active_p(loc, [10, 20], 6.0, delay=0.5)
+    fn, desc = loc._travel_time_bias(event, origin, "P")
+    assert fn is None and "< 3" in desc
+    # enough for the median, not for the line (4 picks < 5) -> median
+    event, origin = _event_with_active_p(loc, [10, 20, 30, 40], 6.0, delay=0.5)
+    fn, desc = loc._travel_time_bias(event, origin, "P")
+    assert fn(25.0) == pytest.approx(0.5, abs=1e-6) and "linear fallback" in desc
+    # implausible implied velocity (P at 3 km/s) -> median
+    event, origin = _event_with_active_p(loc, range(10, 90, 10), 3.0)
+    fn, desc = loc._travel_time_bias(event, origin, "P")
+    assert "out of range" in desc
+    # no extrapolation: outside the fitted range the median is used
+    event, origin = _event_with_active_p(loc, range(20, 100, 10), 5.4)
+    fn, desc = loc._travel_time_bias(event, origin, "P")
+    assert desc.startswith("linear")
+    assert fn(5.0) == fn(500.0)  # both outside -> same median value
+
+
+def test_tt_bias_linear_is_robust_to_one_bad_pick():
+    loc = make_locator(reserve_tt_bias_correction="linear")
+    event, origin = _event_with_active_p(loc, range(10, 90, 10), 5.4, outlier=5.0)
+    fn, desc = loc._travel_time_bias(event, origin, "P")
+    from math import sqrt
+    d = sqrt(55.0**2 + 10.0**2)
+    assert fn(d) == pytest.approx(d * (1 / 5.4 - 1 / 6.0), abs=0.05)
+
+
+def test_tt_bias_cap_disables_large_offsets():
+    for mode in ("median", "linear"):
+        loc = make_locator(reserve_tt_bias_correction=mode,
+                           reserve_tt_bias_max_abs_s=1.5)
+        # 1.0 s: corrected; -2.4 s (bad pass-1 origin): no correction at all
+        event, origin = _event_with_active_p(loc, range(10, 90, 10), 6.0, delay=1.0)
+        fn, desc = loc._travel_time_bias(event, origin, "P")
+        assert fn is not None and fn(40.0) == pytest.approx(1.0, abs=1e-6), mode
+        event, origin = _event_with_active_p(loc, range(10, 90, 10), 6.0, delay=-2.4)
+        fn, desc = loc._travel_time_bias(event, origin, "P")
+        assert fn is None and "exceeds" in desc, mode
+    # linear whose median is small but whose ends exceed the cap -> median
+    loc = make_locator(reserve_tt_bias_correction="linear",
+                       reserve_tt_bias_max_abs_s=2.0)  # median ~1.6 s, far end ~3 s
+    event, origin = _event_with_active_p(loc, range(10, 170, 10), 5.4)
+    fn, desc = loc._travel_time_bias(event, origin, "P")
+    assert "line exceeds" in desc and fn(10.0) == fn(160.0)
+
+
+def test_config_tt_bias_validation():
+    base0 = dict(enable=True, S_proba_threshold_low=0.3)
+    with pytest.raises(ValueError, match="tt_bias_max_abs_s"):
+        validate_reserve_pick_config(
+            ReservePickConfig(tt_bias_max_abs_s=0.0, **base0), 0.5, True)
+    base = dict(enable=True, S_proba_threshold_low=0.3)
+    with pytest.raises(ValueError, match="tt_bias_correction"):
+        validate_reserve_pick_config(
+            ReservePickConfig(tt_bias_correction="spline", **base), 0.5, True)
+    with pytest.raises(ValueError, match="tt_bias_linear_min_picks"):
+        validate_reserve_pick_config(
+            ReservePickConfig(tt_bias_linear_min_picks=2, **base), 0.5, True)
+    validate_reserve_pick_config(
+        ReservePickConfig(tt_bias_correction="linear", **base), 0.5, True)

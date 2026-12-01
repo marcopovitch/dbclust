@@ -645,6 +645,24 @@ class ReservePickConfig:
             2 P+S stations rule without its orphan CT31 P).
         p_tt_tolerance_s: tolerance (s) around the predicted absolute P
             travel time for complete_p.
+        tt_bias_correction: "none" (default), "median" or "linear". Shift
+            the homogeneous-model predictions (P and S) by the event's own
+            systematic offset, measured on its active arrivals: "median" a
+            constant, "linear" a + b*distance (robust Theil-Sen fit, within
+            the fitted distance range only), falling back to the median
+            when it is not reliable. Absorbs the gap between the homogeneous
+            vp/vs and NLL's 1D model plus the pass-1 depth error, so the
+            tolerances can stay tight. Applies to reserve S too.
+        tt_bias_min_picks: active picks of the phase needed for a correction.
+        tt_bias_linear_min_picks, tt_bias_linear_min_span_km: picks and
+            distance span needed for the linear fit.
+        tt_bias_max_abs_s: no correction when the event's median bias
+            exceeds it in absolute value (the linear fit, too, must stay
+            within it at both ends of its range). A larger offset signals a
+            bad pass-1 origin or a homogeneous model unfit for the event
+            (regional Pn), not a model mismatch: on 2014-07-09 biases up to
+            117 s were measured, and -2.4 s on a PHASENET-only D event it
+            let in. Pair/half events completed by it stay under 1.4 s.
     """
 
     enable: bool = False
@@ -658,6 +676,11 @@ class ReservePickConfig:
     include_orphan_picks: bool = False
     complete_p: bool = False
     p_tt_tolerance_s: float = 0.5
+    tt_bias_correction: str = "none"
+    tt_bias_min_picks: int = 3
+    tt_bias_linear_min_picks: int = 5
+    tt_bias_linear_min_span_km: float = 20.0
+    tt_bias_max_abs_s: float = 1.5
 
 
 def validate_eventid_merge_config(cluster: Optional["ClusterConfig"]) -> None:
@@ -791,6 +814,22 @@ def validate_reserve_pick_config(
 
     if reserve_pick.p_tt_tolerance_s <= 0:
         raise ValueError("reserve_pick.p_tt_tolerance_s must be > 0.")
+
+    if reserve_pick.tt_bias_correction not in ("none", "median", "linear"):
+        raise ValueError(
+            "reserve_pick.tt_bias_correction must be none, median or linear "
+            f"(got {reserve_pick.tt_bias_correction!r})."
+        )
+    if reserve_pick.tt_bias_min_picks < 2:
+        raise ValueError("reserve_pick.tt_bias_min_picks must be >= 2.")
+    if reserve_pick.tt_bias_linear_min_picks < max(3, reserve_pick.tt_bias_min_picks):
+        raise ValueError(
+            "reserve_pick.tt_bias_linear_min_picks must be >= 3 and >= tt_bias_min_picks."
+        )
+    if reserve_pick.tt_bias_linear_min_span_km <= 0:
+        raise ValueError("reserve_pick.tt_bias_linear_min_span_km must be > 0.")
+    if reserve_pick.tt_bias_max_abs_s <= 0:
+        raise ValueError("reserve_pick.tt_bias_max_abs_s must be > 0.")
 
     if not 0 < reserve_pick.vs < reserve_pick.vp:
         raise ValueError(
