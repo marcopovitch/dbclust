@@ -631,6 +631,20 @@ class ReservePickConfig:
             time and the S-P delay. Independent from cluster.leiden_vp /
             leiden_vs, which are 0.0 when the Leiden moveout filter is
             disabled.
+        include_orphan_picks: also put in the pool the window's ORPHAN
+            picks — active picks (above the import thresholds) that PyOcto
+            put in no event. An orphan S completes a station like a reserve
+            S but counts fully (weight 1.0). Orphans are valid for their own
+            localization round only (never carried in the rolling pool).
+        complete_p: also complete P picks, from orphan P picks only (the
+            reserve band holds no P): a station with no P in the event, no
+            farther than its farthest active arrival, whose orphan P matches
+            the predicted P time (and the S-P delay when it has an active S).
+            Requires include_orphan_picks. Recovers an event PyOcto found
+            with too few picks (e.g. 2012-10-05 19:18:45, rejected by the
+            2 P+S stations rule without its orphan CT31 P).
+        p_tt_tolerance_s: tolerance (s) around the predicted absolute P
+            travel time for complete_p.
     """
 
     enable: bool = False
@@ -641,6 +655,9 @@ class ReservePickConfig:
     max_station_dist_km: Optional[float] = None
     vp: float = 6.0
     vs: float = 3.5
+    include_orphan_picks: bool = False
+    complete_p: bool = False
+    p_tt_tolerance_s: float = 0.5
 
 
 def validate_eventid_merge_config(cluster: Optional["ClusterConfig"]) -> None:
@@ -765,6 +782,15 @@ def validate_reserve_pick_config(
         raise ValueError(
             "reserve_pick.max_station_dist_km must be > 0 (or unset)."
         )
+
+    if reserve_pick.complete_p and not reserve_pick.include_orphan_picks:
+        raise ValueError(
+            "reserve_pick.complete_p requires reserve_pick.include_orphan_picks "
+            "(P picks are only ever completed from orphan picks)."
+        )
+
+    if reserve_pick.p_tt_tolerance_s <= 0:
+        raise ValueError("reserve_pick.p_tt_tolerance_s must be > 0.")
 
     if not 0 < reserve_pick.vs < reserve_pick.vp:
         raise ValueError(

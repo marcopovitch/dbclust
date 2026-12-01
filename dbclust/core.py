@@ -629,6 +629,10 @@ def nllloc_kwargs_from_config(cfg: DBClustConfig) -> dict:
         ),
         reserve_vp=reserve_pick.vp if reserve_enabled else 6.0,
         reserve_vs=reserve_pick.vs if reserve_enabled else 3.5,
+        reserve_complete_p=bool(reserve_enabled and reserve_pick.complete_p),
+        reserve_p_tt_tolerance_s=(
+            reserve_pick.p_tt_tolerance_s if reserve_enabled else 0.5
+        ),
     )
 
 
@@ -1452,12 +1456,38 @@ def dbclust(
                         consumed=locator.reserve_consumed,
                         time_tolerance=cfg.pick.S_proximity_threshold,
                     )
-                    previous_myclust.reserve_pool = reserve_phases
                     logger.info(
                         f"[{job_index}] Reserve pool for localization: "
                         f"{len(reserve_phases)} S phase(s) "
                         f"({n_added}/{len(reserve_phases_window)} new from this window)."
                     )
+                    # Orphan picks (active picks PyOcto put in no event) join
+                    # a COPY of the pool for this localization round only:
+                    # they are active picks, which later windows may cluster
+                    # again, so they must never stay in the rolling pool.
+                    pool_for_loc = reserve_phases
+                    orphan_ids: set = set()
+                    if reserve_pick_cfg.include_orphan_picks:
+                        orphans = [
+                            ph for ph in (getattr(previous_myclust, "orphan_picks", None) or [])
+                            if ph.coord is not None
+                            and (ph.is_s() or (reserve_pick_cfg.complete_p and ph.is_p()))
+                        ]
+                        pool_for_loc = list(reserve_phases)
+                        n_orphans = merge_reserve_pool(
+                            pool_for_loc,
+                            orphans,
+                            consumed=locator.reserve_consumed,
+                            time_tolerance=cfg.pick.S_proximity_threshold,
+                        )
+                        orphan_ids = {id(ph) for ph in pool_for_loc[len(reserve_phases):]}
+                        logger.info(
+                            f"[{job_index}] Orphan picks added to the pool for this "
+                            f"round: {n_orphans}/{len(orphans)} "
+                            f"({sum(1 for ph in pool_for_loc[len(reserve_phases):] if ph.is_p())} P)."
+                        )
+                    locator.reserve_orphan_ids = orphan_ids
+                    previous_myclust.reserve_pool = pool_for_loc
 
                 nll_picks = previous_myclust.generate_nllobs(
                     my_obs_path, context_tag=f"job={job_index} win={i}/{len(time_divisions)}"
@@ -1475,8 +1505,16 @@ def dbclust(
                         my_obs_path,
                         picks=nll_picks,
                         append=True,
-                        reserve_picks=reserve_phases if reserve_enabled else None,
+                        reserve_picks=pool_for_loc if reserve_enabled else None,
                     )
+                    if reserve_enabled and orphan_ids:
+                        # Back to the rolling pool without this round's orphans
+                        # (consumed entries were removed, released ones put back).
+                        reserve_phases[:] = [
+                            ph for ph in pool_for_loc if id(ph) not in orphan_ids
+                        ]
+                    if reserve_enabled:
+                        locator.reserve_orphan_ids = set()
 
                     if cfg.nll.enable_scatter and locator.scat_files:
                         for scat_src, event_id_short in locator.scat_files:

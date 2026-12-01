@@ -564,6 +564,26 @@ def _with_task_log_routing(fn):
     return wrapped
 
 
+def _orphan_picks(all_picks_list, clusters) -> List[Phase]:
+    """Picks of ``all_picks_list`` in no cluster (one per physical pick).
+
+    Fed to reserve consolidation (ReservePickConfig.include_orphan_picks):
+    active picks PyOcto put in no event, which may still complete an event
+    it found with too few picks.
+    """
+
+    def _key(p):
+        return (p.network, p.station, p.phase[0].upper(), p.time.datetime)
+
+    emitted = {_key(p) for c in clusters for p in c}
+    unique = {}
+    for p in all_picks_list:
+        k = _key(p)
+        if k not in emitted and k not in unique:
+            unique[k] = p
+    return list(unique.values())
+
+
 def _pooled_leftover_groups(leftovers, min_cluster_size, max_gap_s=30.0):
     """Group below-threshold leftovers of DIFFERENT clusters by time proximity.
 
@@ -1262,6 +1282,7 @@ def dbclust2pyocto(
             # which would read as maximum confidence downstream (P+S stability
             # override). Inherit the parent stabilities as on the success path.
             _inherit_parent_stability_and_ops(myclust, newclust)
+        newclust.orphan_picks = _orphan_picks(all_picks_list, newclust.clusters)
         e.partial_result = newclust
         raise
 
@@ -1275,6 +1296,7 @@ def dbclust2pyocto(
     newclust.clusters = pyocto_clusters
     newclust.n_clusters = len(newclust.clusters)
     _inherit_parent_stability_and_ops(myclust, newclust)
+    newclust.orphan_picks = _orphan_picks(all_picks_list, newclust.clusters)
 
     # Clean up the original cluster object only after successful processing
     for attr in ["clusters", "clusters_stability", "noise", "zones", "preloc"]:

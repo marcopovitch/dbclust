@@ -432,14 +432,21 @@ def _reserve_pick_comment(pick: Pick) -> Optional[dict]:
     return None
 
 
-def _station_phase_sets_with_reserve(event: Event, arrivals) -> Tuple[dict, set]:
-    """Like _station_phase_sets, plus the set of stations whose S pick of a
-    P+S pair was consolidated from the reserve pool.
+def _station_phase_sets_with_reserve(
+    event: Event, arrivals, default_weight: float = 0.5
+) -> Tuple[dict, dict]:
+    """Like _station_phase_sets, plus the stations whose S pick was
+    consolidated from the reserve pool, with that S pick's ps_count_weight.
 
-    Returns (station_phases, reserve_s_stations).
+    The weight is read from the pick's reserve_consolidated comment: the
+    configured reserve weight for a low-probability reserve S, 1.0 for an
+    orphan S (an active pick, see ReservePickConfig.include_orphan_picks);
+    ``default_weight`` when the comment carries none.
+
+    Returns (station_phases, {station_code: ps_count_weight}).
     """
     station_phases = defaultdict(set)
-    reserve_s_stations = set()
+    reserve_s_stations = {}
     for arrival in arrivals:
         if arrival.time_weight is None or arrival.time_weight == 0:
             continue
@@ -454,8 +461,11 @@ def _station_phase_sets_with_reserve(event: Event, arrivals) -> Tuple[dict, set]
             station_phases[station_code].add("P")
         elif phase.startswith("s"):
             station_phases[station_code].add("S")
-            if _reserve_pick_comment(pick) is not None:
-                reserve_s_stations.add(station_code)
+            info = _reserve_pick_comment(pick)
+            if info is not None:
+                reserve_s_stations[station_code] = float(
+                    info.get("ps_count_weight", default_weight)
+                )
     return station_phases, reserve_s_stations
 
 
@@ -523,6 +533,8 @@ class NllLoc(object):
         reserve_ps_count_weight: float = 0.5,  # weight of a reserve-completed P+S station in ps_with_both
         reserve_vp: float = 6.0,  # homogeneous P velocity (km/s) for S-time prediction
         reserve_vs: float = 3.5,  # homogeneous S velocity (km/s) for S-time prediction
+        reserve_complete_p: bool = False,  # also complete P picks from orphan picks in the pool
+        reserve_p_tt_tolerance_s: float = 0.5,  # tolerance (s) around the predicted absolute P travel time
         fixed_depth_km: Optional[float] = None,  # force hypocenter depth (km); None = free depth
         fixed_depth_xy_refine: int = 2,  # LOCSEARCH OCT nx,ny multiplier when depth is fixed
         fixed_depth_search_thickness_km: float = FIXED_DEPTH_SEARCH_THICKNESS_KM,  # thickness of the searched depth interval
@@ -596,6 +608,15 @@ class NllLoc(object):
         self.reserve_ps_count_weight = reserve_ps_count_weight
         self.reserve_vp = reserve_vp
         self.reserve_vs = reserve_vs
+        self.reserve_complete_p = reserve_complete_p
+        self.reserve_p_tt_tolerance_s = reserve_p_tt_tolerance_s
+        # id() of the pool entries that are ORPHAN picks of the current window
+        # (active picks PyOcto put in no event, see
+        # ReservePickConfig.include_orphan_picks), set by the pipeline around
+        # each localization round. They passed the main import threshold, so
+        # a P+S station they complete counts fully (weight 1.0); the other
+        # pool entries are low-probability reserve S picks.
+        self.reserve_orphan_ids: set = set()
         # Reserve picks consolidated into ACCEPTED events: {"NET.STA": [timestamps]}.
         # Consecutive windows overlap, so the pipeline re-imports some reserve
         # picks; it filters them against this record (core.merge_reserve_pool)
@@ -612,7 +633,8 @@ class NllLoc(object):
             + (
                 f", reserve_pick={'enabled' if reserve_enabled else 'disabled'} "
                 f"(tt_tol={reserve_tt_tolerance_s}s, ps_diff_tol={reserve_ps_diff_tolerance_s}s, "
-                f"ps_weight={reserve_ps_count_weight}, vp={reserve_vp}, vs={reserve_vs})"
+                f"ps_weight={reserve_ps_count_weight}, vp={reserve_vp}, vs={reserve_vs}, "
+                f"complete_p={reserve_complete_p}, p_tt_tol={reserve_p_tt_tolerance_s}s)"
                 if reserve_enabled
                 else ""
             )
@@ -676,14 +698,14 @@ class NllLoc(object):
             return 0.0
 
         station_phases, reserve_s_stations = _station_phase_sets_with_reserve(
-            event, arrivals
+            event, arrivals, self.reserve_ps_count_weight
         )
 
         score = 0.0
         for station_code, phases in station_phases.items():
             if "P" in phases and "S" in phases:
                 if station_code in reserve_s_stations:
-                    score += 1.0 + self.reserve_ps_count_weight
+                    score += 1.0 + reserve_s_stations[station_code]
                 else:
                     score += 2.0
             elif "P" in phases:
@@ -724,21 +746,33 @@ class NllLoc(object):
         origin: Origin,
         reserve_picks: List[Phase],
     ) -> Event:
-        """Consolidate reserve S picks into an event between pass 1 and pass 2.
+        """Consolidate pool picks into an event between pass 1 and pass 2.
 
-        For each station with an active P (time_weight != 0 among pass-1
-        arrivals) and NO S pick at all in the event (active or deactivated),
-        search the reserve pool for an S candidate matching the S travel
-        time predicted from the pass-1 origin (homogeneous Vp/Vs). A
-        candidate is accepted only if it is ALONE in the tolerance window
-        (uniqueness rule: 0 or >= 2 candidates -> skip, no "best" selection)
-        and consistent with the observed S-P difference. P picks are never
-        completed.
+        The pool holds low-probability reserve S picks and, when
+        ReservePickConfig.include_orphan_picks is on, the window's ORPHAN
+        picks: active P/S picks PyOcto put in no event (ids in
+        self.reserve_orphan_ids). Predictions come from the pass-1 NLL
+        origin (hypocentral distance, homogeneous Vp/Vs).
 
-        Accepted picks are appended to event.picks with a
-        reserve_consolidated JSON comment (Pick comment, not Arrival: see
-        _reserve_pick_comment) and removed from reserve_picks so a
-        neighboring event of the same window cannot reuse them.
+        1. P completion (only if self.reserve_complete_p): for a station with
+           NO P pick at all in the event (active or deactivated), an orphan P
+           matching origin.time + d/vp within reserve_p_tt_tolerance_s. The
+           station must not be farther (epicentral) than the farthest active
+           arrival, so the network is never extended outward. When the
+           station has an active S, the S-P difference must also match.
+        2. S completion: for each station holding an active P — or a P just
+           added in step 1 — and NO S pick at all, an S (reserve or orphan)
+           matching origin.time + d/vs within reserve_tt_tolerance_s and
+           consistent with the observed S-P difference.
+
+        Both steps apply the uniqueness rule (exactly one candidate in the
+        window: 0 or >= 2 -> skip, no "best" selection). Accepted picks are
+        appended to event.picks with a reserve_consolidated JSON comment
+        (Pick comment, not Arrival: see _reserve_pick_comment) carrying the
+        source ("reserve" or "orphan") and the ps_count_weight of an S
+        (configured weight for a reserve S, 1.0 for an orphan S), and are
+        removed from reserve_picks so a neighboring event of the same window
+        cannot reuse them.
 
         Args:
             event: the pass-1 event being prepared for pass 2 (after the
@@ -746,8 +780,8 @@ class NllLoc(object):
             origin: the preferred origin of that event — the pass-1 NLL
                 location (not the PyOcto preloc) whose arrivals carry the
                 inter-pass cleanup (e.g. gap_dist_max_km sets time_weight=0).
-            reserve_picks: reserve pool for the current window (S-band Phase
-                objects); mutated in place (accepted candidates consumed).
+            reserve_picks: pool for the current window (Phase objects);
+                mutated in place (accepted candidates consumed).
 
         Returns:
             Event: the same event (picks appended in place).
@@ -758,55 +792,153 @@ class NllLoc(object):
         # Active phases per station (arrivals with time_weight != 0)
         station_phases = _station_phase_sets(event, origin.arrivals)
 
-        # Active P pick per station: the S-P anchor must be a P actually
-        # used by the location, not a deactivated one kept in event.picks
-        # (use_deactivated_arrivals=True).
+        # Active P / S pick per station: the S-P anchor must be a pick
+        # actually used by the location, not a deactivated one kept in
+        # event.picks (use_deactivated_arrivals=True).
         picks_by_id = {p.resource_id: p for p in event.picks}
-        active_p_pick = {}
+        active_p_pick, active_s_pick = {}, {}
+        max_epi_km = None
         for arrival in origin.arrivals:
             if not arrival.time_weight or not arrival.phase:
                 continue
-            if not arrival.phase.upper().startswith("P"):
-                continue
+            if arrival.distance is not None:
+                epi_km = arrival.distance * KM_PER_DEGREE
+                max_epi_km = epi_km if max_epi_km is None else max(max_epi_km, epi_km)
             p = picks_by_id.get(arrival.pick_id)
             if p is None or p.waveform_id is None:
                 continue
             station_code = f"{p.waveform_id.network_code}.{p.waveform_id.station_code}"
-            active_p_pick.setdefault(station_code, p)
+            if arrival.phase.upper().startswith("P"):
+                active_p_pick.setdefault(station_code, p)
+            elif arrival.phase.upper().startswith("S"):
+                active_s_pick.setdefault(station_code, p)
 
-        # Stations holding ANY S pick in the event, active or not: skip them.
-        # With use_deactivated_arrivals=True a deactivated S stays in
-        # event.picks and pass 2 will re-evaluate it — adding a reserve S
-        # on top would duplicate the S phase at the station.
-        stations_with_s_pick = set()
+        # Stations holding ANY P / S pick in the event, active or not: never
+        # complete those phases there (with use_deactivated_arrivals=True a
+        # deactivated pick stays in event.picks and pass 2 re-evaluates it —
+        # adding another on top would duplicate the phase at the station).
+        stations_with_p_pick, stations_with_s_pick = set(), set()
         for p in event.picks:
-            if (
-                p.waveform_id is not None
-                and p.phase_hint
-                and p.phase_hint.upper().startswith("S")
-            ):
-                stations_with_s_pick.add(
-                    f"{p.waveform_id.network_code}.{p.waveform_id.station_code}"
+            if p.waveform_id is None or not p.phase_hint:
+                continue
+            code = f"{p.waveform_id.network_code}.{p.waveform_id.station_code}"
+            if p.phase_hint.upper().startswith("S"):
+                stations_with_s_pick.add(code)
+            elif p.phase_hint.upper().startswith("P"):
+                stations_with_p_pick.add(code)
+
+        def _accept(candidate, d, t_pred, phase, source, extra):
+            residual = float(candidate.time) - float(t_pred)
+            v = self.reserve_vp if phase == "P" else self.reserve_vs
+            info = {
+                RESERVE_CONSOLIDATED_KEY: True,
+                "source": source,
+                "phase": phase,
+                "predicted_tt": round(d / v, 3),
+                "residual_at_accept": round(residual, 3),
+            }
+            info.update(extra)
+            pick = candidate.to_pick()
+            pick.comments.append(Comment(text=json.dumps(info)))
+            # Pool picks belong to no emitted cluster, so feed_picks_probabilities
+            # never annotates them: record the probability here (same format).
+            if candidate.proba is not None:
+                pick.comments.append(Comment(
+                    text='{"probability": {"name": "%s", "value": %.2f}}'
+                    % (candidate.agency or "undefined", candidate.proba)
+                ))
+            event.picks.append(pick)
+            # Single use: remove the accepted candidate from the pool by
+            # identity (Phase __eq__ ignores proba, so list.remove() could
+            # drop a physically distinct near-duplicate instead).
+            reserve_picks[:] = [ph for ph in reserve_picks if ph is not candidate]
+            return pick, residual
+
+        def _unique_in_window(candidates, t_pred, tol, station_code, phase):
+            in_window = [
+                ph for ph in candidates
+                if fabs(float(ph.time) - float(t_pred)) <= tol
+            ]
+            if len(in_window) != 1:
+                nearest = min(
+                    (float(ph.time) - float(t_pred) for ph in candidates), key=abs
+                )
+                logger.info(
+                    f"Reserve consolidation: {station_code} {phase} skipped "
+                    f"({len(in_window)} candidate(s) in the tolerance window, need exactly 1; "
+                    f"predicted {t_pred}, nearest candidate {nearest:+.2f}s, tol {tol}s)."
+                )
+                return None
+            return in_window[0]
+
+        ps_diff_factor = 1.0 / self.reserve_vs - 1.0 / self.reserve_vp
+
+        # --- 1. P completion from orphan P picks (opt-in) -------------------
+        added_p = {}  # station_code -> consolidated P pick (S-P anchor below)
+        if self.reserve_complete_p:
+            p_by_station = defaultdict(list)
+            for ph in reserve_picks:
+                if ph.is_p() and id(ph) in self.reserve_orphan_ids:
+                    p_by_station[f"{ph.network}.{ph.station}"].append(ph)
+            for station_code, candidates in p_by_station.items():
+                if station_code in stations_with_p_pick:
+                    continue
+                d = self._hypocentral_distance_km(origin, candidates[0].coord)
+                if d is None:
+                    continue
+                if max_epi_km is not None:
+                    epi_m, _, _ = gps2dist_azimuth(
+                        origin.latitude, origin.longitude,
+                        candidates[0].coord["latitude"], candidates[0].coord["longitude"],
+                    )
+                    if epi_m / 1000.0 > max_epi_km:
+                        continue
+                t_pred = origin.time + d / self.reserve_vp
+                candidate = _unique_in_window(
+                    candidates, t_pred, self.reserve_p_tt_tolerance_s, station_code, "P"
+                )
+                if candidate is None:
+                    continue
+                s_pick = active_s_pick.get(station_code)
+                if s_pick is not None:
+                    ps_diff_obs = float(s_pick.time) - float(candidate.time)
+                    if fabs(ps_diff_obs - d * ps_diff_factor) > self.reserve_ps_diff_tolerance_s:
+                        logger.info(
+                            f"Reserve consolidation: {station_code} P skipped "
+                            f"(S-P observed {ps_diff_obs:.2f}s vs predicted "
+                            f"{d * ps_diff_factor:.2f}s)."
+                        )
+                        continue
+                pick, residual = _accept(candidate, d, t_pred, "P", "orphan", {})
+                added_p[station_code] = pick
+                stations_with_p_pick.add(station_code)
+                logger.info(
+                    f"Reserve consolidation: {station_code} orphan P pick at "
+                    f"{candidate.time} consolidated (d={d:.1f}km, "
+                    f"TT residual={residual:.3f}s, pool now {len(reserve_picks)})."
                 )
 
-        # Index the (already deduplicated) reserve pool by station
+        # --- 2. S completion (reserve S + orphan S) -------------------------
         pool_by_station = defaultdict(list)
         for ph in reserve_picks:
             if ph.is_s():
                 pool_by_station[f"{ph.network}.{ph.station}"].append(ph)
 
-        n_consolidated = 0
-        for station_code, phases in station_phases.items():
-            if "P" not in phases or "S" in phases:
-                continue
+        p_stations = [
+            code for code, phases in station_phases.items()
+            if "P" in phases and "S" not in phases
+        ] + [code for code in added_p if code not in station_phases]
+
+        n_consolidated = len(added_p)
+        for station_code in p_stations:
             if station_code in stations_with_s_pick:
                 continue
             candidates = pool_by_station.get(station_code)
             if not candidates:
                 continue
 
-            # Anchor: the station's active P pick, for the S-P coherence test
-            p_pick = active_p_pick.get(station_code)
+            # Anchor: the station's active P pick (or the P just completed)
+            p_pick = active_p_pick.get(station_code) or added_p.get(station_code)
             if p_pick is None:
                 continue
 
@@ -820,23 +952,14 @@ class NllLoc(object):
                 continue
             t_pred = origin.time + d / self.reserve_vs
 
-            # Uniqueness rule: exactly one candidate in the TT window
-            in_window = [
-                ph
-                for ph in candidates
-                if fabs(float(ph.time) - float(t_pred))
-                <= self.reserve_tt_tolerance_s
-            ]
-            if len(in_window) != 1:
-                logger.info(
-                    f"Reserve consolidation: {station_code} skipped "
-                    f"({len(in_window)} candidate(s) in the tolerance window, need exactly 1)."
-                )
+            candidate = _unique_in_window(
+                candidates, t_pred, self.reserve_tt_tolerance_s, station_code, "S"
+            )
+            if candidate is None:
                 continue
-            candidate = in_window[0]
 
             # S-P coherence: observed vs predicted d*(1/vs - 1/vp)
-            ps_diff_pred = d * (1.0 / self.reserve_vs - 1.0 / self.reserve_vp)
+            ps_diff_pred = d * ps_diff_factor
             ps_diff_obs = float(candidate.time) - float(p_pick.time)
             if fabs(ps_diff_obs - ps_diff_pred) > self.reserve_ps_diff_tolerance_s:
                 logger.info(
@@ -845,39 +968,27 @@ class NllLoc(object):
                 )
                 continue
 
-            residual = float(candidate.time) - float(t_pred)
-            pick = candidate.to_pick()
-            pick.comments.append(Comment(text=json.dumps({
-                RESERVE_CONSOLIDATED_KEY: True,
-                "predicted_tt": round(d / self.reserve_vs, 3),
-                "residual_at_accept": round(residual, 3),
+            orphan = id(candidate) in self.reserve_orphan_ids
+            weight = 1.0 if orphan else self.reserve_ps_count_weight
+            _, residual = _accept(
+                candidate, d, t_pred, "S", "orphan" if orphan else "reserve",
                 # read back by inject_spatialite (weighted ps_station_count
                 # and station_score stay coherent with this run's gate)
-                "ps_count_weight": self.reserve_ps_count_weight,
-            })))
-            # Reserve picks belong to no cluster, so feed_picks_probabilities
-            # never annotates them: record the probability here (same format).
-            if candidate.proba is not None:
-                pick.comments.append(Comment(
-                    text='{"probability": {"name": "%s", "value": %.2f}}'
-                    % (candidate.agency or "undefined", candidate.proba)
-                ))
-            event.picks.append(pick)
-            # Single use: remove the accepted candidate from the pool by
-            # identity (Phase __eq__ ignores proba, so list.remove() could
-            # drop a physically distinct near-duplicate instead).
-            reserve_picks[:] = [ph for ph in reserve_picks if ph is not candidate]
+                {"ps_count_weight": weight},
+            )
             n_consolidated += 1
             logger.info(
-                f"Reserve consolidation: {station_code} S pick at {candidate.time} "
+                f"Reserve consolidation: {station_code} "
+                f"{'orphan ' if orphan else ''}S pick at {candidate.time} "
                 f"consolidated (d={d:.1f}km, predicted S-P={ps_diff_pred:.2f}s, "
                 f"TT residual={residual:.3f}s, pool now {len(reserve_picks)})."
             )
 
         if n_consolidated:
             logger.info(
-                f"Reserve consolidation: {n_consolidated} S pick(s) added "
-                f"({len(event.picks)} picks total for pass 2)."
+                f"Reserve consolidation: {n_consolidated} pick(s) added "
+                f"({len(added_p)} P, {n_consolidated - len(added_p)} S; "
+                f"{len(event.picks)} picks total for pass 2)."
             )
         return event
 
@@ -2171,7 +2282,7 @@ class NllLoc(object):
         Returns (ps_with_both, total_stations, ps_ratio, n_reserve_stations).
         """
         station_phases, reserve_s_stations = _station_phase_sets_with_reserve(
-            event, origin.arrivals
+            event, origin.arrivals, self.reserve_ps_count_weight
         )
 
         total_stations = len(station_phases)
@@ -2180,12 +2291,22 @@ class NllLoc(object):
         for station_code, phases in station_phases.items():
             if "P" in phases and "S" in phases:
                 if station_code in reserve_s_stations:
-                    ps_with_both += self.reserve_ps_count_weight
+                    ps_with_both += reserve_s_stations[station_code]
                     n_reserve += 1
                 else:
                     ps_with_both += 1.0
         ps_ratio = ps_with_both / total_stations if total_stations > 0 else 0.0
         return ps_with_both, total_stations, ps_ratio, n_reserve
+
+    def _ps_native_count(self, event, origin) -> int:
+        """Number of P+S stations whose S pick was NOT consolidated."""
+        station_phases, reserve_s_stations = _station_phase_sets_with_reserve(
+            event, origin.arrivals, self.reserve_ps_count_weight
+        )
+        return sum(
+            1 for station_code, phases in station_phases.items()
+            if "P" in phases and "S" in phases and station_code not in reserve_s_stations
+        )
 
     @staticmethod
     def _wilson_high(n_ps: int, n: int, z: float) -> float:
@@ -2265,7 +2386,7 @@ class NllLoc(object):
                         for c in arrival.comments
                     ):
                         arrival.comments.append(Comment(text=json.dumps(info)))
-                n_native = int(round(ps_with_both - n_reserve * self.reserve_ps_count_weight))
+                n_native = self._ps_native_count(e, o)
                 e.comments.append(Comment(text=json.dumps({
                     "reserve_ps": {
                         "native": n_native,
@@ -2279,7 +2400,7 @@ class NllLoc(object):
             station_score = self.get_origin_station_score(e, o)
             ps_str = f"ps={ps_with_both:g}/{ps_total}({ps_ratio:.2f})"
             if n_reserve:
-                ps_str += f"(native={ps_with_both - n_reserve * self.reserve_ps_count_weight:g}, reserve={n_reserve})"
+                ps_str += f"(native={self._ps_native_count(e, o)}, reserve={n_reserve})"
             closest_str = f"closest={closest_km:.1f}km" if closest_km is not None else "closest=N/A"
             cluster_stability_str = ""
             cluster_stability = None

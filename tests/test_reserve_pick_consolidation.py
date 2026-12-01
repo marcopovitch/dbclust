@@ -893,3 +893,140 @@ def test_inject_spatialite_db_recompute_weighted(tmp_path):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# --------------------------------------------------------------------------
+# Orphan picks (include_orphan_picks / complete_p)
+# --------------------------------------------------------------------------
+
+OTHER_COORD = {"latitude": 45.0, "longitude": 5.05, "elevation": 500.0}
+
+
+def make_orphan_phase(station: str, phase: str, time: UTCDateTime, coord=None) -> Phase:
+    net, sta = station.split(".")
+    return Phase(
+        network=net, station=sta, location="", channel="HH", phase=phase,
+        time=time, time_uncertainty=0.1, proba=0.9, info_sta=None,
+        coord=dict(coord or STATION_COORD),
+    )
+
+
+def _anchor_event(locator):
+    """Event with an active P at FR.BBB (OTHER_COORD), arrival distance set."""
+    from dbclust.localization import gps2dist_azimuth
+    from math import sqrt
+
+    epi_m, _, _ = gps2dist_azimuth(ORIGIN_LAT, ORIGIN_LON,
+                                   OTHER_COORD["latitude"], OTHER_COORD["longitude"])
+    d = sqrt((epi_m / 1000.0) ** 2 + (ORIGIN_DEPTH_M / 1000.0) ** 2)
+    p_bbb = make_pick("FR.BBB", "P", T0 + d / locator.reserve_vp)
+    event, origin = make_event_with_origin([(p_bbb, "P", 1.0)])
+    origin.arrivals[0].distance = 10.0 / 111.195  # farthest active arrival: 10 km
+    return event, origin
+
+
+def test_complete_p_then_s_from_orphans():
+    # station FR.AAA has no pick at all: an orphan P completes it, then an
+    # orphan S is anchored on that new P (the 2012-10-05 19:18:45 case).
+    loc = make_locator(reserve_complete_p=True, reserve_p_tt_tolerance_s=0.5)
+    d, t_s, t_p = predicted_times(loc)
+    event, origin = _anchor_event(loc)
+    p_orphan = make_orphan_phase("FR.AAA", "P", t_p + 0.1)
+    s_orphan = make_orphan_phase("FR.AAA", "S", t_s - 0.1)
+    pool = [p_orphan, s_orphan]
+    loc.reserve_orphan_ids = {id(p_orphan), id(s_orphan)}
+
+    event = loc._consolidate_reserve_s_picks(event, origin, pool)
+
+    added = event.picks[1:]
+    assert [p.phase_hint[0].upper() for p in added] == ["P", "S"]
+    info_p, info_s = (_reserve_pick_comment(p) for p in added)
+    assert info_p["source"] == "orphan" and info_p["phase"] == "P"
+    assert info_s["source"] == "orphan" and info_s["ps_count_weight"] == 1.0
+    assert pool == []
+
+
+def test_complete_p_disabled_keeps_orphan_p_unused():
+    loc = make_locator()  # reserve_complete_p=False
+    d, t_s, t_p = predicted_times(loc)
+    event, origin = _anchor_event(loc)
+    p_orphan = make_orphan_phase("FR.AAA", "P", t_p)
+    pool = [p_orphan]
+    loc.reserve_orphan_ids = {id(p_orphan)}
+    event = loc._consolidate_reserve_s_picks(event, origin, pool)
+    assert len(event.picks) == 1
+    assert pool == [p_orphan]
+
+
+def test_complete_p_never_extends_the_network_outward():
+    # FR.FAR is ~39 km away, farther than the farthest active arrival (10 km)
+    loc = make_locator(reserve_complete_p=True)
+    far = {"latitude": 45.35, "longitude": 5.0, "elevation": 0.0}
+    event, origin = _anchor_event(loc)
+    d = loc._hypocentral_distance_km(origin, far)
+    p_orphan = make_orphan_phase("FR.FAR", "P", T0 + d / loc.reserve_vp, coord=far)
+    pool = [p_orphan]
+    loc.reserve_orphan_ids = {id(p_orphan)}
+    event = loc._consolidate_reserve_s_picks(event, origin, pool)
+    assert len(event.picks) == 1
+
+
+def test_complete_p_ignores_non_orphan_p_and_station_with_p():
+    loc = make_locator(reserve_complete_p=True)
+    d, t_s, t_p = predicted_times(loc)
+    # not flagged as orphan -> never used as a P candidate
+    event, origin = _anchor_event(loc)
+    p_unflagged = make_orphan_phase("FR.AAA", "P", t_p)
+    pool = [p_unflagged]
+    event = loc._consolidate_reserve_s_picks(event, origin, pool)
+    assert len(event.picks) == 1
+    # station already holding a P (deactivated): no second P
+    p_old = make_pick("FR.AAA", "P", t_p + 2.0)
+    event, origin = make_event_with_origin([(p_old, "P", 0.0)])
+    p_orphan = make_orphan_phase("FR.AAA", "P", t_p)
+    pool = [p_orphan]
+    loc.reserve_orphan_ids = {id(p_orphan)}
+    event = loc._consolidate_reserve_s_picks(event, origin, pool)
+    assert len(event.picks) == 1
+
+
+def test_orphan_s_counts_fully_in_ps_ratio():
+    loc = make_locator()
+    d, t_s, t_p = predicted_times(loc)
+    p_pick = make_pick("FR.AAA", "P", t_p)
+    event, origin = make_event_with_origin([(p_pick, "P", 1.0)])
+    s_orphan = make_orphan_phase("FR.AAA", "S", t_s)
+    loc.reserve_orphan_ids = {id(s_orphan)}
+    event = loc._consolidate_reserve_s_picks(event, origin, [s_orphan])
+    s_pick = event.picks[-1]
+    origin.arrivals.append(Arrival(pick_id=s_pick.resource_id, phase="S", time_weight=1.0))
+    ps_with_both, total, ratio, n_reserve = loc._compute_ps_ratio(event, origin)
+    assert n_reserve == 1 and ps_with_both == pytest.approx(1.0)
+    assert loc.get_origin_station_score(event, origin) == pytest.approx(2.0)
+
+
+def test_config_complete_p_requires_orphans():
+    with pytest.raises(ValueError, match="include_orphan_picks"):
+        validate_reserve_pick_config(
+            ReservePickConfig(enable=True, S_proba_threshold_low=0.3, complete_p=True),
+            0.5, True,
+        )
+    with pytest.raises(ValueError, match="p_tt_tolerance_s"):
+        validate_reserve_pick_config(
+            ReservePickConfig(enable=True, S_proba_threshold_low=0.3,
+                              include_orphan_picks=True, complete_p=True,
+                              p_tt_tolerance_s=0.0),
+            0.5, True,
+        )
+
+
+def test_orphan_picks_helper_excludes_emitted_and_duplicates():
+    import dbclust.dbclust2pyocto as d2p
+
+    a = make_orphan_phase("FR.AAA", "P", T0 + 1.0)
+    a_copy = make_orphan_phase("FR.AAA", "P", T0 + 1.0)
+    b = make_orphan_phase("FR.BBB", "S", T0 + 2.0)
+    c = make_orphan_phase("FR.CCC", "P", T0 + 3.0)
+    orphans = d2p._orphan_picks([a, a_copy, b, c], clusters=[[b]])
+    assert orphans == [a, c] or orphans == [a_copy, c]
+    assert len(orphans) == 2
