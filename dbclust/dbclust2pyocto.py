@@ -152,9 +152,17 @@ def adjust_associator_tolerance(
     best_result = None
     best_n_clusters = 0
     tried = set()
+    # Highest tolerance at which PyOcto emitted no event at all
+    # (dbclust2pyocto() returned None). A lower tolerance only lets fewer
+    # picks match an event, so it cannot produce one either: the search
+    # skips every tolerance at or below it.
+    no_event_max = None
+
+    def no_event_at(tolerance):
+        return no_event_max is not None and tolerance <= no_event_max
 
     def try_tolerance(tolerance):
-        nonlocal best_result, best_n_clusters
+        nonlocal best_result, best_n_clusters, no_event_max
         tried.add(tolerance)
         logger.info(f"Trying pick_match_tolerance: {tolerance:.2f}")
         associator.pick_match_tolerance = tolerance
@@ -181,6 +189,16 @@ def adjust_associator_tolerance(
                 associate_threads=getattr(cfg.pyocto, "associate_threads", 1),
                 reinject_orphan_picks=getattr(cfg.pyocto, "reinject_orphan_picks", False),
             )
+            if result_myclust is None:
+                # No PyOcto event (and no delegation): not a conflict, and
+                # no lower tolerance can do better.
+                logger.info(
+                    f"No PyOcto event with pick_match_tolerance: {tolerance:.2f}; "
+                    f"lower tolerances are skipped."
+                )
+                if no_event_max is None or tolerance > no_event_max:
+                    no_event_max = tolerance
+                return None
             logger.info(
                 f"Success with pick_match_tolerance: {tolerance:.2f} "
                 f"({result_myclust.n_clusters} clusters, all known event_id conflicts resolved)"
@@ -235,6 +253,8 @@ def adjust_associator_tolerance(
                 # so the binary search can skip a high tolerance that works;
                 # high tolerances are also the cheap attempts.
                 for idx in range(1, len(candidates)):
+                    if no_event_at(candidates[idx]):
+                        break
                     attempts += 1
                     result_myclust = try_tolerance(candidates[idx])
                     if result_myclust is not None:
@@ -246,12 +266,17 @@ def adjust_associator_tolerance(
                 lo, hi = 1, len(candidates) - 1
                 while lo <= hi:
                     mid = (lo + hi) // 2
+                    if no_event_at(candidates[mid]):
+                        hi = mid - 1  # no event here nor lower: only higher can succeed
+                        continue
                     attempts += 1
                     result_myclust = try_tolerance(candidates[mid])
                     if result_myclust is not None:
                         success_idx = mid
                         success_result = result_myclust
                         hi = mid - 1  # look for an even higher tolerance that succeeds
+                    elif no_event_at(candidates[mid]):
+                        hi = mid - 1
                     else:
                         lo = mid + 1  # this tolerance (and higher) fails, go lower
         except pyproj.exceptions.ProjError as e:
@@ -281,7 +306,7 @@ def adjust_associator_tolerance(
         # contributed its partial result to best_result), so re-probing one
         # would only repeat its — most expensive, low-tolerance — attempt.
         for tolerance in candidates[1:]:
-            if tolerance in tried:
+            if tolerance in tried or no_event_at(tolerance):
                 continue
             attempts += 1
             result_myclust = try_tolerance(tolerance)
@@ -296,6 +321,12 @@ def adjust_associator_tolerance(
                 )
                 return result_myclust
 
+        if best_result is None and no_event_at(candidates[0]):
+            logger.info(
+                f"PyOcto found no event (tolerance search stopped after "
+                f"{attempts}/{len(candidates)} attempts)."
+            )
+            return None
         logger.error(f"Exhausted all {len(candidates)} tolerances.")
         if best_result is not None:
             logger.warning(

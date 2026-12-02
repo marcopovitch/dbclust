@@ -205,12 +205,14 @@ def test_tolerance_search_does_not_mutate_shared_associator(monkeypatch):
     assert shared.pick_match_tolerance == 1.5
 
 
-def _tolerance_search_fixture(monkeypatch, fails, search="binary"):
+def _tolerance_search_fixture(monkeypatch, fails, search="binary", no_event=lambda t: False):
     """Run adjust_associator_tolerance with a fake dbclust2pyocto.
 
     ``fails(tolerance)`` decides which attempts raise the agency conflict;
     a failing attempt returns a partial result whose n_clusters is
     10 * tolerance, so the best partial result is the highest failing one.
+    ``no_event(tolerance)`` decides which attempts return None (PyOcto
+    emitted no event).
     """
     from types import SimpleNamespace
 
@@ -235,6 +237,8 @@ def _tolerance_search_fixture(monkeypatch, fails, search="binary"):
         tol = associator.pick_match_tolerance
         calls.append(tol)
         myclust_copy.tolerance = tol
+        if no_event(tol):
+            return None
         if fails(tol):
             myclust_copy.n_clusters = round(10 * tol)
             err = d2p.MultipleEventIDsWithSameAgencyError("conflict")
@@ -290,6 +294,33 @@ def test_tolerance_search_descending_all_failed(monkeypatch):
     )
     assert calls == candidates  # each candidate once, in order
     assert result is not None and result.tolerance == candidates[0]
+
+
+@pytest.mark.parametrize("search", ["binary", "descending"])
+def test_tolerance_search_no_event_stops_without_crash(monkeypatch, search):
+    """dbclust2pyocto() returns None when PyOcto emits no event: the search
+    used to crash on the success log line (AttributeError), killing the
+    whole task (induced seismicity, 2024-05-07). It now stops at once."""
+    result, calls, _ = _tolerance_search_fixture(
+        monkeypatch, lambda t: False, search, no_event=lambda t: True
+    )
+    assert result is None
+    assert calls == [1.5]
+
+
+@pytest.mark.parametrize("search", ["binary", "descending"])
+def test_tolerance_search_no_event_below_a_conflict(monkeypatch, search):
+    """A conflict at the top, no event from 1.0 down: tolerances below the
+    highest no-event one are skipped and the best partial result (1.5) is
+    returned."""
+    result, calls, candidates = _tolerance_search_fixture(
+        monkeypatch, lambda t: t > 1.0, search, no_event=lambda t: t <= 1.0
+    )
+    assert result is not None and result.tolerance == 1.5
+    assert len(calls) == len(set(calls))
+    assert len(calls) < len(candidates)
+    if search == "descending":
+        assert calls == [1.5, 1.0]
 
 
 def test_finalize_sqlite_rerun_of_merged_run(tmp_path):
