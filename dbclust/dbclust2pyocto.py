@@ -228,7 +228,21 @@ def adjust_associator_tolerance(
                 success_idx = 0
                 success_result = result_myclust
 
-            if success_idx is None:
+            if success_idx is None and getattr(cfg.pyocto, "tolerance_search", "binary") == "descending":
+                # Walk down from the highest tolerance and keep the first one
+                # without conflict. Success is not monotonic (2012-10-05
+                # 19:20-19:30 with time_slicing 300: 0.6 fails, 3.0 passes),
+                # so the binary search can skip a high tolerance that works;
+                # high tolerances are also the cheap attempts.
+                for idx in range(1, len(candidates)):
+                    attempts += 1
+                    result_myclust = try_tolerance(candidates[idx])
+                    if result_myclust is not None:
+                        success_idx = idx
+                        success_result = result_myclust
+                        break
+
+            if success_idx is None and getattr(cfg.pyocto, "tolerance_search", "binary") != "descending":
                 lo, hi = 1, len(candidates) - 1
                 while lo <= hi:
                     mid = (lo + hi) // 2
@@ -951,6 +965,8 @@ def dbclust2pyocto(
                 velocity_model=velocity_model,
                 pick_match_tolerance=associator_cfg.pick_match_tolerance,
                 min_interevent_time=0.4,  # default 3
+                time_slicing=associator_cfg.time_slicing,
+                n_threads=associator_cfg.n_threads,
                 n_picks=associator_cfg.n_picks,
                 n_p_picks=associator_cfg.n_p_picks,
                 n_s_picks=associator_cfg.n_s_picks,

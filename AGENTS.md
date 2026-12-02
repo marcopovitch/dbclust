@@ -160,3 +160,38 @@ PHASENET-only event let in a D event (10:36:45, 45.71/4.27) through two
 reserve S picks. Do not remove or loosen the cap without that window.
 The aftershock is absent from half because PyOcto emits no cluster for it
 there (upstream of the reserve).
+
+## PyOcto time slicing and descending tolerance search (2026-12-02)
+
+Why half loses the aftershock: one same-agency conflict rejects a
+tolerance for the whole window, and the conflicts come from cluster_merge
+event-ID merges (SED/INGV ids), not from inside one PyOcto event. In the
+reference, half window #3 ends at 0.30 s, where PyOcto cuts the
+aftershock. A per-cluster tolerance (never triggers: all conflicts are
+cross-cluster) and an agency veto in cluster_merge (degrades the swarm)
+were tried and reverted.
+
+`associator.time_slicing` (default 1200 s) and `associator.n_threads`
+(default None = all cores) are now passed to PyOcto. At 1200 s they are
+inert: DBClust windows are ≤ 850 s, so each cluster is one block on one
+core. Slicing changes PyOcto's output and hence the retained tolerance.
+With `time_slicing: 300`, `n_threads: 4` and the default binary search,
+half became faster and gained the aftershock, but window #3 fell to
+0.20 s: the search assumes success is monotonic, while 0.6 s failed and
+1–4 s succeed. That run made 2 P/S splits and lost a B event.
+
+`pyocto.tolerance_search: descending` (default `binary`) tries each lower
+tolerance in turn and keeps the first one without conflict. With
+S300 + descending:
+
+- pair: identical.
+- half: 33 → 35 events, +19:18:45 C (the aftershock) and +19:10:00 C,
+  nothing lost, no D/E, three upgrades. 002876 is located correctly
+  (witnesses 1/2 vs 0/2). Window #3 ends at 3.0 s. pair + half take
+  3 min vs 31 min.
+- 2014-07-09: 76 → 74, the only losses are two PHASENET-only E events
+  (06:56:23, 3 stations; 11:37:33, 5 stations, P only). The others match
+  1:1 (Jaccard ≥ 0.95), witnesses 37/37, time about the same.
+
+Set `n_threads` explicitly when slicing (PyOcto threads × associate_threads
+× Parsl workers).

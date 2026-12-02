@@ -205,7 +205,7 @@ def test_tolerance_search_does_not_mutate_shared_associator(monkeypatch):
     assert shared.pick_match_tolerance == 1.5
 
 
-def _tolerance_search_fixture(monkeypatch, fails):
+def _tolerance_search_fixture(monkeypatch, fails, search="binary"):
     """Run adjust_associator_tolerance with a fake dbclust2pyocto.
 
     ``fails(tolerance)`` decides which attempts raise the agency conflict;
@@ -224,6 +224,7 @@ def _tolerance_search_fixture(monkeypatch, fails):
             default_model_name="m",
             velocity_model=None,
             delegate_dbclust=False,
+            tolerance_search=search,
         ),
         cluster=SimpleNamespace(min_picks_common=3),
     )
@@ -269,6 +270,26 @@ def test_tolerance_search_fallback_finds_skipped_success(monkeypatch):
 
     assert result is not None and result.tolerance == 1.0
     assert len(calls) == len(set(calls))
+
+
+def test_tolerance_search_descending_keeps_the_highest_success(monkeypatch):
+    """Non-monotonic case (2012-10-05 19:20-19:30, time_slicing 300): the
+    top and a middle tolerance fail, a high one in between passes. The binary
+    search goes below the failing middle and misses it; descending finds it."""
+    fails = lambda t: t in (1.5, 0.8)  # noqa: E731
+    result, _, _ = _tolerance_search_fixture(monkeypatch, fails)
+    assert result.tolerance == 0.7  # binary: 0.8 fails, so it searches below
+    result, calls, candidates = _tolerance_search_fixture(monkeypatch, fails, "descending")
+    assert result.tolerance == 1.0
+    assert calls == [1.5, 1.0]  # stops at the first success
+
+
+def test_tolerance_search_descending_all_failed(monkeypatch):
+    result, calls, candidates = _tolerance_search_fixture(
+        monkeypatch, lambda t: True, "descending"
+    )
+    assert calls == candidates  # each candidate once, in order
+    assert result is not None and result.tolerance == candidates[0]
 
 
 def test_finalize_sqlite_rerun_of_merged_run(tmp_path):

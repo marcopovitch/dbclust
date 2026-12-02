@@ -1298,6 +1298,15 @@ class Associator:
     ps_coherence_pick_err_hard: float = 0.5
     # Absolute S-P pick error (s) for unconfirmed/automatic pairs
     ps_coherence_pick_err_soft: float = 1.0
+    # PyOcto splits a cluster's picks into time blocks of this length (s) and
+    # processes them in parallel (n_threads). PyOcto's default (1200 s) is
+    # longer than any DBClust window (~850 s), so each cluster is one block
+    # and runs on one core whatever n_threads.
+    time_slicing: float = 1200.0
+    # PyOcto threads per associate() call; None = PyOcto default (all cores).
+    # Fix it when time_slicing is shorter than a cluster, to not oversubscribe
+    # the cores (associate_threads, Parsl workers).
+    n_threads: Optional[int] = None
 
 
 @dataclass
@@ -1344,12 +1353,21 @@ class PyoctoConfig:
     # predicting them (_attach_orphan_picks). Off: on 2012-10-05 and
     # 2014-07-09 it gained one real event but added two doubtful ones.
     reinject_orphan_picks: bool = False
+    # Tolerance search after the highest tolerance fails: "binary" (default,
+    # assumes success is monotonic toward low tolerances) or "descending"
+    # (try each lower tolerance in turn, keep the first without conflict).
+    tolerance_search: str = "binary"
 
     def __post_init__(self) -> None:
         if not isinstance(self.associate_threads, int) or self.associate_threads < 1:
             raise ValueError(
                 f"pyocto.associate_threads must be an integer >= 1, "
                 f"got {self.associate_threads!r}"
+            )
+        if self.tolerance_search not in ("binary", "descending"):
+            raise ValueError(
+                f"pyocto.tolerance_search must be 'binary' or 'descending', "
+                f"got {self.tolerance_search!r}"
             )
         if not self.default_model_name:
             self.current_model = None
