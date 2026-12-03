@@ -185,6 +185,7 @@ DBClust provides several command-line tools for different seismic data processin
 | **csv2parquet** | Convert CSV files to Parquet format | `csv2parquet -i input.csv -o output.parquet` |
 | **add-event-types** | Enrich the catalog with per-agency event_type columns and a consensus | `add-event-types -c add_event_types.yml` |
 | **pick_stats_from_config** | Pick statistics (manual/auto counts, stations) from a YAML config | `python Utils/pick_stats_from_config.py -c config.yml` |
+| **nll-station-delays** | Compute NonLinLoc station corrections (LOCDELAY) from dbclust residuals | `nll-station-delays --db dbclust.db --template t.conf --output t-delay.conf` |
 
 ### Utility Scripts
 
@@ -587,6 +588,66 @@ station:
       - ^(FR\..*?\..*?)\.XXZ: \1.SH
       - !extend suggested_renames.yml   # merged inline
 ```
+
+### nll-station-delays - NonLinLoc Station Corrections
+
+Compute static station corrections (`LOCDELAY`) from the residuals of one or
+more dbclust runs, and write them into a copy of an NLL template.
+
+For each station code and phase, the delay is the median time residual of
+the weighted arrivals (`time_weight` > `--min-weight`) of preferred origins.
+Station/phase pairs with fewer than `--min-n` readings get no delay. Use a
+period of good locations, ideally a dense, well-recorded sequence, and the
+velocity model the delays are meant for. The delays depend on the model and
+on the source region: a template with delays is only valid for that zone.
+
+```bash
+# First pass: from a run located WITHOUT delays
+nll-station-delays --db runs/base/db/dbclust.db \
+    --start 2024-05-07 --end 2024-05-08 --earth-model rittershoffen \
+    --template nll_template/nll_rittershoffen_template.conf \
+    --output nll_template/nll_rittershoffen-delay_template.conf \
+    --csv delays.csv
+
+# Further pass: from a run located WITH those delays
+nll-station-delays --db runs/delay/db/dbclust.db \
+    --start 2024-05-07 --end 2024-05-08 --earth-model rittershoffen \
+    --applied-delays nll_template/nll_rittershoffen-delay_template.conf \
+    --template nll_template/nll_rittershoffen_template.conf \
+    --output nll_template/nll_rittershoffen-delay2_template.conf
+```
+
+NLLoc subtracts the delay from the observed time before computing the
+residual. Residuals of a run located with delays are therefore relative to the
+corrected times: always pass the delays that run used with `--applied-delays`.
+The new delay is then the applied delay plus the median residual, and a
+station/phase with too few readings keeps its applied delay. Without
+`--applied-delays`, the residuals are read as uncorrected; the tool warns when
+`--template` already holds `LOCDELAY` lines.
+
+The delays are written at the end of the template between
+`# >>> dbclust station delays ... >>>` and `# <<< dbclust station delays <<<`
+markers, with a header recording the databases, period and filters. Active
+`LOCDELAY` lines already in the template are removed, so regenerating from a
+template with delays replaces them instead of duplicating them. Without
+`--output`, the `LOCDELAY` block is printed. To use the new template, add it
+as a `velocity_profiles` entry in the config.
+
+Options:
+
+| Option | Description |
+|--------|-------------|
+| `--db FILE [FILE ...]` | dbclust SQLite database(s), pooled (required) |
+| `--start`, `--end` | Origin time window, `[start, end)`, ISO, UTC |
+| `--earth-model NAME` | Keep only origins located with this NLL model |
+| `--quality A B C` | Keep only origins of these quality classes (default: all) |
+| `--min-weight W` | Minimum arrival `time_weight` (default 0.01) |
+| `--min-n N` | Minimum readings per station/phase (default 20) |
+| `--applied-delays FILE` | NLL control file with the `LOCDELAY` lines the run was located with |
+| `--template FILE` | NLL template to copy the delays into |
+| `--output FILE` | Output template (requires `--template`, must differ from it) |
+| `--csv FILE` | Per-station/phase table: `n`, `median_residual`, `mad`, `applied_delay`, `delay`, `status` (`computed`, `kept`, `dropped`) |
+| `--comment TEXT` | Extra line in the generated header |
 
 ### detect_operator_duplicates - Operator Duplicate Detection
 
