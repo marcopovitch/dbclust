@@ -674,8 +674,10 @@ def get_clusterize_from_config(cfg: DBClustConfig, phases=None) -> Clusterize:
         Configured Clusterize instance.
     """
     # Type assertions and defaults for potentially None config values
-    average_velocity: int = int(cfg.cluster.average_velocity) if cfg.cluster.average_velocity is not None else 5
-    max_search_dist: int = int(cfg.cluster.max_search_dist) if cfg.cluster.max_search_dist is not None else 100
+    # float, not int: int() silently truncated fractional values (a
+    # max_search_dist of 1.5 s ran as 1 s).
+    average_velocity: float = float(cfg.cluster.average_velocity) if cfg.cluster.average_velocity is not None else 5.0
+    max_search_dist: float = float(cfg.cluster.max_search_dist) if cfg.cluster.max_search_dist is not None else 100.0
     apparent_vp: float = float(cfg.cluster.apparent_vp) if cfg.cluster.apparent_vp is not None else 6.0
     apparent_vs: float = float(cfg.cluster.apparent_vs) if cfg.cluster.apparent_vs is not None else 3.5
     tt_matrix_fname: str = cfg.cluster.pre_computed_tt_matrix_file or ""

@@ -468,6 +468,31 @@ def test_bypass_distance_in_km_not_pseudo_tt(monkeypatch):
     assert captured["reserve_max_station_dist_km"] == pytest.approx(42.0)
 
 
+def test_fractional_search_dist_and_velocity_not_truncated(monkeypatch):
+    # int() used to truncate them: max_search_dist 1.5 s ran as 1 s.
+    from types import SimpleNamespace
+
+    import dbclust.core as core
+
+    class Anything(SimpleNamespace):
+        def __getattr__(self, name):
+            return None
+
+    captured = {}
+    monkeypatch.setattr(core, "Clusterize", lambda **kw: captured.update(kw))
+    cfg = SimpleNamespace(
+        cluster=Anything(average_velocity=4.5, max_search_dist=1.5),
+        pick=Anything(),
+        time=Anything(overlap_window=0),
+        zones=None,
+        reserve_pick=ReservePickConfig(enable=True),
+    )
+    core.get_clusterize_from_config(cfg)
+    assert captured["max_search_dist"] == pytest.approx(1.5)
+    assert captured["average_velocity"] == pytest.approx(4.5)
+    assert captured["reserve_max_station_dist_km"] == pytest.approx(6.75)
+
+
 # --------------------------------------------------------------------------
 # Consolidation uses the post-cleanup origin (active P only)
 # --------------------------------------------------------------------------
