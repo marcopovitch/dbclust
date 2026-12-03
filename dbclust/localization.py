@@ -510,6 +510,8 @@ class NllLoc(object):
         min_station_with_P_and_S_stability_override: float = 0.0,  # bypass P+S check if cluster_stability exceeds this (0 = disabled)
         min_station_with_P_and_S_score_override: float = 0.0,  # bypass P+S check if station_score exceeds this (0 = disabled)
         p_only_max_rms: Optional[float] = 1.0,  # accept events with no P+S station if NLL RMS < this (s) (None = always reject)
+        small_event_max_station_count: int = 4,  # events with at most this many used stations are "small"
+        small_event_max_rms: Optional[float] = None,  # reject small events whose NLL RMS exceeds this (s) (None = disabled)
         min_ps_ratio: Optional[float] = None,  # Minimum S/P pick ratio (None = disabled)
         min_ps_ratio_wilson_z: Optional[float] = None,  # Wilson z for adaptive threshold (None = fixed)
         min_dist_relabel_deg: float = 0.0,  # minimum distance (degrees) to epicenter to allow relabeling
@@ -560,6 +562,8 @@ class NllLoc(object):
         self.min_station_with_P_and_S_stability_override = min_station_with_P_and_S_stability_override
         self.min_station_with_P_and_S_score_override = min_station_with_P_and_S_score_override
         self.p_only_max_rms = p_only_max_rms
+        self.small_event_max_station_count = small_event_max_station_count
+        self.small_event_max_rms = small_event_max_rms
         self.double_pass = double_pass
         self.force_uncertainty = force_uncertainty
         self.P_uncertainty = P_uncertainty
@@ -2708,6 +2712,32 @@ class NllLoc(object):
                     logger.warning(f"Rejected | {summary} | reason: {reason}")
                     _record_rejection(reason)
                     continue
+
+            # Small events (few stations) must also have a low NLL RMS: with
+            # 3-4 stations a combination of noise picks still fits, but with
+            # a larger RMS than a real event. Note: with the EDT methods the
+            # NLL "RMS" is sqrt(origin-time variance), not a residual RMS.
+            if self.small_event_max_rms is not None and (
+                o.quality.used_station_count <= self.small_event_max_station_count
+            ):
+                rms = o.quality.standard_error if o.quality else None
+                if rms is None or rms > self.small_event_max_rms:
+                    if event_ids_in_picks:
+                        logger.warning(
+                            f"Accepted | {summary} | "
+                            f"reason: small event RMS={rms} > {self.small_event_max_rms}s "
+                            f"overridden by known event_id support"
+                        )
+                        accepted_with_warning = True
+                    else:
+                        reason = (
+                            f"small event ({o.quality.used_station_count} stations "
+                            f"<= {self.small_event_max_station_count}) "
+                            f"RMS={rms} > {self.small_event_max_rms}s"
+                        )
+                        logger.warning(f"Rejected | {summary} | reason: {reason}")
+                        _record_rejection(reason)
+                        continue
 
             if not accepted_with_warning:
                 logger.info(f"Accepted | {summary}")

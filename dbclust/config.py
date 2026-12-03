@@ -583,6 +583,13 @@ class ClusterConfig:
     # Post-NLL: accept an event with no P+S station at all if its NLL RMS is
     # below this value (s). null = such events are always rejected.
     p_only_max_rms: Optional[float] = 1.0
+    # Post-NLL: reject an event with at most small_event_max_station_count
+    # used stations if its NLL RMS exceeds small_event_max_rms (s). With 3-4
+    # stations a combination of noise picks still fits, with a larger RMS
+    # than a real event. With the EDT methods the NLL "RMS" is
+    # sqrt(origin-time variance). null = disabled.
+    small_event_max_station_count: int = 4
+    small_event_max_rms: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.pre_computed_tt_matrix_file:

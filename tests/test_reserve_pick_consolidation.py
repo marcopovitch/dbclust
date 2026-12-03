@@ -654,6 +654,34 @@ def test_sentinel_reserve_only_station_is_not_no_ps(caplog):
     assert len(loc.get_catalog_from_results([Catalog(events=[event])])) == 1
 
 
+def test_small_event_max_rms_gate():
+    from obspy import Catalog
+
+    from dbclust.config import ClusterConfig
+
+    def accepted(loc, n_ps, rms):
+        event, origin = build_final_event(loc, native_ps=n_ps, reserve_ps=0)
+        origin.quality.standard_error = rms
+        return len(loc.get_catalog_from_results([Catalog(events=[event])])) == 1
+
+    # disabled by default: config and locator
+    assert ClusterConfig.__dataclass_fields__["small_event_max_rms"].default is None
+    off = gate_locator()
+    assert off.small_event_max_rms is None
+    assert accepted(off, 4, 0.2)
+
+    loc = gate_locator(small_event_max_rms=0.05, small_event_max_station_count=4)
+    assert not accepted(loc, 4, 0.08)  # small event, RMS too large
+    assert accepted(loc, 4, 0.05)  # threshold is inclusive
+    assert accepted(loc, 4, 0.03)
+    assert accepted(loc, 5, 0.08)  # not a small event: gate does not apply
+
+    # missing RMS on a small event is not trusted
+    event, origin = build_final_event(loc, native_ps=3, reserve_ps=0)
+    origin.quality.standard_error = None
+    assert len(loc.get_catalog_from_results([Catalog(events=[event])])) == 0
+
+
 def test_reserve_pick_has_no_event_id():
     import pandas as pd
 
