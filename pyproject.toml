@@ -97,6 +97,7 @@ csv2parquet-sync = "Utils.csv2parquet_sync:main"
 add-event-types = "Utils.add_event_type_columns:main"
 qml2dbclust = "Utils.qml2dbclust:main"
 merge-catalogs = "Utils.merge_catalogs:main"
+nll-station-delays = "Utils.nll_station_delays:main"
 nll-locate = "dbclust.locate:main"
 
 [project.urls]
