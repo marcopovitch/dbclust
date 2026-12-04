@@ -77,6 +77,62 @@ def compute_tt(p1: Phase, p2: Phase, vmean) -> float:
     return tt
 
 
+class _NearClusterTest:
+    """Is a pick within ``max_search_dist`` (pseudo travel time, compute_tt)
+    of the nearest pick of a growing cluster?
+
+    Same decision as ``min(compute_tt(p, c) for c in cluster) <= max_search_dist``
+    without one Python geodesic per cluster pick: a vectorized haversine
+    discards the cluster picks that are clearly too far, and the exact
+    compute_tt (WGS84 geodesic) runs only on the few left. The margin covers
+    the haversine error (about 0.5 % of the distance at most, hence of the pseudo
+    travel time, whose time part is exact).
+    """
+
+    MARGIN = 1.02
+    R_KM = 6371.0
+
+    def __init__(self, cluster, vmean: float, max_search_dist: float):
+        self.vmean = vmean
+        self.max_search_dist = max_search_dist
+        self.picks = []
+        self._lat = []
+        self._lon = []
+        self._t = []
+        self._arrays = None
+        for p in cluster:
+            self.add(p)
+
+    def add(self, p) -> None:
+        self.picks.append(p)
+        self._lat.append(np.radians(p.coord["latitude"]))
+        self._lon.append(np.radians(p.coord["longitude"]))
+        self._t.append(float(p.time))
+        self._arrays = None
+
+    def accepts(self, p) -> bool:
+        if not self.picks:
+            return False
+        if self._arrays is None:
+            self._arrays = (
+                np.array(self._lat), np.array(self._lon), np.array(self._t)
+            )
+        lats, lons, times = self._arrays
+        lat = np.radians(p.coord["latitude"])
+        lon = np.radians(p.coord["longitude"])
+        a = (
+            np.sin((lats - lat) / 2) ** 2
+            + np.cos(lats) * np.cos(lat) * np.sin((lons - lon) / 2) ** 2
+        )
+        dist_km = 2 * self.R_KM * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
+        tt = np.sqrt((times - float(p.time)) ** 2 + (dist_km / self.vmean) ** 2)
+        close = np.flatnonzero(tt <= self.max_search_dist * self.MARGIN)
+        return any(
+            compute_tt(p, self.picks[i], self.vmean) <= self.max_search_dist
+            for i in close
+        )
+
+
 def preloc_pseudo_tt(preloc1, preloc2, vmean) -> Optional[tuple]:
     """Separation of two PyOcto prelocations: (dist_km, dt_s, tt_s).
 
@@ -724,18 +780,17 @@ class Clusterize(object):
                 return False
             return True
 
-        def _tt_to_cluster(p) -> float:
-            c = self.clusters[cluster_idx]
-            if not c:
-                return float("inf")
-            return min(compute_tt(p, cp, self.average_velocity) for cp in c)
+        near = _NearClusterTest(
+            self.clusters[cluster_idx], self.average_velocity, self.max_search_dist
+        )
 
         # Enrich from noise
         remaining_noise = []
         n_from_noise = 0
         for p in list(self.noise):
-            if _is_candidate(p) and _tt_to_cluster(p) <= self.max_search_dist:
+            if _is_candidate(p) and near.accepts(p):
                 self.clusters[cluster_idx].append(p)
+                near.add(p)
                 n_from_noise += 1
             else:
                 remaining_noise.append(p)
@@ -749,15 +804,14 @@ class Clusterize(object):
         for ci, cluster in enumerate(self.clusters):
             if ci == cluster_idx or ci in self._deferred_cluster_indices:
                 continue
-            to_move = [
-                p
-                for p in cluster
-                if _is_candidate(p) and _tt_to_cluster(p) <= self.max_search_dist
-            ]
+            # The cluster grows only after the whole list is built, as before.
+            to_move = [p for p in cluster if _is_candidate(p) and near.accepts(p)]
             if to_move:
                 moved_ids = {id(p) for p in to_move}
                 cluster[:] = [p for p in cluster if id(p) not in moved_ids]
                 self.clusters[cluster_idx].extend(to_move)
+                for p in to_move:
+                    near.add(p)
                 n_from_clusters += len(to_move)
 
         logger.info(
@@ -895,19 +949,42 @@ class Clusterize(object):
         lons = np.radians([p.coord["longitude"] for p in phases])
         times = np.array([float(p.time) for p in phases])
 
-        dlat = lats[:, None] - lats[None, :]
-        dlon = lons[:, None] - lons[None, :]
-        a = (
-            np.sin(dlat / 2) ** 2
-            + np.cos(lats[:, None]) * np.cos(lats[None, :]) * np.sin(dlon / 2) ** 2
-        )
+        # In place, to hold at most three N x N buffers instead of about
+        # eight temporaries. Same operations, in the same order and dtypes, as
+        #   a = sin(dlat/2)**2 + cos(lat_i)*cos(lat_j)*sin(dlon/2)**2
+        #   tt = sqrt(dt**2 + (2*R*arcsin(sqrt(clip(a, 0, 1))) / vmean)**2)
+        # so the matrix is bit-identical. Station coordinates are float32
+        # (phase.py), so the distance part runs in float32 and the result is
+        # float64 only from the addition of dt**2 (float64) on, as before.
+        dd = np.subtract.outer(lons, lons)
+        dd *= 0.5
+        np.sin(dd, out=dd)
+        np.square(dd, out=dd)  # sin(dlon/2)**2
+        cos_lat = np.cos(lats)
+        buf = np.multiply.outer(cos_lat, cos_lat)
+        np.multiply(buf, dd, out=dd)  # cos_i*cos_j*sin(dlon/2)**2
+        np.subtract.outer(lats, lats, out=buf)
+        buf *= 0.5
+        np.sin(buf, out=buf)
+        np.square(buf, out=buf)  # sin(dlat/2)**2
+        np.add(buf, dd, out=dd)  # a
+        del buf
         # Clip: rounding can push a slightly outside [0, 1] for near-antipodal
         # points (same guard as leiden.py).
-        dist_km = 2 * R * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
-
-        dd = dist_km / vmean
-        dt = times[:, None] - times[None, :]
-        tt = np.sqrt(dt**2 + dd**2)
+        np.clip(dd, 0.0, 1.0, out=dd)
+        np.sqrt(dd, out=dd)
+        np.arcsin(dd, out=dd)
+        dd *= 2 * R  # dist_km
+        dd /= vmean  # dd
+        np.square(dd, out=dd)
+        tt = np.subtract.outer(times, times)  # dt, float64
+        np.square(tt, out=tt)
+        if np.result_type(tt, dd) == tt.dtype:
+            np.add(tt, dd, out=tt)
+        else:  # coordinates in a wider type than the times
+            tt = tt + dd
+        del dd
+        np.sqrt(tt, out=tt)
 
         return Clusterize.separate_impossible_ps_pairs(
             tt, phases, vmean, vp=vp, vs=vs, max_search_dist=max_search_dist
@@ -930,18 +1007,27 @@ class Clusterize(object):
             return tt
         sp_max = max_search_dist * vmean * (1.0 / vs - 1.0 / vp)
         times = np.array([float(p.time) for p in phases])
-        stations = np.array([f"{p.network}.{p.station}" for p in phases])
-        is_p = np.array([p.is_p() for p in phases])
-        is_s = np.array([p.is_s() for p in phases])
-        # [i, j]: P pick i and S pick j on the same station, S-P = t_j - t_i
-        p_then_s = (
-            (stations[:, None] == stations[None, :]) & is_p[:, None] & is_s[None, :]
-        )
-        s_minus_p = times[None, :] - times[:, None]
-        impossible = p_then_s & ((s_minus_p <= 0) | (s_minus_p > sp_max))
-        impossible |= impossible.T
-        tt[impossible] = TT_FAR
-        n_impossible = int(np.sum(np.triu(impossible, k=1)))
+        # Station by station rather than N x N masks: only same-station
+        # P-S pairs can be impossible.
+        p_idx, s_idx = {}, {}
+        for i, p in enumerate(phases):
+            if p.is_p():
+                p_idx.setdefault(f"{p.network}.{p.station}", []).append(i)
+            if p.is_s():
+                s_idx.setdefault(f"{p.network}.{p.station}", []).append(i)
+        n_impossible = 0
+        for sta, ps in p_idx.items():
+            ss = s_idx.get(sta)
+            if not ss:
+                continue
+            ps, ss = np.array(ps), np.array(ss)
+            # [i, j]: P pick ps[i] and S pick ss[j], S-P = t_S - t_P
+            s_minus_p = times[ss][None, :] - times[ps][:, None]
+            bad_p, bad_s = np.nonzero((s_minus_p <= 0) | (s_minus_p > sp_max))
+            if len(bad_p):
+                tt[ps[bad_p], ss[bad_s]] = TT_FAR
+                tt[ss[bad_s], ps[bad_p]] = TT_FAR
+                n_impossible += len(bad_p)
         if n_impossible:
             logger.debug(
                 "TT matrix: %d same-station P-S pair(s) with impossible S-P "

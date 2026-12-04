@@ -53,7 +53,8 @@ def _build_edges(
     sigma: float,
     ps_boost_factor: float = 100.0,
     min_edge_weight: float = 0.0,
-    dist_km: np.ndarray = None,
+    # N x N matrix, or a function (rows, cols) -> distances of those pairs
+    dist_km=None,
     vp: float = 6.0,
     vs: float = 3.5,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -84,7 +85,7 @@ def _build_edges(
     # Edges that violate these bounds cannot come from the same event.
     if dist_km is not None:
         abs_dt = np.abs(times[rows] - times[cols])
-        d = dist_km[rows, cols]
+        d = dist_km(rows, cols) if callable(dist_km) else dist_km[rows, cols]
         pp = is_p[rows] & is_p[cols]
         ss = is_s[rows] & is_s[cols]
         # PP: |Δt| ≤ d/vp — SS: |Δt| ≤ d/vs — PS: no bound (geometry too complex)
@@ -398,10 +399,14 @@ def leiden_cluster(
         R = 6371.0
         lats = np.radians([p.coord["latitude"] for p in phases])
         lons = np.radians([p.coord["longitude"] for p in phases])
-        dlat = lats[:, None] - lats[None, :]
-        dlon = lons[:, None] - lons[None, :]
-        a = np.sin(dlat / 2) ** 2 + np.cos(lats[:, None]) * np.cos(lats[None, :]) * np.sin(dlon / 2) ** 2
-        dist_km_matrix = 2 * R * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
+
+        # Only the candidate edges need a distance: computing it per edge
+        # avoids an N x N matrix (same expression, same values).
+        def dist_km_matrix(rows, cols):
+            dlat = lats[rows] - lats[cols]
+            dlon = lons[rows] - lons[cols]
+            a = np.sin(dlat / 2) ** 2 + np.cos(lats[rows]) * np.cos(lats[cols]) * np.sin(dlon / 2) ** 2
+            return 2 * R * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
 
     # --- Build graph ---
     rows, cols, weights, weights_no_boost, ps_same = _build_edges(

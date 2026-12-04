@@ -4,7 +4,7 @@ import os
 import logging
 import pandas as pd
 from contextlib import contextmanager
-from sklearn.cluster import DBSCAN
+import numpy as np
 
 # uses hierarchical name for selective level control
 logger = logging.getLogger("dbclust.preprocessing")
@@ -94,7 +94,8 @@ def deduplicate_picks_by_time(
 ) -> pd.DataFrame:
     """
     Unloads picks that are too close in time to each other.
-    The function uses DBSCAN to cluster the picks by station_id and phase_type (P|S).
+    Picks are grouped by station_id and phase family (P|S) as a 1-D DBSCAN
+    (min_samples=1) would group them, without running DBSCAN.
     For each cluster, it keeps the pick with the highest phase_score.
     If there are multiple picks with the highest score, it returns the pick with the median phase_time,
     giving preference to manually evaluated picks.
@@ -123,68 +124,77 @@ def deduplicate_picks_by_time(
         ]
     )
 
-    df = df.sort_values(by=["station_id", "phase_type", "phase_time"])
-
-    # run separately by phase type
-    for phase in ("P", "S"):
-        logger.debug(f"Working on {phase}.")
-        phase_df = df[df["phase_type"].str.contains(phase)].copy()
-
-        # skip if no picks for this phase
+    # Vectorized equivalent of a 1-D DBSCAN (min_samples=1) per station and
+    # phase family: sorted by (station, time), a new group starts when the
+    # station changes or when the gap to the previous pick exceeds eps.
+    # Chaining consecutive gaps <= eps gives exactly DBSCAN's connected
+    # components. One pick is kept per group, chosen as get_index() does.
+    parts = []
+    for phase, eps in (("P", P_delta_time), ("S", S_delta_time)):
+        phase_df = df[df["phase_type"].str.contains(phase)]
         if phase_df.empty:
             logger.debug(f"No {phase} picks found, skipping.")
             continue
+        selected = _select_one_pick_per_time_group(phase_df, eps)
+        logger.debug(f"{phase}: length before: {len(phase_df)}, after: {len(selected)}")
+        parts.append(selected)
 
-        # create numeric_time for time distance computation
-        min_timestamp = phase_df["phase_time"].min()
-        phase_df["numeric_time"] = (
-            phase_df["phase_time"] - pd.to_datetime(min_timestamp, utc=True)
-        ).dt.total_seconds()
-
-        # dbscan configuration
-        if "P" in phase:
-            max_distance = P_delta_time  # secondes
-        else:
-            max_distance = S_delta_time  # secondes
-
-        min_samples = 1
-        dbscan = DBSCAN(eps=max_distance, min_samples=min_samples, metric="euclidean")
-
-        # loop over station_id
-        for station_id in phase_df["station_id"].drop_duplicates():
-            logger.debug(f"Working on {phase}/{station_id}")
-            # filter by station and sort by phase, as the order is kept by groupby
-            # The order should be Pn, Pg, P.
-            tmp_df = (
-                phase_df.loc[phase_df["station_id"] == station_id]
-                .sort_values(by="phase_type", ascending=False)
-                .copy()
-            )
-            before = len(tmp_df)
-
-            # clusterize by station_id
-            tmp_df["cluster"] = dbscan.fit_predict(tmp_df[["numeric_time"]])
-
-            # keeps only the pick with the higher score
-            # idx_tmp = tmp_df.groupby(["cluster"])["phase_score"].idxmax()
-
-            # keeps the pick with the higher score or the median one
-            # given preference to manually evaluated picks
-            idx = tmp_df.groupby(["cluster"])[
-                ["phase_score", "phase_evaluation", "phase_time"]
-            ].apply(get_index)
-
-            tmp_df = tmp_df.loc[idx]
-            tmp_df = tmp_df.drop(columns=["numeric_time", "cluster"])
-
-            after = len(tmp_df)
-            logger.debug(f"length before: {before}, after: {after}")
-
-            # Concatenate the results
-            if results.empty:
-                results = tmp_df.copy()
-            else:
-                results = pd.concat([results, tmp_df], ignore_index=True)
-
+    if not parts:
+        return results
+    results = pd.concat(parts, ignore_index=True)
     results.sort_values(by=["phase_time", "station_id"], inplace=True)
     return results
+
+
+def _select_one_pick_per_time_group(phase_df: pd.DataFrame, eps: float) -> pd.DataFrame:
+    """Keep one pick per group of picks closer than ``eps`` seconds (chained)
+    on the same station.
+
+    Choice within a group (same rule as get_index()): the pick with the
+    highest phase_score if it is unique; otherwise the median-time pick of
+    the group's manual picks if there are any, else of the whole group.
+    Returned rows are ordered by (station_id, phase_time).
+    """
+    n = len(phase_df)
+    # numeric time relative to the family's earliest pick, as DBSCAN saw it
+    t0 = pd.to_datetime(phase_df["phase_time"].min(), utc=True)
+    t = (phase_df["phase_time"] - t0).dt.total_seconds().to_numpy(dtype=float)
+    sta_codes = pd.factorize(phase_df["station_id"], sort=True)[0]
+    phase_codes = pd.factorize(phase_df["phase_type"], sort=True)[0]
+    # Picks at the same time on one station (e.g. one pick reported by two
+    # agencies or on two channels) are ordered as the former DBSCAN code
+    # ordered them (phase_type descending, then input order reversed), so
+    # the median pick of a tied group is the same one as before.
+    order = np.lexsort((-np.arange(n), -phase_codes, t, sta_codes))
+    t_s = t[order]
+    sta_s = sta_codes[order]
+
+    new_group = np.ones(n, dtype=bool)
+    new_group[1:] = (sta_s[1:] != sta_s[:-1]) | (np.diff(t_s) > eps)
+    group = np.cumsum(new_group) - 1
+    starts = np.flatnonzero(new_group)
+    n_groups = len(starts)
+
+    score = phase_df["phase_score"].to_numpy(dtype=float)[order]
+    # max ignoring NaN, like Series.max(); an all-NaN group has no max pick
+    gmax = np.full(n_groups, -np.inf)
+    np.maximum.at(gmax, group, np.where(np.isnan(score), -np.inf, score))
+    is_max = score == gmax[group]
+    n_max = np.bincount(group, weights=is_max, minlength=n_groups).astype(int)
+
+    if "phase_evaluation" in phase_df.columns:
+        manual = (phase_df["phase_evaluation"].to_numpy() == "manual")[order]
+    else:
+        manual = np.zeros(n, dtype=bool)
+    n_manual = np.bincount(group, weights=manual, minlength=n_groups).astype(int)
+
+    # tie (or no max): median-time pick of the pool (manual picks if any)
+    pool = np.where(n_manual[group] > 0, manual, True)
+    n_pool = np.bincount(group, weights=pool, minlength=n_groups).astype(int)
+    pool_cum = np.cumsum(pool)
+    pool_before_group = np.concatenate(([0], pool_cum))[starts]
+    rank_in_pool = pool_cum - 1 - pool_before_group[group]
+    median_pick = pool & (rank_in_pool == n_pool[group] // 2)
+
+    keep = np.where(n_max[group] == 1, is_max, median_pick)
+    return phase_df.iloc[order[keep]]
