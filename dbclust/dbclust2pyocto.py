@@ -2102,15 +2102,33 @@ def get_events_list(
 
     Returns:
         List[dict]: simple dict with events information
+
+    The prelocation files keep the full SEED id of each pick (assignments'
+    seed_id column, see get_picks_from_cluster), not the NET.STA id PyOcto
+    worked with: make_preloc_origin() rebuilds the pick waveform ids from it
+    and merges picks with coords on it, so coords are listed per SEED id.
     """
+    picks_col_names = ["station", "phase", "time", "residual"]
+    coords_col_names = ["id", "latitude", "longitude", "elevation"]
+    if "seed_id" in assignments.columns:
+        seed_coords = (
+            assignments[["seed_id", "station"]]
+            .drop_duplicates(subset="seed_id")
+            .merge(stations[coords_col_names], left_on="station", right_on="id")
+        )
+        coords = seed_coords[
+            ["seed_id", "latitude", "longitude", "elevation"]
+        ].values.tolist()
+        pick_columns = ["seed_id", "phase", "time", "residual"]
+    else:
+        coords = stations[coords_col_names].values.tolist()
+        pick_columns = picks_col_names
+
     hypocenters = []
     for index, row in events.iterrows():
         event_idx = row["idx"]
         picks = assignments[assignments["event_idx"] == event_idx]
-        picks_col_names = ["station", "phase", "time", "residual"]
-        picks = picks[picks_col_names].values.tolist()
-        coords_col_names = ["id", "latitude", "longitude", "elevation"]
-        coords = stations[coords_col_names].values.tolist()
+        picks = picks[pick_columns].values.tolist()
 
         hypo = {
             "time": row["time"],
@@ -2378,43 +2396,49 @@ def filter_incoherent_ps_pairs(
     return kept, dropped
 
 
+def pyocto_station_id(p: Phase) -> str:
+    """PyOcto station id of a pick: NET.STA, the physical station.
+
+    The channel must not be part of it: Phase._fetch_coordinates() gives a P
+    pick the vertical channel and an S pick a horizontal one, so a
+    NET.STA.LOC.CHA id made the P and S of one station two PyOcto stations
+    and n_p_and_s_picks could never be met. Same notion of station as the
+    rest of DBClust (Phase.identity(), station scores).
+    """
+    return f"{p.network}.{p.station}"
+
+
+def pick_seed_id(p: Phase) -> str:
+    """Full NET.STA.LOC.CHA id of a pick, as written to the prelocation files.
+
+    make_preloc_origin() rebuilds the waveform id from it, and
+    NllLoc._remap_arrivals_to_picks() matches the prelocation picks to the
+    event picks on that SEED string.
+    """
+    return ".".join(map(str, [p.network, p.station, p.location, p.channel]))
+
+
 def get_stations_from_cluster(cluster: List[Phase]) -> pd.DataFrame:
     """
-    Extracts station information from a cluster of Phase objects and returns it as a pandas DataFrame.
+    Station table of a cluster in PyOcto format, one row per physical station.
 
     Args:
         cluster (List[Phase]): A list of Phase objects, each containing station information.
     Returns:
         pd.DataFrame:
             A DataFrame with columns 'id', 'latitude', 'longitude', and 'elevation',
-            where 'id' is a concatenation of network, station, location, and channel.
-
-    Returns a DataFrame containing stations information columns:
+            where 'id' is pyocto_station_id() (NET.STA). When several picks
+            share a station, the coordinates of the first one are kept.
     """
-    station = []
-    latitude = []
-    longitude = []
-    elevation = []
-
-    for p in cluster:
-        # station.append(".".join([p.network, p.station, p.location, p.channel]))
-        station.append(
-            ".".join(map(str, [p.network, p.station, p.location, p.channel]))
-        )
-        latitude.append(p.coord["latitude"])
-        longitude.append(p.coord["longitude"])
-        elevation.append(p.coord["elevation"])
-
     df = pd.DataFrame(
         {
-            "id": station,
-            "latitude": latitude,
-            "longitude": longitude,
-            "elevation": elevation,
+            "id": [pyocto_station_id(p) for p in cluster],
+            "latitude": [p.coord["latitude"] for p in cluster],
+            "longitude": [p.coord["longitude"] for p in cluster],
+            "elevation": [p.coord["elevation"] for p in cluster],
         }
     )
-
-    return df
+    return df.drop_duplicates(subset="id", keep="first").reset_index(drop=True)
 
 
 def get_picks_from_cluster(cluster: List[Phase]) -> pd.DataFrame:
@@ -2426,27 +2450,17 @@ def get_picks_from_cluster(cluster: List[Phase]) -> pd.DataFrame:
 
     Returns:
         pd.DataFrame: A DataFrame with columns:
-            - station: A string combining network, station, location, and channel.
+            - station: pyocto_station_id() (NET.STA), matching the station table.
             - phase: The phase type, converted to uppercase.
             - time: The time associated with the phase.
+            - seed_id: pick_seed_id() (NET.STA.LOC.CHA), ignored by PyOcto and
+              carried to the prelocation files (see get_events_list).
     """
-    station = []
-    phase = []
-    time = []
-    for p in cluster:
-        # station.append(".".join([p.network, p.station, p.location, p.channel]))
-        station.append(
-            ".".join(map(str, [p.network, p.station, p.location, p.channel]))
-        )
-        phase.append(p.phase[0].upper())
-        time.append(p.time)
-
-    df = pd.DataFrame(
+    return pd.DataFrame(
         {
-            "station": station,
-            "phase": phase,
-            "time": time,
+            "station": [pyocto_station_id(p) for p in cluster],
+            "phase": [p.phase[0].upper() for p in cluster],
+            "time": [p.time for p in cluster],
+            "seed_id": [pick_seed_id(p) for p in cluster],
         }
     )
-
-    return df
