@@ -68,6 +68,16 @@ class _SuppressSecondPassWarning(logging.Filter):
 logging.getLogger("pyocto").addFilter(_SuppressSecondPassWarning())
 
 
+# Re-clustering of the picks PyOcto left unassigned in a first-pass cluster
+# (dbclust2pyocto, _postprocess). These values were implicit (get_clusters()
+# defaults and literals); they differ from the configured clustering on
+# purpose, see the comments at the call site.
+RECLUSTER_HDBSCAN_MAX_PICKS = 20  # Leiden config: pools up to this size use HDBSCAN
+RECLUSTER_HDBSCAN_EPSILON_S = 30.0  # HDBSCAN config: cluster_selection_epsilon (s)
+RECLUSTER_HDBSCAN_SELECTION_METHOD = "eom"
+RECLUSTER_HDBSCAN_ALLOW_SINGLE_CLUSTER = True
+
+
 class MultipleEventIDsWithSameAgencyError(Exception):
     """
     Exception raised when multiple event_ids are associated
@@ -687,6 +697,68 @@ def _log_unassigned_fate(fate, below_min_leftovers, all_picks_list,
     )
 
 
+def _recluster_unassigned(myclust, unassigned: List[Phase]) -> Tuple[list, list]:
+    """Re-cluster the picks PyOcto left unassigned in a first-pass cluster.
+
+    Returns (sub-clusters, noise). With a Leiden config, a small pool (up to
+    RECLUSTER_HDBSCAN_MAX_PICKS) is re-clustered with HDBSCAN: its density
+    criterion separates small isolated events better than Leiden on sparse
+    picks; larger pools keep the configured method.
+    """
+    sp_clustering_method = (
+        "hdbscan"
+        if len(unassigned) <= RECLUSTER_HDBSCAN_MAX_PICKS
+        and myclust.clustering_method == "leiden"
+        else myclust.clustering_method
+    )
+    # Same-station impossible P-S pairs are pushed apart (TT_FAR) for the
+    # method actually run on this pool: HDBSCAN yes, Leiden no (PS-boost
+    # instead). This used to follow the configured method, so a small pool
+    # re-clustered with HDBSCAN under a Leiden config could link the P of
+    # one event to the S of another at the same station.
+    separate_ps = sp_clustering_method != "leiden"
+    pseudo_tt = myclust.numpy_compute_tt_matrix_vectorized(
+        unassigned,
+        myclust.average_velocity,
+        vp=myclust.apparent_vp if separate_ps else None,
+        vs=myclust.apparent_vs if separate_ps else None,
+        max_search_dist=myclust.max_search_dist,
+    )
+    sp_epsilon = (
+        myclust.max_search_dist
+        if myclust.clustering_method == "leiden"
+        else RECLUSTER_HDBSCAN_EPSILON_S
+    )
+    sp_clusters, _sp_stab, sp_noise = myclust.get_clusters(
+        unassigned,
+        pseudo_tt,
+        max_search_dist=sp_epsilon,
+        min_cluster_size=myclust.min_cluster_size,
+        average_velocity=myclust.average_velocity,
+        # Deliberately NOT the configured cluster_selection_method /
+        # allow_single_cluster: a residual pool often holds a single small
+        # event, which allow_single_cluster=False (Alceste config) would
+        # send to noise. Same values as before they were made explicit.
+        cluster_selection_method=RECLUSTER_HDBSCAN_SELECTION_METHOD,
+        allow_single_cluster=RECLUSTER_HDBSCAN_ALLOW_SINGLE_CLUSTER,
+        clustering_method=sp_clustering_method,
+        leiden_resolution=myclust.leiden_resolution,
+        leiden_edge_weight_scale=myclust.leiden_edge_weight_scale,
+        leiden_ps_boost_factor=myclust.leiden_ps_boost_factor,
+        leiden_min_edge_weight=myclust.leiden_min_edge_weight,
+        leiden_vp=myclust.leiden_vp,
+        leiden_vs=myclust.leiden_vs,
+        mega_cluster_fallback_leiden=myclust.mega_cluster_fallback_leiden,
+        mega_cluster_threshold=myclust.mega_cluster_threshold,
+        mega_cluster_min_size=myclust.mega_cluster_min_size,
+        mega_cluster_leiden_resolution=myclust.mega_cluster_leiden_resolution,
+        leiden_hdbscan_fallback=myclust.leiden_hdbscan_fallback,
+        leiden_min_stability=myclust.leiden_min_stability,
+        hdbscan_min_samples=getattr(myclust, "hdbscan_min_samples", 1),
+    )
+    return list(sp_clusters), list(sp_noise)
+
+
 def _associate_batch(batch, first_index, prepare, associate, postprocess, n_threads):
     """Process ``batch`` (cluster #first_index onward) with parallel associate().
 
@@ -1128,50 +1200,7 @@ def dbclust2pyocto(
 
         if n_unassigned >= myclust.min_cluster_size and i < n_first_pass_clusters:
             unassigned = [p for j, p in enumerate(cluster) if j not in assigned_cluster_ids]
-            pseudo_tt2 = myclust.numpy_compute_tt_matrix_vectorized(
-                unassigned, myclust.average_velocity,
-                # Same-station impossible P-S pairs pushed apart: enabled for
-                # HDBSCAN, disabled for Leiden (Leiden uses PS-boost instead —
-                # see numpy_compute_tt_matrix_vectorized and clusterize.py).
-                vp=myclust.apparent_vp if myclust.clustering_method != "leiden" else None,
-                vs=myclust.apparent_vs if myclust.clustering_method != "leiden" else None,
-                max_search_dist=myclust.max_search_dist,
-            )
-            sp_epsilon = (
-                myclust.max_search_dist
-                if myclust.clustering_method == "leiden"
-                else 30
-            )
-            # For small residual pools, use HDBSCAN — its density criterion
-            # naturally separates small isolated events better than Leiden
-            # on sparse picks. For larger pools, keep the configured method.
-            sp_clustering_method = (
-                "hdbscan"
-                if n_unassigned <= 20 and myclust.clustering_method == "leiden"
-                else myclust.clustering_method
-            )
-            sp_clusters, _sp_stab, _sp_noise = myclust.get_clusters(
-                unassigned, pseudo_tt2,
-                max_search_dist=sp_epsilon,
-                min_cluster_size=myclust.min_cluster_size,
-                average_velocity=myclust.average_velocity,
-                clustering_method=sp_clustering_method,
-                leiden_resolution=myclust.leiden_resolution,
-                leiden_edge_weight_scale=myclust.leiden_edge_weight_scale,
-                leiden_ps_boost_factor=myclust.leiden_ps_boost_factor,
-                leiden_min_edge_weight=myclust.leiden_min_edge_weight,
-                leiden_vp=myclust.leiden_vp,
-                leiden_vs=myclust.leiden_vs,
-
-
-                mega_cluster_fallback_leiden=myclust.mega_cluster_fallback_leiden,
-                mega_cluster_threshold=myclust.mega_cluster_threshold,
-                mega_cluster_min_size=myclust.mega_cluster_min_size,
-                mega_cluster_leiden_resolution=myclust.mega_cluster_leiden_resolution,
-                leiden_hdbscan_fallback=myclust.leiden_hdbscan_fallback,
-                leiden_min_stability=myclust.leiden_min_stability,
-                hdbscan_min_samples=getattr(myclust, "hdbscan_min_samples", 1),
-            )
+            sp_clusters, _sp_noise = _recluster_unassigned(myclust, unassigned)
             n_sub = sum(len(c) for c in sp_clusters)
             unassigned_fate["reclustered"] += n_sub
             unassigned_fate["recluster_noise_dropped"] += len(_sp_noise)
@@ -1345,14 +1374,17 @@ def _inherit_parent_stability_and_ops(myclust, newclust) -> None:
     for hi, hc in enumerate(myclust.clusters):
         stab = float(hdbscan_stabs[hi]) if hi < len(hdbscan_stabs) else ORPHAN_STABILITY
         for p in hc:
-            pick_key_to_hdbscan[(p.station, p.time.datetime, p.phase)] = (hi, stab)
+            # Canonical identity (network, station, phase family, time): a
+            # (station, time, exact phase) key merged two networks sharing a
+            # station code and missed a pick relabelled within its family.
+            pick_key_to_hdbscan[p.identity()] = (hi, stab)
 
     # Count how many PyOcto clusters each HDBSCAN parent contributed to (for split detection)
     hdbscan_parent_usage: dict = defaultdict(int)
     for pc in newclust.clusters:
         seen_parents: set = set()
         for p in pc:
-            k = (p.station, p.time.datetime, p.phase)
+            k = p.identity()
             if k in pick_key_to_hdbscan:
                 seen_parents.add(pick_key_to_hdbscan[k][0])
         for hi in seen_parents:
@@ -1363,7 +1395,7 @@ def _inherit_parent_stability_and_ops(myclust, newclust) -> None:
     for pc in newclust.clusters:
         parent_info: dict = {}  # hi → stab, deduplicated by parent index
         for p in pc:
-            k = (p.station, p.time.datetime, p.phase)
+            k = p.identity()
             if k in pick_key_to_hdbscan:
                 hi, stab = pick_key_to_hdbscan[k]
                 parent_info[hi] = stab
