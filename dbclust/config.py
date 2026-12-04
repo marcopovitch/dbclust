@@ -1460,13 +1460,32 @@ class SlurmConfig:
     partition: str = "grant"
     account: Optional[str] = None
     nodes_per_block: int = 1
-    cores_per_node: int = 32
+    # Cores requested per node (sbatch --cpus-per-task) and seen by Parsl
+    # (PARSL_CORES). null: no request, Parsl counts the CPUs of the node it
+    # gets (whole node, the provider submits with --exclusive), so mixed node
+    # types (e.g. --constraint="broadwell|skylake") each get their own count.
+    cores_per_node: Optional[int] = 32
     max_workers_per_node: int = 32
+    # Cores Parsl counts per worker: workers per node =
+    # min(max_workers_per_node, floor(cores / cores_per_worker)). Not a CPU
+    # limit (no pinning); < 1 runs more workers than cores, which pays off
+    # when workers mostly wait (pick I/O, NLLoc subprocess).
+    cores_per_worker: float = 1.0
     walltime: str = "72:00:00"
     worker_init: str = "module load python; conda activate dbclust"
     scheduler_options: str = ""
     max_blocks: int = 10
     min_blocks: int = 0
+
+    def __post_init__(self):
+        if self.cores_per_node is not None and self.cores_per_node <= 0:
+            raise ValueError(
+                f"slurm.cores_per_node must be > 0 or null (got {self.cores_per_node})"
+            )
+        if self.cores_per_worker <= 0:
+            raise ValueError(
+                f"slurm.cores_per_worker must be > 0 (got {self.cores_per_worker})"
+            )
 
 
 @dataclass

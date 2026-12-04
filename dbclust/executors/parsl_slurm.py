@@ -5,6 +5,7 @@ for execution on SLURM-managed HPC clusters.
 """
 
 import logging
+import math
 from typing import Any
 
 from parsl.addresses import address_by_hostname
@@ -53,7 +54,8 @@ class ParslSlurmExecutor(ParslHTEExecutor):
             max_blocks=slurm.max_blocks,
             walltime=slurm.walltime,
             worker_init=slurm.worker_init,
-            scheduler_options=slurm.scheduler_options if slurm.scheduler_options else None,
+            # Parsl expects a str ('' by default) and rejects None
+            scheduler_options=slurm.scheduler_options or "",
             launcher=SrunLauncher(),
             cmd_timeout=120,
         )
@@ -86,7 +88,7 @@ class ParslSlurmExecutor(ParslHTEExecutor):
             label="dbclust_slurm",
             address=address_by_hostname(),
             max_workers_per_node=slurm.max_workers_per_node,
-            cores_per_worker=1,
+            cores_per_worker=slurm.cores_per_worker,
             provider=self._get_provider(),
             heartbeat_threshold=600,  # 10 min — detect dead blocks quickly for autoscaling
             heartbeat_period=30,
@@ -110,12 +112,26 @@ class ParslSlurmExecutor(ParslHTEExecutor):
         # Cap blocks to the actual number of remaining tasks
         n_remaining = getattr(self, "_n_remaining_tasks", None)
         workers_per_block = (slurm.nodes_per_block * slurm.max_workers_per_node) or 1
-        if slurm.cores_per_node != slurm.max_workers_per_node:
-            logger.warning(
-                f"cores_per_node ({slurm.cores_per_node}) != "
-                f"max_workers_per_node ({slurm.max_workers_per_node}) — "
-                f"block scaling uses max_workers_per_node"
+        if slurm.cores_per_node is None:
+            logger.info(
+                f"cores_per_node not set: each node runs "
+                f"min({slurm.max_workers_per_node}, floor(node CPUs / "
+                f"{slurm.cores_per_worker})) workers (see 'Manager will spawn' "
+                f"in the worker logs); block scaling uses max_workers_per_node"
             )
+        else:
+            expected = min(
+                slurm.max_workers_per_node,
+                math.floor(slurm.cores_per_node / slurm.cores_per_worker),
+            )
+            if expected != slurm.max_workers_per_node:
+                logger.warning(
+                    f"{expected} workers per node (cores_per_node "
+                    f"{slurm.cores_per_node} / cores_per_worker "
+                    f"{slurm.cores_per_worker}), not max_workers_per_node "
+                    f"({slurm.max_workers_per_node}) — block scaling uses "
+                    f"max_workers_per_node"
+                )
         if n_remaining is not None:
             needed_blocks = max(1, (n_remaining + workers_per_block - 1) // workers_per_block)
             actual_blocks = min(slurm.max_blocks, needed_blocks)
