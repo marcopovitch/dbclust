@@ -636,6 +636,8 @@ class Clusterize(object):
             leiden_hdbscan_fallback=leiden_hdbscan_fallback,
             leiden_min_stability=leiden_min_stability,
             hdbscan_min_samples=hdbscan_min_samples,
+            apparent_vp=self.apparent_vp,
+            apparent_vs=self.apparent_vs,
         )
         self.n_clusters = len(self.clusters)
         self.n_noise = len(self.noise)
@@ -855,6 +857,8 @@ class Clusterize(object):
                 leiden_hdbscan_fallback=self.leiden_hdbscan_fallback,
                 leiden_min_stability=self.leiden_min_stability,
                 hdbscan_min_samples=self.hdbscan_min_samples,
+                apparent_vp=self.apparent_vp,
+                apparent_vs=self.apparent_vs,
             )
             self.clusters_stability = (
                 np.array(stab, dtype=float) if len(stab) > 0
@@ -908,28 +912,46 @@ class Clusterize(object):
         dt = times[:, None] - times[None, :]
         tt = np.sqrt(dt**2 + dd**2)
 
-        if vp is not None and vs is not None and max_search_dist:
-            sp_max = max_search_dist * vmean * (1.0 / vs - 1.0 / vp)
-            stations = np.array([f"{p.network}.{p.station}" for p in phases])
-            is_p = np.array([p.is_p() for p in phases])
-            is_s = np.array([p.is_s() for p in phases])
-            # [i, j]: P pick i and S pick j on the same station, S-P = t_j - t_i
-            p_then_s = (
-                (stations[:, None] == stations[None, :]) & is_p[:, None] & is_s[None, :]
-            )
-            s_minus_p = -dt
-            impossible = p_then_s & ((s_minus_p <= 0) | (s_minus_p > sp_max))
-            impossible |= impossible.T
-            tt[impossible] = TT_FAR
-            n_impossible = int(np.sum(np.triu(impossible, k=1)))
-            if n_impossible:
-                logger.debug(
-                    "TT matrix: %d same-station P-S pair(s) with impossible S-P "
-                    "(> %.1fs or negative) pushed apart.",
-                    n_impossible,
-                    sp_max,
-                )
+        return Clusterize.separate_impossible_ps_pairs(
+            tt, phases, vmean, vp=vp, vs=vs, max_search_dist=max_search_dist
+        )
 
+    @staticmethod
+    def separate_impossible_ps_pairs(
+        tt, phases, vmean, vp=None, vs=None, max_search_dist=None
+    ):
+        """Set to TT_FAR, in place, same-station P-S pairs that cannot belong
+        to one event: S before P, or S-P above the delay of a source at the
+        largest distance considered, max_search_dist * vmean (km).
+
+        ``tt`` rows/columns are aligned with ``phases``. No-op (returns
+        ``tt`` unchanged) unless vp, vs and max_search_dist are all given.
+        Every HDBSCAN run needs it, including the HDBSCAN fallback of a Leiden
+        run, whose matrix is built without it (Leiden uses PS-boost).
+        """
+        if vp is None or vs is None or not max_search_dist:
+            return tt
+        sp_max = max_search_dist * vmean * (1.0 / vs - 1.0 / vp)
+        times = np.array([float(p.time) for p in phases])
+        stations = np.array([f"{p.network}.{p.station}" for p in phases])
+        is_p = np.array([p.is_p() for p in phases])
+        is_s = np.array([p.is_s() for p in phases])
+        # [i, j]: P pick i and S pick j on the same station, S-P = t_j - t_i
+        p_then_s = (
+            (stations[:, None] == stations[None, :]) & is_p[:, None] & is_s[None, :]
+        )
+        s_minus_p = times[None, :] - times[:, None]
+        impossible = p_then_s & ((s_minus_p <= 0) | (s_minus_p > sp_max))
+        impossible |= impossible.T
+        tt[impossible] = TT_FAR
+        n_impossible = int(np.sum(np.triu(impossible, k=1)))
+        if n_impossible:
+            logger.debug(
+                "TT matrix: %d same-station P-S pair(s) with impossible S-P "
+                "(> %.1fs or negative) pushed apart.",
+                n_impossible,
+                sp_max,
+            )
         return tt
 
     @staticmethod
@@ -1124,6 +1146,8 @@ class Clusterize(object):
         leiden_hdbscan_fallback=False,      # run HDBSCAN on Leiden noise + unstable clusters
         leiden_min_stability=0.0,           # clusters below this stability are re-tried with HDBSCAN
         hdbscan_min_samples=1,              # HDBSCAN min_samples (None → HDBSCAN default)
+        apparent_vp=None,                   # Leiden fallback: P-S separation of the HDBSCAN
+        apparent_vs=None,                   # sub-matrix (None = no separation)
     ):
         # pseudo_tt is a square travel-time distance matrix (metric="precomputed")
 
@@ -1169,7 +1193,14 @@ class Clusterize(object):
                             "sent to noise.", len(dropped),
                         )
                     hdbscan_pool = [phases[i] for i in pool_indices]
-                    sub_tt = pseudo_tt[np.ix_(pool_indices, pool_indices)]
+                    sub_tt = pseudo_tt[np.ix_(pool_indices, pool_indices)]  # a copy
+                    # The Leiden matrix has no P-S separation (Leiden uses
+                    # PS-boost); HDBSCAN needs it, as in pure HDBSCAN mode.
+                    sub_tt = Clusterize.separate_impossible_ps_pairs(
+                        sub_tt, hdbscan_pool, average_velocity,
+                        vp=apparent_vp, vs=apparent_vs,
+                        max_search_dist=max_search_dist,
+                    )
                     hdb_clusters, hdb_stab, hdb_noise = Clusterize.get_clusters(
                         hdbscan_pool, sub_tt, max_search_dist, min_cluster_size,
                         cluster_selection_method=cluster_selection_method,

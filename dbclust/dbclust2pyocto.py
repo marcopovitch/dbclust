@@ -755,6 +755,8 @@ def _recluster_unassigned(myclust, unassigned: List[Phase]) -> Tuple[list, list]
         leiden_hdbscan_fallback=myclust.leiden_hdbscan_fallback,
         leiden_min_stability=myclust.leiden_min_stability,
         hdbscan_min_samples=getattr(myclust, "hdbscan_min_samples", 1),
+        apparent_vp=myclust.apparent_vp,
+        apparent_vs=myclust.apparent_vs,
     )
     return list(sp_clusters), list(sp_noise)
 

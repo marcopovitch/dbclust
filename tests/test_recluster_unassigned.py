@@ -32,7 +32,7 @@ class FakePick(SimpleNamespace):
 
 
 def _pick(sta, phase, dt, net="XX", lat=46.0, lon=7.0):
-    return FakePick(network=net, station=sta, phase=phase, time=T0 + dt,
+    return FakePick(network=net, station=sta, phase=phase, time=T0 + dt, event_id=None,
                     coord={"latitude": lat, "longitude": lon, "elevation": 0.0})
 
 
@@ -94,6 +94,50 @@ def test_hdbscan_config_keeps_its_recluster_epsilon():
     assert seen["clustering_method"] == "hdbscan"
     assert seen["max_search_dist"] == d2p.RECLUSTER_HDBSCAN_EPSILON_S
     assert seen["tt"][0, 1] == TT_FAR
+
+
+def test_separation_helper_matches_inline_tt_matrix():
+    pool = _pool(4)
+    with_sep = Clusterize.numpy_compute_tt_matrix_vectorized(
+        pool, 5.0, vp=6.0, vs=3.5, max_search_dist=70
+    )
+    plain = Clusterize.numpy_compute_tt_matrix_vectorized(pool, 5.0)
+    assert np.array_equal(
+        Clusterize.separate_impossible_ps_pairs(plain.copy(), pool, 5.0, 6.0, 3.5, 70),
+        with_sep,
+    )
+    assert with_sep[0, 1] == TT_FAR
+
+
+def test_leiden_hdbscan_fallback_gets_ps_separated_matrix(monkeypatch):
+    """Leiden noise re-run with HDBSCAN: same P-S separation as pure HDBSCAN."""
+    import hdbscan
+    import dbclust.leiden as leiden_mod
+
+    pool = _pool(4)
+    monkeypatch.setattr(leiden_mod, "leiden_cluster", lambda phases, *a, **k: ([], [], list(phases)))
+    seen = {}
+
+    class FakeHDBSCAN:
+        def __init__(self, **kwargs):
+            seen["kwargs"] = kwargs
+
+        def fit(self, tt):
+            seen["tt"] = tt
+            self.labels_ = np.full(len(tt), -1)
+            return self
+
+    monkeypatch.setattr(hdbscan, "HDBSCAN", FakeHDBSCAN)
+    tt = Clusterize.numpy_compute_tt_matrix_vectorized(pool, 5.0)  # Leiden matrix
+    Clusterize.get_clusters(
+        pool, tt, 70, 3, average_velocity=5.0, clustering_method="leiden",
+        leiden_hdbscan_fallback=True, cluster_selection_method="leaf",
+        allow_single_cluster=False, apparent_vp=6.0, apparent_vs=3.5,
+    )
+    assert seen["tt"][0, 1] == TT_FAR
+    assert tt[0, 1] < TT_FAR  # the Leiden matrix itself is left untouched
+    assert seen["kwargs"]["cluster_selection_method"] == "leaf"
+    assert seen["kwargs"]["allow_single_cluster"] is False
 
 
 def _inherit(parents, stabilities, children):
