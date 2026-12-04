@@ -145,7 +145,14 @@ def safe_subprocess_run(args, *, env=None, text=True):
     # NLLoc's recursive octree search can SIGSEGV (stack overflow) on deep
     # searches; give the child a 32 MB stack before spawning.
     _stack_soft, _stack_hard = resource.getrlimit(resource.RLIMIT_STACK)
-    _target = min(32 * 1024 * 1024, _stack_hard)
+    # RLIM_INFINITY is -1 on Linux: min() with it would yield -1 and the
+    # stack would never be raised (typical HPC setup: soft 8 MB, hard
+    # unlimited).
+    _target = (
+        32 * 1024 * 1024
+        if _stack_hard == resource.RLIM_INFINITY
+        else min(32 * 1024 * 1024, _stack_hard)
+    )
     if _stack_soft < _target:
         try:
             resource.setrlimit(resource.RLIMIT_STACK, (_target, _stack_hard))
