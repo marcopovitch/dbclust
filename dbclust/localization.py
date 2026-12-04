@@ -3305,16 +3305,14 @@ class NllLoc(object):
         )
         pass1_active_fraction = (_n_active / _n_arrivals) if _n_arrivals else 1.0
 
-        # Detect time_weight outliers using MAD (Median Absolute Deviation)
-        # Do this BEFORE other filters to ensure outliers are counted correctly
-        mad_outliers = self._detect_mad_outliers(event, orig)
-        cleaned_by_mad = len(mad_outliers)
-        logger.info(f"MAD outliers detected: {cleaned_by_mad} arrivals")
-        arrival_to_delete.extend(mad_outliers)
-        for _a in mad_outliers:
-            _p = get_pick_from_arrival(event, _a)
-            if _p is not None:
-                pick_to_delete.append(_p)
+        # No time_weight MAD filter here (enable_time_weight_outlier_filter):
+        # pass-1 weights come from the generic/preloc model, and pass 2 is
+        # the one meant to judge low-weight arrivals (use_deactivated_arrivals).
+        # The same filter runs where it is reliable: on the pass-0 preloc and
+        # on the pass-2 result, which triggers pass 3. (It used to run here,
+        # but a reset of pick_to_delete kept the outlier picks in the pass-2
+        # NLLOC_OBS file, so it never acted on pass 2; making it effective
+        # lost events on 2014-07-09, measured 2026-12-04.)
 
         # Deduplicate arrivals that point to the same station with the same phase
         # before relabeling. This prevents conflicts when two arrivals (e.g., from
@@ -3462,9 +3460,10 @@ class NllLoc(object):
         #   - bad residual
         #   - duplicated phases (remove the one with highest residual)
         #   - distance > dist_km_cutoff (if defined)
-        pick_to_delete = []
-        # arrival_to_delete already initialized above with MAD outliers — do not reset
         relabel = {}
+        # (arrival, pick, conflicting arrival, relabel_key, comment) of automatic
+        # picks whose target phase is already held on the same station.
+        conflict_removals = []
 
         # for arrival in orig.arrivals:
         for arrival in sorted(orig.arrivals, key=sort_by_phase):
@@ -3684,6 +3683,7 @@ class NllLoc(object):
                 # Check if the new label will not be
                 # in conflict with an already existing one
                 conflict = False
+                conflicting_arrival = None
                 for a in orig.arrivals:
                     if a == arrival:
                         continue
@@ -3702,6 +3702,7 @@ class NllLoc(object):
                                 f"has a conflict with an arrival already set. Noting to do."
                             )
                             conflict = True
+                            conflicting_arrival = a
                             break
 
                 if conflict:
@@ -3713,10 +3714,11 @@ class NllLoc(object):
                         "automatic",
                         None,
                     ] and arrival.phase in ["P", "S"]:
-                        # do not remove picks and arrivals here
-                        # but rather disable them later
-                        # pick_to_delete.append(pick)
-                        # arrival_to_delete.append(arrival)
+                        # Removed after the loop (see conflict_removals),
+                        # before the pass-2 NLLOC_OBS file is written: the
+                        # writer serialises every pick of the event, so a
+                        # pick only "disabled later" (time_weight=0 on the
+                        # pass-2 result) would still take part in pass 2.
                         action = "removed: already set"
                     else:
                         action = "ignored: already set"
@@ -3731,6 +3733,10 @@ class NllLoc(object):
                         force_status=action,
                     )
                     relabel[relabel_key] = comment
+                    if action == "removed: already set":
+                        conflict_removals.append(
+                            (arrival, pick, conflicting_arrival, relabel_key, comment)
+                        )
                     continue
 
                 # Cross-family relabels (P<->S) are a real, legitimate case —
@@ -3774,6 +3780,27 @@ class NllLoc(object):
                 )
                 relabel[relabel_key] = comment
 
+        # Phase conflicts: drop the automatic duplicate only if the arrival
+        # holding the target phase survives the other filters of this loop
+        # (time_weight=0, cutoff, residual, MAD). Otherwise the station would
+        # lose both picks; keep this one as is and downgrade its status so
+        # _apply_relabel_info does not disable it after pass 2.
+        cleaned_by_conflict = 0
+        for arrival, pick, other, relabel_key, comment in conflict_removals:
+            if other is not None and other not in arrival_to_delete:
+                logger.debug(
+                    f"Remove pick {pick.waveform_id.get_seed_string()} {arrival.phase} {pick.time}: "
+                    f"phase already set on this station"
+                )
+                pick_to_delete.append(pick)
+                arrival_to_delete.append(arrival)
+                cleaned_by_conflict += 1
+            else:
+                info = json.loads(comment.text)
+                info["relabel"]["action"] = "ignored: already set (holder removed)"
+                comment.text = json.dumps(info)
+                relabel[relabel_key] = comment
+
         # remove picks and arrivals
         for a in arrival_to_delete:
             if a in orig.arrivals:
@@ -3784,7 +3811,8 @@ class NllLoc(object):
 
         logger.info(
             f"Removed arrivals: nll/weight ({cleaned_by_nll}), residual ({cleaned_by_residual}), "
-            f"cutoff ({cleaned_by_cutoff}), MAD ({cleaned_by_mad}): {len(arrival_to_delete)} total. "
+            f"cutoff ({cleaned_by_cutoff}), "
+            f"phase conflict ({cleaned_by_conflict}): {len(arrival_to_delete)} total. "
             f"Outside zone polygon (kept for pass 2 to judge): {cleaned_by_polygon}"
         )
 

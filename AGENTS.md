@@ -195,3 +195,25 @@ S300 + descending:
 
 Set `n_threads` explicitly when slicing (PyOcto threads × associate_threads
 × Parsl workers).
+
+## time_weight MAD filter and phase conflicts (2026-12-04)
+
+`relocation.enable_time_weight_outlier_filter` (`_detect_mad_outliers`)
+runs at **pass 0** (preloc picks removed, .obs rewritten) and **after
+pass 2** (triggers pass 3). Both are active (2014-07-09: 30 pass-0
+removals, 155 MAD pass-3 relocations): do not set the option to false.
+
+It used to run between passes 1 and 2 too (`cleanup_picks_and_relabel_picks`,
+pick-zone mode), but a `pick_to_delete = []` reset kept the outlier picks
+in the pass-2 .obs, so it never acted. Making it effective contradicts
+`use_deactivated_arrivals: True` (the 0.1 absolute threshold catches every
+null pass-1 weight) and lost events (2014-07-09 76 → 71, close_in_time
+164 → 157). That call was removed; do not re-add a time_weight filter
+between passes 1 and 2.
+
+An automatic P/S pick whose zone label is already held on its station
+("removed: already set") is now removed before the pass-2 .obs is written
+(it was only disabled after pass 2, so it still took part in it), unless
+the holder is itself removed. Measured: 2014-07-09 identical (76/76, 0
+quality change, witnesses 37/37), close_in_time
+3/52 windows (+1 E, 09:35:05 and 19:14:38 B → C).
