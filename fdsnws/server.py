@@ -27,6 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from dbclust.constants import KM_PER_DEGREE
 from dbclust.inject_spatialite import create_safe_connection, load_spatialite
 
 from fdsnws.export_csv import generate_csv_response
@@ -53,8 +54,12 @@ def iso_to_sqlite(dtstr):
     # offset, so "12:00:00+02:00" would otherwise become "12:00:00" in the
     # stored/compared value instead of the correct "10:00:00" UTC.
     if dt.tzinfo is not None:
-        dt = dt.astimezone(timezone.utc)
-    return dt.strftime("%Y-%m-%d %H:%M:%S.%f")
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    # Same text as the stored values (sqlite3's datetime adapter, i.e.
+    # isoformat(" ")): the fraction is omitted when it is zero. A forced
+    # ".000000" made "... 10:00:00" (an event stored at a whole second)
+    # compare lower than starttime "... 10:00:00.000000" and excluded it.
+    return dt.isoformat(sep=" ")
 
 
 def sqlite_to_iso_utc(value):
@@ -460,13 +465,19 @@ def create_app(
                 params.append(eventid)
 
             # Spatial circular search (if lat/lon/maxradius are provided)
+            # minradius/maxradius are great-circle degrees (FDSN). ST_Distance
+            # without its use_ellipsoid flag returns a planar lon/lat distance
+            # in degrees: east-west distances were overestimated by
+            # 1/cos(latitude) (x1.41 at 45 N), an ellipse instead of a circle.
+            # Ellipsoidal distance in metres, compared to degrees * m/degree.
             if latitude is not None and longitude is not None and maxradius is not None:
-                where.append("ST_Distance(geometry, ST_GeomFromText(?, 4326)) <= ?")
+                m_per_degree = KM_PER_DEGREE * 1000.0
+                where.append("ST_Distance(geometry, ST_GeomFromText(?, 4326), 1) <= ?")
                 point_wkt = f"POINT({longitude} {latitude})"
-                params.extend([point_wkt, maxradius])
+                params.extend([point_wkt, maxradius * m_per_degree])
                 if minradius and minradius > 0:
-                    where.append("ST_Distance(geometry, ST_GeomFromText(?, 4326)) >= ?")
-                    params.extend([point_wkt, minradius])
+                    where.append("ST_Distance(geometry, ST_GeomFromText(?, 4326), 1) >= ?")
+                    params.extend([point_wkt, minradius * m_per_degree])
 
             sql = f"SELECT * FROM event_coordinates WHERE {' AND '.join(where)}"
             if orderby == "time-asc":

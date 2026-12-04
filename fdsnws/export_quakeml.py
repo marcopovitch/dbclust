@@ -38,10 +38,12 @@ def generate_quake_response(event_ids, db_path):
                 sql = f"SELECT event_id, data FROM quakeml WHERE event_id IN ({placeholders})"
                 cursor = conn.cursor()
                 cursor.execute(sql, chunk)
-                rows = cursor.fetchall()
-                found_ids = set()
+                # IN (...) returns rows in no particular order: emit them in
+                # the order of event_ids, i.e. the query's orderby.
+                rows_by_id = {event_id: data for event_id, data in cursor.fetchall()}
+                found_ids = set(rows_by_id)
+                rows = [(e, rows_by_id[e]) for e in chunk if e in rows_by_id]
                 for event_id, compressed_data in rows:
-                    found_ids.add(event_id)
                     # Handle compressed_data as before
                     if isinstance(compressed_data, memoryview):
                         compressed_data = compressed_data.tobytes()

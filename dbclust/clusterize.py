@@ -693,9 +693,6 @@ class Clusterize(object):
                 n_extracted += 1
 
         new_cluster: list = list(deferred_phases)
-        self._deferred_cluster_ref = (
-            new_cluster  # exposed for post-localization cleanup
-        )
         cluster_idx = len(self.clusters)
         self._deferred_cluster_indices.add(cluster_idx)
         self.clusters.append(new_cluster)

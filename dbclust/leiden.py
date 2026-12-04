@@ -33,6 +33,8 @@ from collections import defaultdict
 
 import numpy as np
 
+from dbclust.constants import ORPHAN_STABILITY
+
 logger = logging.getLogger(__name__)
 
 
@@ -298,7 +300,11 @@ def _compute_stabilities(
         in_comm = np.isin(rows, members) & np.isin(cols, members)
         max_possible = n_m * (n_m - 1) // 2
         w_internal = float(np.sum(weights_no_boost[in_comm]))
-        stabilities.append(w_internal / max_possible if max_possible > 0 else 1.0)
+        # A one-pick community (min_cluster_size=1) has no pair: unknown
+        # stability, never 1.0 (it would pass the P+S stability override).
+        stabilities.append(
+            w_internal / max_possible if max_possible > 0 else ORPHAN_STABILITY
+        )
     return stabilities
 
 

@@ -379,7 +379,8 @@ def _prepare_reserve_df(
     frequency threshold + station rename.
 
     Frequency threshold: stations dropped as too noisy from the active picks
-    (noisy_station_ids, pre-rename station_id) are dropped here too, on top
+    (noisy_station_ids, renamed station_id: computed after the rename in
+    dbclust(), and df_reserve is renamed above first) are dropped here too, on top
     of the threshold applied to the reserve band itself — a station must
     not be excluded from the active picks yet feed the reserve pool.
 
@@ -783,18 +784,19 @@ def dbclust(
     if df is None:
         df = pd.DataFrame()
 
-    # Time blocks
+    # Time blocks. A configuration error raises instead of returning False:
+    # False means "ran to completion with dropped picks", and executors record
+    # such a task as completed in the checkpoint, so it would never be re-run
+    # although it produced nothing. An exception leaves it uncompleted.
     if job_index is not None:
         # parallel mode is enabled
         parallel_mode = True
 
         if cfg.parallel.time_partitions is None:
-            logger.error("time_partitions not configured for parallel mode.")
-            return False
+            raise ValueError("time_partitions not configured for parallel mode.")
 
         if job_index < 0 or job_index >= len(cfg.parallel.time_partitions):
-            logger.error(f"Invalid job_index {job_index}, out of range.")
-            return False
+            raise ValueError(f"Invalid job_index {job_index}, out of range.")
 
         if job_index == len(cfg.parallel.time_partitions) - 1:
             last_job = True
@@ -806,8 +808,7 @@ def dbclust(
         last_job = True
         job_index = 0
         if cfg.parallel.time_partitions is None:
-            logger.error("time_partitions not configured.")
-            return False
+            raise ValueError("time_partitions not configured.")
 
     start, stop = cfg.parallel.time_partitions[job_index]
 
@@ -1730,19 +1731,9 @@ def dbclust(
                 gc.collect()
                 last_saved_event_count = 0
 
-            # Remove the deferred cluster from previous_myclust after localization so it
-            # is not re-submitted to NLL in subsequent partitions (would cause duplicates).
-            deferred_ref = getattr(myclust, "_deferred_cluster_ref", None)
-            if deferred_ref is not None:
-                try:
-                    previous_myclust.clusters.remove(deferred_ref)
-                    previous_myclust.n_clusters = len(previous_myclust.clusters)
-                    logger.info("[deferred] Removed deferred cluster from previous_myclust after localization.")
-                except ValueError:
-                    pass  # already removed or never promoted
-                myclust._deferred_cluster_ref = None
-
-            # prepare next round
+            # prepare next round. previous_myclust (just localized) is dropped
+            # here; a deferred cluster is either in it (promoted, localized
+            # once) or still in myclust (re-deferred), never in both.
             previous_myclust = myclust
 
         # Save remaining events
