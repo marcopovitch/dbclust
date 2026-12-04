@@ -1050,8 +1050,11 @@ def dbclust2pyocto(
     def _postprocess(i, cluster, job, events, assignments):
         """Store cluster #i's PyOcto events; return its re-clustered sub-clusters."""
         _, picks, stations = job
-        # Store events and update clusters
-        pyocto_preloc.extend(get_events_list(events, assignments, stations, model_name))
+        # Store events and update clusters. event_prelocs is index-aligned
+        # with cleaned_clusters (one entry per PyOcto event, same order);
+        # both are filtered with the same mask below so that pyocto_preloc[i]
+        # stays the prelocation of pyocto_clusters[i].
+        event_prelocs = get_events_list(events, assignments, stations, model_name)
 
         if len(assignments):
             assigned_df_indices = set(assignments["pick_idx"].to_list())
@@ -1089,38 +1092,15 @@ def dbclust2pyocto(
             ps_incoherent_dropped_ids.update(id(p) for p in dropped)
 
         if associator_cfg.min_ps_ratio is not None:
-            filtered_clusters = []
-            for c in cleaned_clusters:
-                station_phases = defaultdict(set)
-                for p in c:
-                    if not p.phase:
-                        continue
-                    station_code = f"{p.network}.{p.station}"
-                    if p.is_p():
-                        station_phases[station_code].add("P")
-                    elif p.is_s():
-                        station_phases[station_code].add("S")
-                total_stations = len(station_phases)
-                stations_with_both = sum(
-                    1
-                    for phases in station_phases.values()
-                    if "P" in phases and "S" in phases
-                )
-                ps_ratio = (
-                    stations_with_both / total_stations if total_stations > 0 else 0.0
-                )
-                if ps_ratio >= associator_cfg.min_ps_ratio:
-                    filtered_clusters.append(c)
-                else:
-                    unassigned_fate["min_ps_ratio_filtered"] += len(c)
-                    logger.info(
-                        f"PyOcto cluster#{i} filtered: ps_ratio"
-                        f" {stations_with_both}/{total_stations} stations with P+S"
-                        f" = {ps_ratio:.2f} < {associator_cfg.min_ps_ratio}"
-                    )
+            filtered_clusters, filtered_prelocs, n_filtered = _filter_by_min_ps_ratio(
+                cleaned_clusters, event_prelocs, associator_cfg.min_ps_ratio, i
+            )
+            unassigned_fate["min_ps_ratio_filtered"] += n_filtered
             pyocto_clusters.extend(filtered_clusters)
+            pyocto_preloc.extend(filtered_prelocs)
         else:
             pyocto_clusters.extend(cleaned_clusters)
+            pyocto_preloc.extend(event_prelocs)
 
         if ps_incoherent_dropped_ids:
             # Picks dropped by the P-S coherence filter go back to the
@@ -2056,6 +2036,54 @@ def aggregate_pick_to_cluster_with_common_event_id(
             logger.info(f"{tag} {n_moved} aggregated pick(s) moved from other cluster(s).")
 
     return clusters
+
+
+def _filter_by_min_ps_ratio(
+    clusters: List[List[Phase]],
+    prelocs: List[dict],
+    min_ps_ratio: float,
+    cluster_num: int = -1,
+) -> Tuple[List[List[Phase]], List[dict], int]:
+    """Keep the PyOcto events whose ratio of P+S stations reaches min_ps_ratio.
+
+    ``clusters`` and ``prelocs`` are index-aligned (one entry per PyOcto
+    event) and are filtered with the same mask, so the returned prelocs stay
+    aligned with the returned clusters.
+
+    Returns:
+        (kept clusters, kept prelocs, number of picks in rejected clusters)
+    """
+    if len(clusters) != len(prelocs):
+        raise ValueError(
+            f"clusters ({len(clusters)}) and prelocs ({len(prelocs)}) are not aligned"
+        )
+    kept_clusters, kept_prelocs, n_filtered = [], [], 0
+    for c, pre in zip(clusters, prelocs):
+        station_phases = defaultdict(set)
+        for p in c:
+            if not p.phase:
+                continue
+            station_code = f"{p.network}.{p.station}"
+            if p.is_p():
+                station_phases[station_code].add("P")
+            elif p.is_s():
+                station_phases[station_code].add("S")
+        total_stations = len(station_phases)
+        stations_with_both = sum(
+            1 for phases in station_phases.values() if "P" in phases and "S" in phases
+        )
+        ps_ratio = stations_with_both / total_stations if total_stations > 0 else 0.0
+        if ps_ratio >= min_ps_ratio:
+            kept_clusters.append(c)
+            kept_prelocs.append(pre)
+        else:
+            n_filtered += len(c)
+            logger.info(
+                f"PyOcto cluster#{cluster_num} filtered: ps_ratio"
+                f" {stations_with_both}/{total_stations} stations with P+S"
+                f" = {ps_ratio:.2f} < {min_ps_ratio}"
+            )
+    return kept_clusters, kept_prelocs, n_filtered
 
 
 def get_events_list(
