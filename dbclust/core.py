@@ -145,6 +145,76 @@ def apply_station_filters(
     return df
 
 
+def prepare_window_picks(
+    df: pd.DataFrame,
+    cfg: DBClustConfig,
+    window_duration_minutes: float,
+    picks_to_remove: Optional[List] = None,
+    tag: str = "",
+) -> "tuple[pd.DataFrame, set]":
+    """Station-level preparation of a picks frame, shared by the window picks
+    and the backward overlap picks so both see the same stations.
+
+    Order: blacklist -> rename -> proximity dedup -> unload of picks already
+    associated with an event -> frequency threshold.
+    - The rename comes before the dedup and the unload: both must see the
+      final station codes (components merged by a rename rule, e.g.
+      ECHE/ECHN/ECHZ -> ECH, are deduplicated together, and picks of an
+      accepted event carry the renamed code).
+    - The frequency threshold comes last: the pick rate of a station is
+      counted on the renamed, deduplicated picks still to be clustered.
+
+    Returns:
+        (prepared frame, station_ids found too noisy, as renamed)
+    """
+    if cfg.station.blacklist:
+        for b in cfg.station.blacklist:
+            df = df[~df["station_id"].str.contains(b, regex=True)]
+
+    if cfg.station.rename is not None and not df.empty:
+        df = rename_waveform_id(df.copy(), cfg.station.rename)
+
+    logger.info(f"{tag} Starting pick preprocessing with {len(df)} phases.")
+    df = deduplicate_picks_by_time(
+        df, cfg.pick.P_proximity_threshold, cfg.pick.S_proximity_threshold
+    )
+    logger.info(f"{tag} End pick preprocessing with {len(df)} phases.")
+
+    if picks_to_remove:
+        n_before = len(df)
+        df = unload_picks_list(df, picks_to_remove)
+        logger.info(f"{tag} unload picks: {n_before} -> {len(df)} picks.")
+
+    noisy = noisy_station_ids_by_frequency(
+        df, cfg.station.frequency_threshold, window_duration_minutes
+    )
+    if noisy:
+        df = df[~df["station_id"].isin(noisy)]
+    return df, noisy
+
+
+def prepare_backward_overlap_picks(
+    df: pd.DataFrame,
+    cfg: DBClustConfig,
+    overlap_duration_minutes: float,
+    window_noisy_station_ids: Optional[set] = None,
+    tag: str = "",
+) -> pd.DataFrame:
+    """Prepare the backward overlap picks like the window picks.
+
+    Same steps, same order as prepare_window_picks() (these picks used to be
+    frequency-filtered on their original station codes, before the rename
+    and the dedup). The frequency threshold is evaluated over the overlap
+    duration, and the stations found too noisy in the window are dropped
+    too, as for the reserve pool: a station must not be excluded from the
+    window yet feed the backward picks.
+    """
+    df, _ = prepare_window_picks(df, cfg, overlap_duration_minutes, tag=tag)
+    if window_noisy_station_ids:
+        df = df[~df["station_id"].isin(window_noisy_station_ids)]
+    return df
+
+
 def unload_picks_list(df1: pd.DataFrame, picks: List) -> pd.DataFrame:
     """Remove picks from DataFrame that are in the picks list.
 
@@ -228,10 +298,13 @@ def get_cross_partition_picks(
     S_proximity_threshold: float = 0.2,
     P_proba_threshold: float = 0.6,
     S_proba_threshold: float = 0.5,
+    deduplicate: bool = True,
 ) -> pd.DataFrame:
     """Fetch all picks from the backward overlap zone [start-overlap, start).
 
-    Returns a deduplicated DataFrame with all picks (catalogued and DL automatic).
+    Returns a DataFrame with all picks (catalogued and DL automatic),
+    deduplicated by time unless deduplicate=False (dbclust() deduplicates
+    them after the station rename, see prepare_window_picks).
     Injected into df_subset before HDBSCAN so that cross-partition events
     (suppressed by the forward overlap rule of the previous job) are
     reconstructed with their full pick set in this job.
@@ -264,6 +337,8 @@ def get_cross_partition_picks(
     else:
         df_all["phase_time"] = df_all["phase_time"].dt.tz_convert("UTC")
 
+    if not deduplicate:
+        return df_all
     return deduplicate_picks_by_time(df_all, P_proximity_threshold, S_proximity_threshold)
 
 
@@ -328,11 +403,14 @@ def get_cross_partition_reserve_picks(
     s_proba_threshold: float,
     P_proximity_threshold: float = 0.1,
     S_proximity_threshold: float = 0.2,
+    deduplicate: bool = True,
 ) -> pd.DataFrame:
     """Fetch reserve-band S picks from the backward overlap zone [start-overlap, start).
 
     Counterpart of get_cross_partition_picks for the reserve pool, so that
     events straddling a partition boundary keep their reserve S candidates.
+    deduplicate=False leaves the time dedup to _prepare_reserve_df(), which
+    runs it after the station rename, like the window's reserve picks.
     """
     backward_start = max(start - overlap_timedelta, global_start)
     if backward_start >= start:
@@ -359,6 +437,8 @@ def get_cross_partition_reserve_picks(
     else:
         df_all["phase_time"] = df_all["phase_time"].dt.tz_convert("UTC")
 
+    if not deduplicate:
+        return df_all
     return deduplicate_picks_by_time(df_all, P_proximity_threshold, S_proximity_threshold)
 
 
@@ -1002,6 +1082,7 @@ def dbclust(
                         cfg.pick.S_proximity_threshold,
                         cfg.pick.P_proba_threshold,
                         cfg.pick.S_proba_threshold,
+                        deduplicate=False,  # after the rename, in prepare_window_picks
                     )
                     logger.info(
                         f"[{job_index}] Captured {len(df_backward_overlap)} backward overlap picks"
@@ -1020,6 +1101,7 @@ def dbclust(
                             cfg.pick.S_proba_threshold,
                             cfg.pick.P_proximity_threshold,
                             cfg.pick.S_proximity_threshold,
+                            deduplicate=False,  # after the rename, in _prepare_reserve_df
                         )
                         logger.info(
                             f"[{job_index}] Captured {len(df_reserve_backward)} "
@@ -1033,54 +1115,28 @@ def dbclust(
                 logger.info(f"[{job_index}] Skipping clustering {len(df_subset)} phases.")
                 continue
 
-            # remove blacklisted stations
-            if cfg.station.blacklist:
-                for b in cfg.station.blacklist:
-                    df_subset = df_subset[
-                        ~df_subset["station_id"].str.contains(b, regex=True)
-                    ]
-
-            # Rename stations BEFORE the proximity dedup and the unload of
-            # already-associated picks: both must see the final station codes.
-            # Otherwise components merged by a rename rule (e.g. ECHE/ECHN/ECHZ
-            # -> ECH) are never deduplicated, and picks of an accepted event
-            # (which carry the renamed code) are never unloaded.
-            if cfg.station.rename is not None and not df_subset.empty:
-                df_subset = rename_waveform_id(df_subset.copy(), cfg.station.rename)
-
-            # remove picks from backward-overlap window that are not part of df_subset's
-            # station filtering (blacklist/frequency/rename), so both windows are
-            # subject to the same station configuration.
-            if df_backward_overlap is not None and not df_backward_overlap.empty:
-                df_backward_overlap = apply_station_filters(
-                    df_backward_overlap.copy(),
-                    cfg.station.blacklist,
-                    cfg.station.frequency_threshold,
-                    # the backward frame spans the overlap, not the window
-                    overlap_timedelta.total_seconds() / 60,
-                    cfg.station.rename,
-                )
-                # get_cross_partition_picks() deduplicated on the original
-                # station codes: do it again on the renamed ones.
-                if cfg.station.rename is not None and not df_backward_overlap.empty:
-                    df_backward_overlap = deduplicate_picks_by_time(
-                        df_backward_overlap,
-                        cfg.pick.P_proximity_threshold,
-                        cfg.pick.S_proximity_threshold,
-                    )
-
-            # starting pick preprocessing to get rid of too close picks
-            logger.info(
-                f"[{job_index}] Starting pick preprocessing with {len(df_subset)} phases."
-            )
-            df_subset = deduplicate_picks_by_time(
+            # Station-level preparation of the window picks (blacklist,
+            # rename, proximity dedup, unload of already-associated picks,
+            # frequency threshold), see prepare_window_picks().
+            # picks_to_remove is kept for the reserve pool, prepared below.
+            reserve_picks_to_remove = list(picks_to_remove)
+            df_subset, noisy_station_ids = prepare_window_picks(
                 df_subset,
-                cfg.pick.P_proximity_threshold,
-                cfg.pick.S_proximity_threshold,
+                cfg,
+                (end - begin).total_seconds() / 60,
+                picks_to_remove=picks_to_remove,
+                tag=f"[{job_index}]",
             )
-            logger.info(
-                f"[{job_index}] End pick preprocessing with {len(df_subset)} phases."
-            )
+            picks_to_remove = []
+
+            if df_backward_overlap is not None and not df_backward_overlap.empty:
+                df_backward_overlap = prepare_backward_overlap_picks(
+                    df_backward_overlap,
+                    cfg,
+                    overlap_timedelta.total_seconds() / 60,
+                    noisy_station_ids,
+                    tag=f"[{job_index}] backward overlap:",
+                )
 
             # Reserve S-band pool (opt-in): read the low-probability S band
             # of this window. The pool is NEVER injected into df_subset or
@@ -1131,38 +1187,7 @@ def dbclust(
                         df_reserve = pd.concat(
                             [df_reserve, df_reserve_backward], ignore_index=True
                         )
-            # picks_to_remove is reset below once applied to df_subset: keep
-            # it for the reserve pool, prepared after the active picks
-            # (it needs their frequency-filtered stations).
-            reserve_picks_to_remove = list(picks_to_remove)
-
-            # Remove picks previously associated with events
             logger.info(f"[{job_index}] Starting clustering with {len(df_subset)} phases.")
-            logger.info(f"Before unload_picks_list() len(df_subset) = {len(df_subset)}")
-            if len(picks_to_remove):
-                logger.info(
-                    f"[{job_index}] before unload picks: pick length is {len(df_subset)}"
-                )
-                df_subset = unload_picks_list(df_subset, picks_to_remove)
-                logger.info(
-                    f"[{job_index}] after unload picks: pick length is {len(df_subset)}"
-                )
-                picks_to_remove = []
-            logger.info(f"After unload_picks_list() len(df_subset) = {len(df_subset)}")
-
-            # remove picks based on station frequency threshold
-            noisy_station_ids = noisy_station_ids_by_frequency(
-                df_subset,
-                cfg.station.frequency_threshold,
-                (end - begin).total_seconds() / 60,
-            )
-            df_subset = apply_station_filters(
-                df_subset,
-                blacklist=None,  # already applied above, before unload_picks_list
-                frequency_threshold=cfg.station.frequency_threshold,
-                window_duration_minutes=(end - begin).total_seconds() / 60,
-                rename=None,  # already applied above, before the dedup
-            )
 
             # Reserve pool: same filters as the active picks (blacklist,
             # dedup, unload, frequency threshold, rename) + event_id
