@@ -147,7 +147,7 @@ def deduplicate_picks_by_time(
 
 
 def _select_one_pick_per_time_group(phase_df: pd.DataFrame, eps: float) -> pd.DataFrame:
-    """Keep one pick per group of picks closer than ``eps`` seconds (chained)
+    """Keep one pick per group of picks at most ``eps`` seconds apart (chained)
     on the same station.
 
     Choice within a group (same rule as get_index()): the pick with the
@@ -156,9 +156,13 @@ def _select_one_pick_per_time_group(phase_df: pd.DataFrame, eps: float) -> pd.Da
     Returned rows are ordered by (station_id, phase_time).
     """
     n = len(phase_df)
-    # numeric time relative to the family's earliest pick, as DBSCAN saw it
+    # Integer nanoseconds: a gap equal to eps (common, LDG picks are rounded
+    # to 0.1 s) is always "within eps", as in DBSCAN's definition. With float
+    # seconds, the former sklearn DBSCAN decided such gaps by rounding noise
+    # (its distance is computed as x^2 - 2xy + y^2), so either way at random.
     t0 = pd.to_datetime(phase_df["phase_time"].min(), utc=True)
-    t = (phase_df["phase_time"] - t0).dt.total_seconds().to_numpy(dtype=float)
+    t = ((phase_df["phase_time"] - t0) // pd.Timedelta(1, "ns")).to_numpy(dtype=np.int64)
+    eps_ns = int(round(eps * 1e9))
     sta_codes = pd.factorize(phase_df["station_id"], sort=True)[0]
     phase_codes = pd.factorize(phase_df["phase_type"], sort=True)[0]
     # Picks at the same time on one station (e.g. one pick reported by two
@@ -170,7 +174,7 @@ def _select_one_pick_per_time_group(phase_df: pd.DataFrame, eps: float) -> pd.Da
     sta_s = sta_codes[order]
 
     new_group = np.ones(n, dtype=bool)
-    new_group[1:] = (sta_s[1:] != sta_s[:-1]) | (np.diff(t_s) > eps)
+    new_group[1:] = (sta_s[1:] != sta_s[:-1]) | (np.diff(t_s) > eps_ns)
     group = np.cumsum(new_group) - 1
     starts = np.flatnonzero(new_group)
     n_groups = len(starts)

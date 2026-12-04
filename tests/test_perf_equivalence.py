@@ -106,6 +106,24 @@ def test_dedup_chains_close_picks():
     assert list(out["phase_score"]) == [0.9, 0.4]
 
 
+@pytest.mark.parametrize("t0", ["07:49:06.7", "07:53:06.123", "07:54:00"])
+def test_dedup_gap_equal_to_eps_is_merged(t0):
+    # LDG picks are rounded to 0.1 s: a gap of exactly eps must be merged
+    # whatever the window origin (the former DBSCAN decided by float noise).
+    # first pick only sets the family's time origin
+    times = [t0, "07:54:21.200", "07:54:21.300", "07:58:00.000"]
+    df = pd.DataFrame({
+        "station_id": ["RD.MFF"] * 4, "channel": ".BHZ", "phase_type": "Pg",
+        "phase_time": [pd.Timestamp(f"2021-07-31 {t}", tz="UTC") for t in times],
+        "phase_score": [0.1, 0.99, 0.95, 0.5], "phase_evaluation": "manual",
+        "phase_method": "X", "event_id": None, "agency": "X",
+    })
+    out = deduplicate_picks_by_time(df, 0.1, 0.2)
+    # 21.2 and 21.3 merged: only the 0.99 pick is kept
+    assert 0.95 not in set(out["phase_score"])
+    assert 0.99 in set(out["phase_score"])
+
+
 def test_dedup_empty():
     df = pd.DataFrame(columns=["station_id", "phase_type", "phase_time", "phase_score"])
     assert deduplicate_picks_by_time(df, 0.1, 0.2).empty
