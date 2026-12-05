@@ -568,6 +568,12 @@ def test_reserve_tag_survives_remap(locator):
     cloned = [p for p in e.picks if _reserve_pick_comment(p) is not None]
     assert len(cloned) == 1
     assert orig_pass2.arrivals[1].pick_id == cloned[0].resource_id
+    # M39: the clone keeps the reserve pick's id, so the pass-3 filters,
+    # which look picks up in event2 by arrival.pick_id, still find it.
+    assert cloned[0].resource_id == reserve_pick.resource_id
+    outlier_pick_ids = {orig_pass2.arrivals[1].pick_id}
+    picks3 = [p for p in event2.picks if p.resource_id not in outlier_pick_ids]
+    assert reserve_pick not in picks3
 
 
 def build_final_event(locator, native_ps: int, reserve_ps: int, p_only: int = 0):

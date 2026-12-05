@@ -165,6 +165,18 @@ reserve S picks. Do not remove or loosen the cap without that window.
 The aftershock is absent from half because PyOcto emits no cluster for it
 there (upstream of the reserve).
 
+`_remap_arrivals_to_picks` clones a reserve pick into the pass-1 event
+**with its own id** (2026-12-05). The clone used to get a new id, so the
+pass-3 time_weight MAD filter never matched its arrival: the reserve pick
+was never judged and was left out of the median/MAD, skewing the
+threshold (log: "checking 7 arrivals" but "n=6"). "Pass 3 reserve
+outliers" now logs the reserve picks removed there (9 on the bench).
+Measured: 2014-07-09 74 → 76 (+2 D, 05:02:10 and 19:24:56, both
+previously rejected because a native pick was removed instead of the
+unseen reserve S), two B events lose an aberrant reserve S, witnesses
+37/37; close_in_time 163/163, one PHASENET-only D → E (04:08:15
+46.81/9.30, reserve P with a +7.75 s residual now removed).
+
 ## PyOcto time slicing and descending tolerance search (2026-12-02)
 
 Why half loses the aftershock: one same-agency conflict rejects a
