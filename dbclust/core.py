@@ -1213,6 +1213,7 @@ def dbclust(
                 cfg.pick.S_uncertainty,
                 cfg.station.info_sta,
                 cfg.station.fallback_df,
+                bbox=cfg.pick.bbox,
             )
 
             # Import reserve S-band picks (coordinates via the same
@@ -1229,6 +1230,7 @@ def dbclust(
                         cfg.pick.S_uncertainty,
                         cfg.station.info_sta,
                         cfg.station.fallback_df,
+                        bbox=cfg.pick.bbox,
                     )
                     logger.info(
                         f"[{job_index}] Reserve pool: "
@@ -1262,6 +1264,7 @@ def dbclust(
                     cfg.pick.S_uncertainty,
                     cfg.station.info_sta,
                     cfg.station.fallback_df,
+                    bbox=cfg.pick.bbox,
                 )
                 myclust = get_clusterize_from_config(cfg, phases=None)
                 myclust.build_clusters_from_backward(backward_phases, forward_phases)

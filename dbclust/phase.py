@@ -9,6 +9,7 @@ from typing import Dict
 from typing import List
 from typing import Literal
 from typing import Optional
+from typing import Set
 from typing import Union
 
 import numpy as np
@@ -723,6 +724,16 @@ P_PHASE_TYPES = ("P", "Pg", "Pn")
 S_PHASE_TYPES = ("S", "Sg", "Sn")
 
 
+def _inside_bbox(coord: Optional[Dict[str, float]], bbox: Dict[str, float]) -> bool:
+    """Same bounds (inclusive) as db.filter_stations_by_bbox."""
+    if not coord or coord.get("latitude") is None or coord.get("longitude") is None:
+        return False
+    return (
+        bbox["min_lat"] <= coord["latitude"] <= bbox["max_lat"]
+        and bbox["min_lon"] <= coord["longitude"] <= bbox["max_lon"]
+    )
+
+
 def import_phases(
     df: Optional[pd.DataFrame] = None,
     P_proba_threshold: float = 0,
@@ -731,6 +742,7 @@ def import_phases(
     S_uncertainty: Optional[float] = 0.2,
     info_sta: Optional[Union[Inventory, str]] = None,
     fallback_df: Optional[pd.DataFrame] = None,
+    bbox: Optional[Dict[str, float]] = None,
 ) -> List[Phase]:
     """
     Import phases from a DataFrame and filter them based on given thresholds.
@@ -743,11 +755,17 @@ def import_phases(
         S_uncertainty (Optional[float], optional): Uncertainty for S phases. Default is 0.2.
         info_sta (Optional[Union[Inventory, str]], optional): Station information. Default is None.
         fallback_df (Optional[pd.DataFrame], optional): Fallback station information DataFrame. Default is None.
+        bbox (Optional[Dict[str, float]], optional): Keep only picks whose
+            station lies inside (min_lat, max_lat, min_lon, max_lon). Applied
+            on the fetched coordinates, so it also covers fetch_method
+            "fdsnws", whose stations are not filtered at config load.
 
     Returns:
         List[Phase]: List of Phase objects created from the DataFrame.
     """
     phases: List[Phase] = []
+    outside_bbox: Set[str] = set()
+    n_outside_bbox = 0
 
     # Validate DataFrame
     if df is None or not isinstance(df, pd.DataFrame) or df.empty:
@@ -837,12 +855,23 @@ def import_phases(
             logger.exception(f"Unexpected error creating Phase object: {e}")
             raise
 
+        if bbox and not _inside_bbox(myphase.coord, bbox):
+            outside_bbox.add(f"{myphase.network}.{myphase.station}")
+            n_outside_bbox += 1
+            continue
+
         # Append phase outside try blocks
         phases.append(myphase)
 
         # Optionally show phase details
         if logger.isEnabledFor(logging.DEBUG):
             myphase.show_all()
+
+    if n_outside_bbox:
+        logger.info(
+            f"bbox: {n_outside_bbox} pick(s) from {len(outside_bbox)} station(s) "
+            f"outside the area removed: {', '.join(sorted(outside_bbox))}"
+        )
 
     # Log cache information if applicable
     if isinstance(info_sta, str):
