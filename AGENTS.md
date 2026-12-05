@@ -79,6 +79,10 @@ docker-compose up -d dbclust
 - The main processing pipeline follows: Data Loading → Pick Preprocessing → Station Processing → Time Window Processing → Clustering → Association (PyOcto, event_id merges) → First Pass Localization → Pick Filtering → Pick Relabeling → Second Pass Location → Third Pass Location (outlier removal) → Output Generation
 - Configuration is managed through YAML files with extensive options for parallel processing
 - The system requires specific patches for NonLinLoc and ObsPy to work correctly with the processing pipeline
+- Load SpatiaLite through `inject_spatialite.load_spatialite`: it keeps one
+  in-memory SpatiaLite connection open for the process. Closing the last
+  SpatiaLite connection makes every later `fork()` segfault (Homebrew
+  mod_spatialite 5.1.0; crashed the test suite after the fdsnws tests).
 
 ## Known tuning decisions (Leiden)
 

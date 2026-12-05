@@ -29,6 +29,7 @@ import os
 import random
 import sqlite3
 import sys
+import threading
 import time
 import warnings
 import xml.etree.ElementTree as ET
@@ -390,6 +391,38 @@ _patch_obspy_event_types()
 # =============================================================================
 
 
+_spatialite_sentinel = None
+_spatialite_sentinel_lock = threading.Lock()
+
+
+def keep_spatialite_loaded(path: str) -> None:
+    """Keep one SpatiaLite connection open for the life of the process.
+
+    When the last connection that loaded mod_spatialite closes, SpatiaLite's
+    global cleanup runs, and every later fork() crashes (SIGSEGV in the parent,
+    or in the child before exec): subprocess pipes, multiprocessing, Linux
+    ProcessPoolExecutor. Seen with Homebrew mod_spatialite 5.1.0 after the
+    per-request fdsnws connections or the injectdb helpers close. A fork while
+    one connection is still open is safe, so a never-closed in-memory
+    connection makes closing the others harmless.
+    """
+    global _spatialite_sentinel
+    if _spatialite_sentinel is not None:
+        return
+    with _spatialite_sentinel_lock:
+        if _spatialite_sentinel is not None:
+            return
+        sentinel = sqlite3.connect(":memory:", check_same_thread=False)
+        try:
+            sentinel.enable_load_extension(True)
+            sentinel.load_extension(path)
+            sentinel.enable_load_extension(False)
+        except (sqlite3.Error, AttributeError):
+            sentinel.close()
+            return
+        _spatialite_sentinel = sentinel
+
+
 def load_spatialite(conn, logger=None):
     """
     Load SpatiaLite with better error handling and bus error prevention.
@@ -438,6 +471,7 @@ def load_spatialite(conn, logger=None):
 
                 # Verify the extension loaded correctly
                 conn.execute("SELECT sqlite_version(), spatialite_version()")
+                keep_spatialite_loaded(path)
 
                 if logger:
                     logger.info(f"SpatiaLite loaded successfully from {path}")
