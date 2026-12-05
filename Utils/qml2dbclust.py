@@ -301,6 +301,7 @@ def main():
             origin,
             evaluation=args.evaluation,
             probability=args.probability,
+            method=args.method,
             agency=args.agency,
             keep_manual_evaluation_only=args.keep_manual_evaluation_only,
             keep_disabled_picks=args.keep_disabled_picks,

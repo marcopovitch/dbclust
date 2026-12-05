@@ -133,7 +133,8 @@ def export_picks_from_database(
             e.event_id,
             o.time as origin_time,
             p.location_code,
-            p.channel_code
+            p.channel_code,
+            p.method_id
         FROM origins o
         JOIN events e ON e.event_id = o.event_id
         JOIN arrivals a ON a.origin_id = o.id
@@ -180,6 +181,7 @@ def export_picks_from_database(
         origin_time = row[9]
         location_code = row[10] or ""
         channel_code = row[11] or ""
+        method_id = row[12]
 
         # Skip if keeping manual only and pick is not manual
         if keep_manual_evaluation_only and eval_mode != "manual":
@@ -206,9 +208,10 @@ def export_picks_from_database(
             "channel": channel,
             "phase_type": phase_type,
             "phase_time": pick_time,
-            "phase_score": pick_probability if pick_probability else probability,
+            # a stored probability of 0.0 is a real value, not a missing one
+            "phase_score": pick_probability if pick_probability is not None else probability,
             "phase_evaluation": eval_mode,
-            "phase_method": None,  # method_id not stored in picks table
+            "phase_method": method_id,
             "event_id": event_id,
         }
 
