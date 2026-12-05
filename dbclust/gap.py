@@ -166,27 +166,19 @@ def get_closest_station_dist_km(event: Event) -> Union[float, None]:
 
 
 def compute_gap(azimuth_list: List[float]) -> Union[float, None]:
-    """Compute gap from azimuth list in degree
+    """Compute gap from azimuth list in degree.
+
+    Same result as compute_azimuthal_gap(), which it calls: None values are
+    ignored and two azimuths are enough (it used to return None below three
+    azimuths and to crash on a None azimuth).
 
     Args:
         azimuth_list (List[float]): azimuth list in degree
 
     Returns:
-        float: the max gap in degree
+        float: the max gap in degree, or None with fewer than 2 azimuths
     """
-
-    if len(azimuth_list) <= 2:
-        logger.warning("Not enough azimuths to compute gap")
-        return None
-
-    az_list_sorted = sorted(azimuth_list)
-    az_list_sorted.append(az_list_sorted[0] + 360)
-    gap_max = 0
-    for i in range(1, len(az_list_sorted)):
-        gap = abs(az_list_sorted[i] - az_list_sorted[i - 1])
-        if gap > gap_max:
-            gap_max = gap
-    return gap_max
+    return compute_azimuthal_gap(azimuth_list)
 
 
 def compute_azimuthal_gap(azimuths: List[float]) -> Union[float, None]:
@@ -203,7 +195,13 @@ def compute_azimuthal_gap(azimuths: List[float]) -> Union[float, None]:
 
 
 def compute_secondary_azimuthal_gap(azimuths: List[float]) -> Union[float, None]:
-    """Calculate the Secondary Azimuthal Gap by removing one station at a time."""
+    """Calculate the Secondary Azimuthal Gap by removing one station at a time.
+
+    Largest azimuthal gap left when any one station is removed (Bondár &
+    McLaughlin 2009, as used by Gallacher et al. 2025). None values are
+    ignored, as in compute_azimuthal_gap().
+    """
+    azimuths = [az for az in azimuths if az is not None]
     if len(azimuths) < 3:
         return None
 
