@@ -273,3 +273,21 @@ def test_fingerprint_follows_result_affecting_settings():
         changed = _base_yaml()
         changed[section][key] = value
         assert config_fingerprint(_cfg_with_yaml(changed)) != ref, (section, key)
+
+
+def test_fingerprint_follows_pick_end_derived_from_data():
+    """pick.end absent from the YAML is derived from the pick files: a
+    different data span must invalidate the checkpoint."""
+    cfg = _cfg_with_yaml(_base_yaml())  # YAML has start, no end
+    ref = config_fingerprint(cfg)
+    cfg.pick.end = "2020-01-03"  # more picks in the same files
+    assert config_fingerprint(cfg) != ref
+
+
+def test_fingerprint_ignores_pick_attr_when_yaml_sets_it():
+    """A start set in the YAML is already hashed: the parsed object's form
+    must not matter."""
+    cfg = _cfg_with_yaml(_base_yaml())
+    ref = config_fingerprint(cfg)
+    cfg.pick.start = "2020-01-01T00:00:00+00:00"
+    assert config_fingerprint(cfg) == ref

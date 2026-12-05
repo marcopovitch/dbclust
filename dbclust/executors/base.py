@@ -67,9 +67,23 @@ def config_fingerprint(cfg: DBClustConfig) -> str:
 
     yaml_data = getattr(cfg, "yaml_data", None)
     if isinstance(yaml_data, dict) and yaml_data:
-        payload = json.dumps(
-            _result_affecting_config(yaml_data), sort_keys=True, default=str
-        )
+        kept = _result_affecting_config(yaml_data)
+        # pick.start/end absent from the YAML are derived from the pick data
+        # (PickConfig.__post_init__) and never written back to yaml_data: hash
+        # the effective values, or picks added outside the old time span
+        # would resume on a checkpoint built for other time partitions.
+        pick_yaml = kept.get("pick")
+        if not isinstance(pick_yaml, dict):
+            pick_yaml = {}
+        pick_cfg = getattr(cfg, "pick", None)
+        derived = {
+            f"effective_{key}": str(getattr(pick_cfg, key, None))
+            for key in ("start", "end")
+            if pick_yaml.get(key) is None
+        }
+        if derived:
+            kept["pick"] = {**pick_yaml, **derived}
+        payload = json.dumps(kept, sort_keys=True, default=str)
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
     key = "|".join([
