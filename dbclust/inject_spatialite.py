@@ -4922,6 +4922,9 @@ def export_quakeml_monthly(
 
     # Determine time range
     db_min, db_max = get_database_time_range(database_path)
+    if (not start_time and db_min is None) or (not end_time and db_max is None):
+        print("No events in database: nothing to export.")
+        return
 
     # Convert start_time to datetime if it's a string
     if start_time:
@@ -4947,7 +4950,9 @@ def export_quakeml_monthly(
         end_dt = pd.to_datetime(max_time_str) + pd.offsets.MonthBegin(1)
         end_dt = end_dt.to_pydatetime()
 
-    # Loop over months
+    # Loop over months. Whole months, like end_dt: a "MS" range starting
+    # mid-month would snap forward and skip the first month.
+    start_dt = pd.Timestamp(start_dt).normalize().replace(day=1)
     months = pd.date_range(start=start_dt, end=end_dt, freq="MS")
     print(f"Exporting months from {start_dt} to {end_dt}")
 
@@ -4970,8 +4975,11 @@ def export_quakeml_monthly(
         export_sqlite_to_quakeml(
             database_path,
             export_path,
-            start_time=month_start.isoformat(),
-            end_time=month_end.isoformat(),
+            # Same format as the stored origin times ('YYYY-MM-DD HH:MM:SS'):
+            # these bounds are compared as strings, and a 'T' separator
+            # sorts after ' ', moving the 1st of each month to the month before.
+            start_time=month_start.strftime("%Y-%m-%d %H:%M:%S"),
+            end_time=month_end.strftime("%Y-%m-%d %H:%M:%S"),
         )
 
 
@@ -5670,6 +5678,7 @@ def main():
             args.add_localization_quality,
             args.add_agency_names,
             args.gt5,
+            args.gallacher_gt5,
             args.compute_prob_median,
             args.compute_station_scores,
             args.compute_ps_ratio,
