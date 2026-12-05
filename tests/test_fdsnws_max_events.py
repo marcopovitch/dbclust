@@ -45,7 +45,13 @@ def _query(db_path, max_events, **params):
         resp = route.endpoint(request=None, **kwargs)
     except HTTPException as e:
         return e.status_code, {"detail": e.detail}
-    return resp.status_code, json.loads(resp.body)
+    return resp.status_code, json.loads(resp.body) if resp.body else None
+
+
+@pytest.mark.parametrize("nodata, status", [(204, 204), (404, 404), (500, 400)])
+def test_query_events_nodata(db_path, nodata, status):
+    code, _ = _query(db_path, None, starttime="2020-01-01", nodata=nodata)
+    assert code == status
 
 
 @pytest.mark.parametrize(

@@ -23,6 +23,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.responses import JSONResponse
 from fastapi.responses import RedirectResponse
+from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -406,7 +407,10 @@ def create_app(
         includeallmagnitudes: Optional[bool] = Query(False),
         includearrivals: Optional[bool] = Query(False),
         includepicks: Optional[bool] = Query(False),
+        nodata: int = Query(204),
     ):
+        if nodata not in (204, 404):
+            raise HTTPException(status_code=400, detail="nodata must be 204 or 404")
         if debug:
             # force level    to debug
             logging.getLogger().setLevel(logging.DEBUG)
@@ -521,6 +525,13 @@ def create_app(
                         f"limit<={cap} and offset."
                     ),
                 )
+            # FDSNWS: no matching event -> 204 (default) or 404, as asked by
+            # nodata. The html table stays a page (browser use).
+            if not results and format.lower() != "html":
+                if nodata == 404:
+                    raise HTTPException(status_code=404, detail="No events found")
+                return Response(status_code=204)
+
             # get rid of geometry column; machine-readable formats get
             # ISO-8601 UTC times ("Z"), like /api/picks (the html template
             # keeps the stored value it already parses).
