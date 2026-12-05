@@ -184,10 +184,11 @@ def get_best_polygon_for_point(
             dist = 1 - dist / (distance_between_longest_edges / 2)
 
             # Get the sigma value for the polygon (default to 1 if not found)
-            sigma = (
-                get_value_from_key_in_list_of_dict(zone_polygon["name"], sigma_list)
-                or 1
-            )
+            # Only a missing value defaults silently: "or 1" also swallowed
+            # an explicit 0, which then skipped the warning below.
+            sigma = get_value_from_key_in_list_of_dict(zone_polygon["name"], sigma_list)
+            if sigma is None:
+                sigma = 1
             if sigma <= 0:
                 logger.warning(
                     f"Sigma value for polygon {zone_polygon['name']} must be positive. Defaulting to 1."
