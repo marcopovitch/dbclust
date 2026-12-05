@@ -39,6 +39,27 @@ For ultimate performance, use DucDB to repartition the parquet files:
 """
 
 
+logger = logging.getLogger("phasenet2dbclust")
+
+
+def _parse_phase_time(df: dd.DataFrame, source: str) -> dd.DataFrame:
+    """Parse phase_time as naive UTC and drop unreadable times with a warning.
+
+    Times with an offset ("+02:00") are converted to UTC, as the DuckDB
+    converters (csv2parquet, csv2parquet_sync) do; tz_localize(None) alone
+    kept the local wall time. errors="coerce" turned unreadable times into
+    NaT, which every time query then skipped without notice.
+    """
+    df["phase_time"] = dd.to_datetime(
+        df["phase_time"], errors="coerce", utc=True, format="ISO8601"
+    ).dt.tz_localize(None)
+    n_bad = int(df["phase_time"].isna().sum().compute())
+    if n_bad:
+        logger.warning(f"{source}: {n_bad} pick(s) with an unreadable phase_time dropped")
+        df = df.dropna(subset=["phase_time"])
+    return df
+
+
 def convert_to_utc_datetime(series):
     return series.apply(lambda x: UTCDateTime(x))
 
@@ -101,8 +122,8 @@ def read_and_modify(file: str) -> dd.DataFrame:
     df["agency"] = "RENASS"
     df["channel"] = ""
 
-    # Convert the time column to UTCDateTime objects
-    df["phase_time"] = dd.to_datetime(df["phase_time"], errors="coerce")
+    # Convert the time column to naive UTC datetimes
+    df = _parse_phase_time(df, file)
 
     # limits to 10^-4 seconds same as NLL
     # (needed by dbclust to unload some picks)
@@ -191,9 +212,7 @@ def export_phasenet_to_parquet(
     # Convert 'phase_time' to datetime and remove timezone
     # limits to 10^-4 seconds same as NLL
     # (needed by dbclust to unload some picks)
-    df["phase_time"] = dd.to_datetime(df["phase_time"], errors="coerce").dt.tz_localize(
-        None
-    )
+    # (phase_time already parsed as naive UTC by read_and_modify)
     df["phase_time"] = df["phase_time"].dt.round("0.0001s")
 
     # Ensure 'phase_time' / 'idxtime' is the index
@@ -253,9 +272,7 @@ def export_dbclust_to_parquet(
     # Convert 'phase_time' to datetime and remove timezone
     # limits to 10^-4 seconds same as NLL
     # (needed by dbclust to unload some picks)
-    df["phase_time"] = dd.to_datetime(df["phase_time"], errors="coerce").dt.tz_localize(
-        None
-    )
+    df = _parse_phase_time(df, inputfile)
     df["phase_time"] = df["phase_time"].dt.round("0.0001s")
 
     df = df.sort_values(by='phase_time').compute()
