@@ -786,8 +786,24 @@ def import_phases(
 
         # Append channel only if at least one non-empty value exists
         if (channel.str.strip() != "").any():
+            # The positional split below needs station_id = NET.STA and
+            # channel = LOC.CHA (LOC may be empty: ".SHZ"). Any other shape
+            # (e.g. channel "HHZ") would put the channel code in the location
+            # field; such rows are dropped, not silently mislabelled.
+            station_id = df["station_id"].astype(str)
+            n_sta_parts = station_id.str.count(r"\.") + 1
+            n_chan_parts = channel.str.count(r"\.") + 1
+            bad = (n_sta_parts != 2) | ((channel != "") & (n_chan_parts != 2))
+            if bad.any():
+                example = df.loc[bad].iloc[0]
+                logger.warning(
+                    f"{int(bad.sum())} pick(s) dropped: station_id must be "
+                    f"NET.STA and channel LOC.CHA (e.g. station_id="
+                    f"'{example['station_id']}', channel='{channel[bad].iloc[0]}')"
+                )
+                df, channel, station_id = df.loc[~bad], channel[~bad], station_id[~bad]
             df = df.copy()
-            df["station_id"] = df["station_id"].astype(str) + "." + channel
+            df["station_id"] = station_id.where(channel == "", station_id + "." + channel)
 
     # Filter by phase score thresholds
     # Same phase families as the SQL pick queries in core.py
