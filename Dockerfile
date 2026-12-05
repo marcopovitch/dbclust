@@ -45,10 +45,14 @@ ENV PATH="/opt/nll/bin:${PATH}"
 # Set workdir
 WORKDIR /app
 
-# Copy dependency files first 
+# Copy the project: `pip install .` builds the packages listed in
+# pyproject.toml ([tool.setuptools] packages), so they must be present.
 COPY pyproject.toml uv.lock* ./
+COPY dbclust/ ./dbclust/
+COPY Utils/ ./Utils/
+COPY fdsnws/ ./fdsnws/
 
-# Install project dependencies.
+# Install the project and its dependencies.
 # pyrocko doesn't declare pkg_resources as a build dependency; this is handled
 # via [tool.uv.extra-build-dependencies] in pyproject.toml.
 RUN /bin/uv pip install --system .
@@ -60,9 +64,6 @@ COPY patch/obspy/obspy.io.nlloc.core.py.patch /tmp/obspy.patch
 RUN patch --batch --forward \
     $(find /usr/local/lib -path '*/obspy/io/nlloc/core.py' -print -quit) < /tmp/obspy.patch && \
     rm /tmp/obspy.patch
-
-# Copy application code last 
-COPY dbclust/ ./dbclust/
 
 # Ensure dbclust module is in Python path for Parsl HTE workers
 ENV PYTHONPATH="/app"
