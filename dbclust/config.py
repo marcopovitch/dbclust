@@ -1741,10 +1741,13 @@ class DBClustConfig:
                         yaml.safe_dump(self.yaml_data, f)
                     os.replace(tmp_config_path, self.resolved_config_path)
             except OSError as e:
-                logger.warning(
+                # No fallback to self.filename: HTE workers would then rebuild
+                # the config without the CLI overrides and process other time
+                # partitions than the driver dispatched. An unwritable run
+                # directory would also fail later (task profiles, QuakeML).
+                raise RuntimeError(
                     f"Could not write resolved config to {run_dir}: {e}"
-                )
-                self.resolved_config_path = self.filename
+                ) from e
 
             # Apply geographic filtering on stations if bbox is defined
             if self.pick.bbox:
