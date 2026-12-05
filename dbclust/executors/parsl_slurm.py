@@ -36,6 +36,19 @@ class ParslSlurmExecutor(ParslHTEExecutor):
     def _submit_all_upfront(self) -> bool:
         return True
 
+    def _target_blocks(self, n_tasks) -> int:
+        """Blocks needed for n_tasks unfinished tasks, capped by max_blocks.
+
+        Used at start-up and by the autoscale thread, so a dead block is
+        only replaced while the remaining work still needs it.
+        """
+        slurm = self.cfg.slurm
+        if n_tasks is None:
+            return slurm.max_blocks
+        workers_per_block = (slurm.nodes_per_block * slurm.max_workers_per_node) or 1
+        needed_blocks = max(1, math.ceil(n_tasks / workers_per_block))
+        return min(slurm.max_blocks, needed_blocks)
+
     def _get_provider(self):
         """Get the SLURM provider for HTE.
 
@@ -132,11 +145,7 @@ class ParslSlurmExecutor(ParslHTEExecutor):
                     f"({slurm.max_workers_per_node}) — block scaling uses "
                     f"max_workers_per_node"
                 )
-        if n_remaining is not None:
-            needed_blocks = max(1, (n_remaining + workers_per_block - 1) // workers_per_block)
-            actual_blocks = min(slurm.max_blocks, needed_blocks)
-        else:
-            actual_blocks = slurm.max_blocks
+        actual_blocks = self._target_blocks(n_remaining)
         if actual_blocks < slurm.max_blocks:
             logger.info(
                 f"Capping Slurm blocks to {actual_blocks} (only {n_remaining} tasks remaining, "

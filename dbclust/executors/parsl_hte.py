@@ -110,11 +110,16 @@ class ParslHTEExecutor(ExecutorBase):
         """
         return False
 
-    def _autoscale_thread(self, executor, stop_event, lock) -> None:
+    def _target_blocks(self, n_tasks) -> int:
+        """Blocks the autoscale thread keeps alive (Slurm overrides this)."""
+        return self.cfg.slurm.max_blocks
+
+    def _autoscale_thread(self, executor, stop_event, lock, futures=None) -> None:
         """Background thread: submit replacement blocks for dead ones.
 
         Runs every 5 minutes, counts active SLURM blocks via squeue, and calls
-        scale_out_facade() to fill the deficit up to max_blocks.
+        scale_out_facade() to fill the deficit up to the blocks still needed
+        by the unfinished futures (never above max_blocks).
         Only used for SLURM executor (_submit_all_upfront=True).
         """
         while not stop_event.wait(timeout=300):
@@ -129,7 +134,12 @@ class ParslHTEExecutor(ExecutorBase):
                     1 for line in result.stdout.strip().split('\n')
                     if 'parsl.dbclust_slurm' in line
                 )
-                target = self.cfg.slurm.max_blocks
+                n_pending = (
+                    sum(1 for f in futures if not f.done()) if futures else None
+                )
+                if n_pending == 0:
+                    continue
+                target = self._target_blocks(n_pending)
                 deficit = target - n_active
                 if deficit > 0:
                     logger.info(
@@ -501,16 +511,17 @@ class ParslHTEExecutor(ExecutorBase):
                     _stop_autoscale = threading.Event()
                     import parsl as _parsl
                     _slurm_executor = _parsl.dfk().executors.get("dbclust_slurm")
+                    # Filled below; the thread reads it to size its target.
+                    futures = []
                     _autoscale_t = threading.Thread(
                         target=self._autoscale_thread,
-                        args=(_slurm_executor, _stop_autoscale, _autoscale_lock),
+                        args=(_slurm_executor, _stop_autoscale, _autoscale_lock, futures),
                         daemon=True,
                         name="dbclust-autoscale",
                     )
                     _autoscale_t.start()
 
                     logger.info(f"Submitting all {total_tasks} tasks to Parsl...")
-                    futures = []
                     for idx, _ in indexed_partitions:
                         f = self.submit_task(idx)
                         futures.append(f)
