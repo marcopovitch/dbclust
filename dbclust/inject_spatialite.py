@@ -1898,76 +1898,90 @@ def export_sqlite_to_quakeml(
         start_time (str, optional): Start time for filtering events. Defaults to None.
         end_time (str, optional): End time for filtering events. Defaults to None.
     """
-    # Connect to the SQLite database
+    # Write to a temp file renamed at the end: an export interrupted by an
+    # error never leaves a truncated QuakeML (no closing tags) behind.
+    tmp_file = f"{output_file}.{os.getpid()}.tmp"
+    n_skipped = 0
     conn = create_safe_connection(db_path, logger=logger)
-    spatialite_loaded = load_spatialite(conn, logger)
-    if not spatialite_loaded:
-        raise Exception("Failed to load SpatiaLite")
+    try:
+        spatialite_loaded = load_spatialite(conn, logger)
+        if not spatialite_loaded:
+            raise Exception("Failed to load SpatiaLite")
 
-    cursor = conn.cursor()
+        cursor = conn.cursor()
 
-    # Open the output file for writing
-    with open(output_file, "wb") as f:
-        # Write the XML declaration and root element for QuakeML
-        f.write(b'<?xml version="1.0" encoding="utf-8"?>\n')
-        f.write(
-            b'<q:quakeml xmlns="http://quakeml.org/xmlns/bed/1.2" xmlns:q="http://quakeml.org/xmlns/quakeml/1.2">\n'
+        with open(tmp_file, "wb") as f:
+            # Write the XML declaration and root element for QuakeML
+            f.write(b'<?xml version="1.0" encoding="utf-8"?>\n')
+            f.write(
+                b'<q:quakeml xmlns="http://quakeml.org/xmlns/bed/1.2" xmlns:q="http://quakeml.org/xmlns/quakeml/1.2">\n'
+            )
+            f.write(b"  <eventParameters>\n")
+
+            # Define the namespace used in the QuakeML XML
+            namespaces = {
+                "": "http://quakeml.org/xmlns/bed/1.2",  # Default namespace for "quakeml"
+            }
+
+            # Iterate over the rows of QuakeML data in the database
+            if event_ids:
+                # Iterate through event IDs and query the database for each one
+                for event_id in event_ids:
+                    query = "SELECT data FROM quakeml WHERE event_id = ?;"
+                    cursor.execute(query, (event_id,))
+                    rows = cursor.fetchall()
+                    if not rows:
+                        print(f"No data found for event_id: {event_id}")
+                    for row in rows:
+                        n_skipped += not process_quakeml_row(row, f, namespaces)
+            else:
+                # If no event_ids are provided, process all data in the table
+                # count the number of events
+                count_query = (
+                    """
+                    SELECT COUNT(*) FROM event_coordinates as e WHERE e.time >= ? AND e.time < ?;
+                    """
+                    if start_time and end_time
+                    else "SELECT COUNT(*) FROM quakeml;"
+                )
+                cursor.execute(
+                    count_query, (start_time, end_time) if start_time and end_time else ()
+                )
+                row = cursor.fetchone()
+                count = row[0] if row else 0
+                logger.info(f"Processing {count} events from {start_time} to {end_time}")
+
+                query = (
+                    """
+                    SELECT q.data FROM quakeml q JOIN event_coordinates e ON q.event_id = e.event_id
+                    WHERE e.time >= ? AND e.time < ?;
+                    """
+                    if start_time and end_time
+                    else "SELECT q.data FROM quakeml q;"
+                )
+
+                for row in cursor.execute(
+                    query, (start_time, end_time) if start_time and end_time else ()
+                ):
+                    n_skipped += not process_quakeml_row(row, f, namespaces)
+
+            # Close the eventParameters tag and the root tag
+            f.write(b"  </eventParameters>\n")
+            f.write(b"</q:quakeml>\n")
+
+        os.replace(tmp_file, output_file)
+    except BaseException:
+        if os.path.exists(tmp_file):
+            os.remove(tmp_file)
+        raise
+    finally:
+        conn.close()
+
+    if n_skipped:
+        logger.error(
+            f"{n_skipped} QuakeML blob(s) skipped (corrupted or malformed), "
+            f"see the errors above"
         )
-        f.write(b"  <eventParameters>\n")
-
-        # Define the namespace used in the QuakeML XML
-        namespaces = {
-            "": "http://quakeml.org/xmlns/bed/1.2",  # Default namespace for "quakeml"
-        }
-
-        # Iterate over the rows of QuakeML data in the database
-        if event_ids:
-            # Iterate through event IDs and query the database for each one
-            for event_id in event_ids:
-                query = "SELECT data FROM quakeml WHERE event_id = ?;"
-                cursor.execute(query, (event_id,))
-                rows = cursor.fetchall()
-                if not rows:
-                    print(f"No data found for event_id: {event_id}")
-                for row in rows:
-                    process_quakeml_row(row, f, namespaces)
-        else:
-            # If no event_ids are provided, process all data in the table
-            # count the number of events
-            count_query = (
-                """
-                SELECT COUNT(*) FROM event_coordinates as e WHERE e.time >= ? AND e.time < ?;
-                """
-                if start_time and end_time
-                else "SELECT COUNT(*) FROM quakeml;"
-            )
-            cursor.execute(
-                count_query, (start_time, end_time) if start_time and end_time else ()
-            )
-            row = cursor.fetchone()
-            count = row[0] if row else 0
-            logger.info(f"Processing {count} events from {start_time} to {end_time}")
-
-            query = (
-                """
-                SELECT q.data FROM quakeml q JOIN event_coordinates e ON q.event_id = e.event_id
-                WHERE e.time >= ? AND e.time < ?;
-                """
-                if start_time and end_time
-                else "SELECT q.data FROM quakeml q;"
-            )
-
-            for row in cursor.execute(
-                query, (start_time, end_time) if start_time and end_time else ()
-            ):
-                process_quakeml_row(row, f, namespaces)
-
-        # Close the eventParameters tag and the root tag
-        f.write(b"  </eventParameters>\n")
-        f.write(b"</q:quakeml>\n")
-
-    # Close the database connection
-    conn.close()
     logger.info(f"Concatenated QuakeML written to {output_file}")
 
 
@@ -1979,17 +1993,19 @@ def process_quakeml_row(row, output_file, namespaces):
         row (tuple): Row containing compressed QuakeML data.
         output_file (file): Open file object to write the events.
         namespaces (dict): XML namespaces to handle in the QuakeML data.
+
+    Returns:
+        bool: False if the blob could not be decompressed or parsed (skipped).
     """
     # Each row contains a compressed QuakeML
     compressed_quakeml_data = row[0]
     if compressed_quakeml_data is None:
-        return
-
-    # Decompress the QuakeML data
-    quakeml_data = zlib.decompress(compressed_quakeml_data).decode("utf-8")
+        return True
 
     try:
-        # Parse the decompressed QuakeML data
+        # Decompress and parse the QuakeML data. A corrupted blob is skipped
+        # like a malformed XML: it must not abort the whole export.
+        quakeml_data = zlib.decompress(compressed_quakeml_data).decode("utf-8")
         root = ET.fromstring(quakeml_data)
 
         # Find all <event> elements and process them
@@ -2002,8 +2018,13 @@ def process_quakeml_row(row, output_file, namespaces):
             # Write the event directly to the output file
             output_file.write(ET.tostring(event, encoding="utf-8"))
 
+    except (zlib.error, UnicodeDecodeError) as e:
+        logger.error(f"Corrupted QuakeML blob skipped: {e}")
+        return False
     except ET.ParseError as e:
         logger.error(f"Error parsing QuakeML: {e}")
+        return False
+    return True
 
 
 # =============================================================================
