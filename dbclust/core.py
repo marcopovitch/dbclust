@@ -1110,7 +1110,8 @@ def dbclust(
                         )
 
             else:
-                df_subset = df[(df["phase_time"] >= begin) & (df["phase_time"] < end)]
+                # Both bounds included, as the DuckDB path (BETWEEN)
+                df_subset = df[(df["phase_time"] >= begin) & (df["phase_time"] <= end)]
 
             if df_subset.empty and previous_myclust.phases_count() == 0 and not deferred_phases_next_round:
                 logger.info(f"[{job_index}] Skipping clustering {len(df_subset)} phases.")
@@ -1167,7 +1168,7 @@ def dbclust(
                     df_reserve = _reserve_s_band_filter(
                         df[
                             (df["phase_time"] >= begin)
-                            & (df["phase_time"] < end)
+                            & (df["phase_time"] <= end)  # as BETWEEN
                         ],
                         cfg.reserve_pick.S_proba_threshold_low,
                         cfg.pick.S_proba_threshold,
