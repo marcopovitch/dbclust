@@ -14,6 +14,8 @@ from obspy import read_events
 from obspy.core.event import Event
 from obspy.core.event import Origin
 
+from dbclust.ldg import filter_LDG_P_S
+
 logger = logging.getLogger("qml2dbclust")
 
 """
@@ -42,46 +44,6 @@ Example:
     python qml2dbclust.py -i inputfile.qml -o outputfile.csv -p 0.9 -e manual -m PHASENET -a RENASS --from 2023-01-01T00:00:00 --to 2023-12-31T23:59:59 -l info
 
 """
-
-
-def filter_LDG_P_S(lines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    For each station, filter out all lines with phase_type P or S
-    if other lines contain Pn, Pg or Sn, Sg.
-
-    Args:
-        lines (List[Dict[str, Any]]): A list of dictionaries containing
-                                        pick information.
-
-    Returns:
-        List[Dict[str, Any]]: the filtered list.
-
-    """
-    filtered_lines = []
-    for line in lines:
-        station_id = line["station_id"]
-        phase_type = line["phase_type"]
-        if phase_type == "P":
-            contains_Pn = any(
-                l["phase_type"] == "Pn" for l in lines if l["station_id"] == station_id
-            )
-            contains_Pg = any(
-                l["phase_type"] == "Pg" for l in lines if l["station_id"] == station_id
-            )
-            if not (contains_Pn or contains_Pg):
-                filtered_lines.append(line)
-        elif phase_type == "S":
-            contains_Sn = any(
-                l["phase_type"] == "Sn" for l in lines if l["station_id"] == station_id
-            )
-            contains_Sg = any(
-                l["phase_type"] == "Sg" for l in lines if l["station_id"] == station_id
-            )
-            if not (contains_Sn or contains_Sg):
-                filtered_lines.append(line)
-        else:
-            filtered_lines.append(line)
-    return filtered_lines
 
 
 def export_picks_to_dbclust_format(
