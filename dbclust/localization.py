@@ -1321,8 +1321,11 @@ class NllLoc(object):
                 continue
 
             # Remove arrivals from stations if their distance exceeds the cutoff.
-            if self.dist_km_cutoff is not None and arrival.distance > (
-                self.dist_km_cutoff / KM_PER_DEGREE
+            # External arrivals may have no distance: keep them.
+            if (
+                self.dist_km_cutoff is not None
+                and arrival.distance is not None
+                and arrival.distance > (self.dist_km_cutoff / KM_PER_DEGREE)
             ):
                 continue
 
@@ -4449,7 +4452,7 @@ def show_bulletin(
 
     # plot with plotext library arrival time with respect to distance
     title = f"lat={origin.latitude:.3f}, lon={origin.longitude:.3f}, depth={origin.depth/1000.:.1f} km"
-    if zones:
+    if zones and zone is not None and len(zone) > 0:
         title += f", {zone.velocity_profile} velocity model"
 
     if plot:

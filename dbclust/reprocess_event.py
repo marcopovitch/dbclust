@@ -179,7 +179,9 @@ def process_file(
                 o for o in event.origins if o.resource_id.id not in existing_origin_ids
             )
             e.origins.sort(
-                key=lambda x: x.creation_info.creation_time or 0, reverse=True
+                # creation_info is optional in QuakeML
+                key=lambda x: (x.creation_info and x.creation_info.creation_time) or 0,
+                reverse=True,
             )
             e.picks.extend(
                 p for p in event.picks if p.resource_id.id not in existing_pick_ids
