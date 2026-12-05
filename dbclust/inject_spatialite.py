@@ -2856,37 +2856,37 @@ def export_view_to_csv_exclude_geometry(
             "cpq": 3,
         }
 
-        # Write to CSV in chunks
+        time_idx = column_names.index("time") if "time" in column_names else -1
+        round_idx = [
+            (column_names.index(col), precision)
+            for col, precision in round_columns.items()
+            if col in column_names
+        ]
+
+        # One query, read in batches: LIMIT/OFFSET re-ran the view join for
+        # every batch (quadratic) and, ORDER BY time not being a total order,
+        # could export an event twice and skip another across a batch border.
+        cursor.execute(
+            f"""
+            SELECT {", ".join(f'"{col}"' for col in column_names)}
+            FROM {view_name}
+            ORDER BY time;
+            """
+        )
+
         with open(output_csv, mode="w", newline="", encoding="utf-8") as csv_file:
             writer = csv.writer(csv_file)
             writer.writerow(column_names)  # Write the header
 
-            offset = 0
             total_processed = 0
-
             while True:
-                # Fetch rows in batches
-                query = f"""
-                SELECT {", ".join(f'"{col}"' for col in column_names)} 
-                FROM {view_name} 
-                ORDER BY time
-                LIMIT {batch_size} OFFSET {offset};
-                """
-
-                cursor.execute(query)
-                rows = cursor.fetchall()
-
+                rows = cursor.fetchmany(batch_size)
                 if not rows:
-                    break  # No more rows to process
+                    break
 
-                # Process batch
                 for row in rows:
                     processed_row = list(row)
 
-                    # Process time column
-                    time_idx = (
-                        column_names.index("time") if "time" in column_names else -1
-                    )
                     if time_idx >= 0 and processed_row[time_idx]:
                         try:
                             processed_row[time_idx] = UTCDateTime(
@@ -2895,28 +2895,18 @@ def export_view_to_csv_exclude_geometry(
                         except (ValueError, TypeError):
                             pass  # Keep original value if conversion fails
 
-                    # Process numeric columns
-                    for col, precision in round_columns.items():
-                        if col in column_names:
-                            col_idx = column_names.index(col)
-                            if processed_row[col_idx] is not None and isinstance(
-                                processed_row[col_idx], (int, float)
-                            ):
-                                try:
-                                    processed_row[col_idx] = round(
-                                        float(processed_row[col_idx]), precision
-                                    )
-                                except (ValueError, TypeError):
-                                    pass  # Keep original value if conversion fails
+                    for col_idx, precision in round_idx:
+                        value = processed_row[col_idx]
+                        if value is not None and isinstance(value, (int, float)):
+                            try:
+                                processed_row[col_idx] = round(float(value), precision)
+                            except (ValueError, TypeError):
+                                pass  # Keep original value if conversion fails
 
                     writer.writerow(processed_row)
 
                 total_processed += len(rows)
-                offset += batch_size
                 logger.info(f"Processed {total_processed} rows...")
-
-                # Commit changes to the database to free memory
-                conn.commit()
 
         logger.info(f"Successfully exported {total_processed} rows to '{output_csv}'")
 
