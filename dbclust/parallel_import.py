@@ -175,7 +175,9 @@ def deduplicate_cross_partition_events(
         fp1, t1, nph1 = ev_info.get(ev1, (None, None, 0))
         fp2, t2, nph2 = ev_info.get(ev2, (None, None, 0))
 
-        if (fp1 or "") <= (fp2 or "") or (fp1 == fp2 and (nph1 or 0) >= (nph2 or 0)):
+        # Earliest first pick wins; on a tie, the event with more phases
+        # (with "<=" the tie-break was never reached: ev1 always won).
+        if (fp1 or "") < (fp2 or "") or (fp1 == fp2 and (nph1 or 0) >= (nph2 or 0)):
             winner, loser = ev1, ev2
             t_winner, nph_winner, fp_winner = t1, nph1, fp1
             fp_loser, nph_loser = fp2, nph2
@@ -562,7 +564,7 @@ def merge_databases(temp_db_paths, final_db_path, enable_quakeml=False, overlap_
         add_agency_names(final_conn)
 
         # Deduplicate cross-partition events (same physical event localised by two jobs)
-        report_path = str(final_db_path).replace(".db", ".dedup_report.json")
+        report_path = str(Path(final_db_path).with_suffix(".dedup_report.json"))
         dedup = deduplicate_cross_partition_events(
             final_conn,
             overlap_window_s=overlap_window_s,

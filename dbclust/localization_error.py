@@ -22,7 +22,7 @@ def get_erh_erz(origin: Origin) -> Tuple[float, float, str]:
             and the method used to calculate them.
     """
     for comment in origin.comments:
-        text = comment.text
+        text = comment.text or ""  # obspy reads <text></text> as None
         match = re.search(
             r"CovXX (-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?) .* "
             r"YY (-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?) .* "

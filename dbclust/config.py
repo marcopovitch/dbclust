@@ -1525,6 +1525,15 @@ class ParallelConfig:
                 f"parallel.n_workers must be > 0, or null for one per CPU "
                 f"(got {self.n_workers})."
             )
+        # Ray divides by it (num_cpus = 1 / factor), other executors used
+        # "or 1": same meaning everywhere, and 0 or a negative is an error.
+        if self.oversubscription_factor is None:
+            self.oversubscription_factor = 1
+        elif self.oversubscription_factor <= 0:
+            raise ValueError(
+                f"parallel.oversubscription_factor must be > 0 "
+                f"(got {self.oversubscription_factor})."
+            )
 
     def get_time_partitions(
         self, time_cfg: "TimeConfig", pick_cfg: "PickConfig"

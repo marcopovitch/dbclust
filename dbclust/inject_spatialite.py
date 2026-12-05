@@ -4675,8 +4675,12 @@ def compute_gallacher_gt5_score(conn: sqlite3.Connection) -> None:
         cpq = compute_cpq(azimuths)
 
         # Recompute station counts from arrivals if DB values are missing
-        n10 = num_stations_10km if num_stations_10km is not None else sum(1 for d in distances_km if d <= 10)
-        n150 = num_stations_150km if num_stations_150km is not None else sum(1 for d in distances_km if d <= 150)
+        # Distinct stations, like the injection counts (a P+S station counts once)
+        def _n_stations_within(km):
+            return len({a[3] for a in arrivals if a[1] * KM_PER_DEGREE <= km})
+
+        n10 = num_stations_10km if num_stations_10km is not None else _n_stations_within(10)
+        n150 = num_stations_150km if num_stations_150km is not None else _n_stations_within(150)
 
         depth_km = depth_m / 1000.0 if depth_m is not None else None
         depth_is_fixed = False
