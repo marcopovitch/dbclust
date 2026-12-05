@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-from typing import List, Tuple, Union
+from typing import Dict, List, Tuple, Union
 import sqlite3
 import logging
 import numpy as np
@@ -10,6 +10,49 @@ from dbclust.gap import compute_azimuthal_gap
 from dbclust.gap import compute_secondary_azimuthal_gap
 
 logger = logging.getLogger(__name__)
+
+#: GT criteria work on the local network: stations within 150 km (1.36°) of
+#: the event (Bondár & McLaughlin 2009; Gallacher et al. 2025).
+LOCAL_DISTANCE_KM = 150.0
+
+
+def _stations_from_arrivals(rows) -> Dict[str, dict]:
+    """One entry per station from (station_id, azimuth, distance_deg, phase).
+
+    GT counts and azimuthal metrics are defined per station: the P and S of
+    one station share its azimuth and distance, so counting arrivals made a
+    P+S station count twice (station thresholds met with half the stations,
+    secondary gap too optimistic, ΔU biased). Rows without a station,
+    azimuth or distance are ignored.
+    """
+    stations: Dict[str, dict] = {}
+    for station_id, azimuth, distance_deg, phase in rows:
+        if not station_id or azimuth is None or distance_deg is None:
+            continue
+        st = stations.setdefault(
+            station_id,
+            {
+                "azimuth": azimuth,
+                "distance_deg": distance_deg,
+                "distance_km": distance_deg * KM_PER_DEGREE,
+                "phases": set(),
+            },
+        )
+        if phase:
+            st["phases"].add(phase.upper()[0])
+    return stations
+
+
+def _origin_station_rows(origin: Origin):
+    """(station_id, azimuth, distance_deg, phase) of the defining arrivals."""
+    for arrival in origin.arrivals:
+        if not (arrival.time_weight and arrival.time_weight > 0):
+            continue
+        pick = arrival.pick_id.get_referred_object() if arrival.pick_id else None
+        if not (pick and pick.waveform_id):
+            continue
+        station_id = f"{pick.waveform_id.network_code}.{pick.waveform_id.station_code}"
+        yield station_id, arrival.azimuth, arrival.distance, arrival.phase
 
 
 
@@ -91,32 +134,20 @@ def compute_gt5_score_obspy(origin: Origin) -> Tuple[bool, dict]:
         metrics (or an "error" entry when too few stations remain).
     """
 
-    arrivals = [a for a in origin.arrivals if a.time_weight and a.time_weight > 0]
-    azimuths = []
-    distances = []
-
-    for arrival in arrivals:
-        pick = arrival.pick_id.get_referred_object()
-        if (
-            pick
-            and pick.waveform_id
-            and arrival.azimuth is not None
-            and arrival.distance is not None
-        ):
-            distance_km = arrival.distance * KM_PER_DEGREE  # Approximate conversion
-            azimuths.append(arrival.azimuth)
-            distances.append(distance_km)
+    stations = _stations_from_arrivals(_origin_station_rows(origin))
+    local = [st for st in stations.values() if st["distance_km"] <= LOCAL_DISTANCE_KM]
+    azimuths = [st["azimuth"] for st in local]
 
     if len(azimuths) < 2:
         return False, {"error": "Not enough stations for evaluation"}
 
-    # GT5 criteria
+    # GT5 criteria, on the local stations (one azimuth per station)
     primary_gap = compute_azimuthal_gap(azimuths)
     secondary_gap = compute_secondary_azimuthal_gap(azimuths)
     delta_U = compute_delta_U(azimuths)
 
-    num_stations_150km = sum(1 for d in distances if d <= 150)
-    num_stations_10km = sum(1 for d in distances if d <= 10)
+    num_stations_150km = len(local)
+    num_stations_10km = sum(1 for st in local if st["distance_km"] <= 10)
 
     gt5_criteria = (
         num_stations_150km >= 10
@@ -163,50 +194,24 @@ def compute_gallacher_gt5_score_obspy(origin: Origin) -> Tuple[bool, dict]:
         Tuple of (bool, dict) where bool indicates if GT5 criteria are met,
         and dict contains detailed metrics.
     """
-    arrivals = [a for a in origin.arrivals if a.time_weight and a.time_weight > 0]
-    azimuths = []
-    distances_km = []
-    distances_deg = []
-    stations_with_p = set()
-    stations_with_s = set()
-
-    for arrival in arrivals:
-        pick = arrival.pick_id.get_referred_object()
-        if (
-            pick
-            and pick.waveform_id
-            and arrival.distance is not None
-            and arrival.azimuth is not None
-        ):
-            distance_deg = arrival.distance
-            distance_km = distance_deg * KM_PER_DEGREE
-            azimuths.append(arrival.azimuth)
-            distances_km.append(distance_km)
-            distances_deg.append(distance_deg)
-
-            # Track stations with P and S phases
-            station_id = f"{pick.waveform_id.network_code}.{pick.waveform_id.station_code}"
-            if arrival.phase:
-                phase_upper = arrival.phase.upper()
-                if phase_upper.startswith("P"):
-                    stations_with_p.add(station_id)
-                elif phase_upper.startswith("S"):
-                    stations_with_s.add(station_id)
+    stations = _stations_from_arrivals(_origin_station_rows(origin))
+    local = [st for st in stations.values() if st["distance_km"] <= LOCAL_DISTANCE_KM]
+    azimuths = [st["azimuth"] for st in local]
 
     if len(azimuths) < 3:
         return False, {"error": "Not enough stations for evaluation"}
 
-    # Compute metrics
+    # Compute metrics on the local stations, one azimuth per station
     cpq = compute_cpq(azimuths)
     secondary_gap = compute_secondary_azimuthal_gap(azimuths)
 
-    num_stations_150km = sum(1 for d in distances_km if d <= 150)
-    num_stations_10km = sum(1 for d in distances_km if d <= 10)
-    max_distance_deg = max(distances_deg) if distances_deg else 0
+    num_stations_150km = len(local)
+    num_stations_10km = sum(1 for st in local if st["distance_km"] <= 10)
+    # Criterion 5 ("recorded at >= 2°") looks at every station
+    max_distance_deg = max(st["distance_deg"] for st in stations.values())
 
-    # Stations with both P and S phases
-    stations_with_both_ps = stations_with_p & stations_with_s
-    num_stations_both_ps = len(stations_with_both_ps)
+    # Local stations reporting both P and S phases
+    num_stations_both_ps = sum(1 for st in local if {"P", "S"} <= st["phases"])
 
     # Error ellipse semi-major axis (from origin uncertainty)
     semi_major_axis_km = None
@@ -301,54 +306,50 @@ def compute_gt5_score(conn: sqlite3.Connection) -> None:
     commit_every = 500
 
     for i, (origin_id, event_id) in enumerate(origins, start=1):
-        # Get arrivals for this origin
+        # Defining arrivals of this origin, with their station
         cursor.execute(
             """
-            SELECT a.azimuth, a.distance, a.time_weight
+            SELECT p.station_name, a.azimuth, a.distance, a.name
             FROM arrivals a
             JOIN picks p ON a.pick_id = p.id
             WHERE a.origin_id = ? AND a.time_weight > 0
         """,
             (origin_id,),
         )
+        stations = _stations_from_arrivals(cursor.fetchall())
+        local = [st for st in stations.values() if st["distance_km"] <= LOCAL_DISTANCE_KM]
+        azimuths = [st["azimuth"] for st in local]
 
-        arrivals = cursor.fetchall()
+        # Station counts, as computed at injection (distinct stations)
+        num_stations_150km = len(local)
+        num_stations_10km = sum(1 for st in local if st["distance_km"] <= 10)
 
-        if len(arrivals) < 2:
-            # Not enough stations for evaluation
+        if len(azimuths) < 2:
+            # Not enough local stations for evaluation. Always written, so
+            # values from an earlier run never stay behind.
             cursor.execute(
                 """
-                UPDATE origins 
+                UPDATE origins
                 SET gt5_status = 0,
                     delta_U = NULL,
                     num_stations_10km = ?,
                     num_stations_150km = ?
                 WHERE id = ?
             """,
-                (0, len(arrivals), origin_id),
+                (num_stations_10km, num_stations_150km, origin_id),
             )
             continue
 
-        # Process arrivals
-        azimuths = []
-        distances_km = []
-
-        for azimuth, distance_deg, _ in arrivals:
-            if azimuth is not None and distance_deg is not None:
-                distance_km = distance_deg * KM_PER_DEGREE  # Approximate conversion
-                azimuths.append(azimuth)
-                distances_km.append(distance_km)
-
-        if len(azimuths) < 2:
-            continue
-
-        # Compute metrics
+        # Metrics on the local stations, one azimuth per station
         primary_gap = compute_azimuthal_gap(azimuths)
         secondary_gap = compute_secondary_azimuthal_gap(azimuths)
         delta_U = compute_delta_U(azimuths)
 
-        num_stations_150km = sum(1 for d in distances_km if d <= 150)
-        num_stations_10km = sum(1 for d in distances_km if d <= 10)
+        # The generic azimuthal_gap columns (filled only when missing) keep
+        # their meaning: gap over every station, whatever its distance.
+        all_azimuths = [st["azimuth"] for st in stations.values()]
+        all_primary_gap = compute_azimuthal_gap(all_azimuths)
+        all_secondary_gap = compute_secondary_azimuthal_gap(all_azimuths)
 
         # GT5 criteria
         gt5_status = (
@@ -377,8 +378,8 @@ def compute_gt5_score(conn: sqlite3.Connection) -> None:
                 delta_U,
                 num_stations_10km,
                 num_stations_150km,
-                primary_gap,
-                secondary_gap,
+                all_primary_gap,
+                all_secondary_gap,
                 origin_id,
             ),
         )
