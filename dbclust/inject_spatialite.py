@@ -1153,20 +1153,39 @@ def to_datetime(utc_datetime: UTCDateTime) -> datetime:
 
 
 def execute_with_retry(conn, operation, retries=10, delay=0.5):
-    """Execute an operation with retry logic in case of database lock."""
+    """Execute an operation with retry logic in case of database lock.
+
+    A failed attempt is undone before the next one, so a lock hit halfway
+    through a multi-statement operation does not replay the statements that
+    already succeeded (IntegrityError, event counted as a duplicate). Inside
+    an open transaction the attempt runs in its own savepoint; otherwise the
+    implicit transaction it opened is rolled back.
+    """
     attempts = 0
     while attempts < retries:
+        in_transaction = conn.in_transaction
+        if in_transaction:
+            conn.execute("SAVEPOINT sp_retry;")
         try:
             operation()
+            if in_transaction:
+                conn.execute("RELEASE SAVEPOINT sp_retry;")
             return
-        except sqlite3.OperationalError as e:
-            if "locked" in str(e):
-                attempts += 1
-                # Add random jitter to avoid synchronized retries
-                jitter = random.uniform(0, delay)
-                time.sleep(delay + jitter)
-            else:
+        except Exception as e:
+            locked = isinstance(e, sqlite3.OperationalError) and "locked" in str(e)
+            if in_transaction:
+                # Undo this attempt and close its savepoint whatever the
+                # error; the caller's own savepoint handling is unchanged.
+                conn.execute("ROLLBACK TO SAVEPOINT sp_retry;")
+                conn.execute("RELEASE SAVEPOINT sp_retry;")
+            elif locked and conn.in_transaction:
+                conn.rollback()
+            if not locked:
                 raise
+            attempts += 1
+            # Add random jitter to avoid synchronized retries
+            jitter = random.uniform(0, delay)
+            time.sleep(delay + jitter)
     raise sqlite3.OperationalError("Database is locked after multiple attempts")
 
 
