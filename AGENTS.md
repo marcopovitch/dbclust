@@ -217,3 +217,10 @@ An automatic P/S pick whose zone label is already held on its station
 the holder is itself removed. Measured: 2014-07-09 identical (76/76, 0
 quality change, witnesses 37/37), close_in_time
 3/52 windows (+1 E, 09:35:05 and 19:14:38 B → C).
+
+The kept pick's status "ignored: already set (holder removed)" was still
+disabled after pass 2 because `_apply_relabel_info` tested the substring
+"removed"; it now matches "removed: already set" exactly (2026-12-05).
+Measured neutral: no final arrival carries that status on 2014-07-09 or
+close_in_time, and both catalogues are identical (74/74 events 1:1,
+Jaccard 1.0; 163/163 events, 0/52 windows differ).

@@ -41,6 +41,23 @@ def test_relabel_comments_and_deactivation_applied():
     assert a.comments[0] is not relabel[f"FR.A.00.HHZ-P-{t}"]
 
 
+def test_holder_removed_conflict_stays_active():
+    # The phase-conflict downgrade keeps the pick when its holder is removed;
+    # its status contains "removed" but must not deactivate the arrival.
+    event, origin, t = _event()
+    relabel = {
+        f"FR.A.00.HHZ-P-{t}": _comment("ignored: already set (holder removed)"),
+        f"FR.B.00.HHZ-P-{t + 1}": _comment("removed: already set"),
+    }
+    locator = NllLoc.__new__(NllLoc)
+    locator.enable_cleanup_pick_zone = True
+    locator._apply_relabel_info(origin, event, relabel)
+
+    a, b, _ = origin.arrivals
+    assert (a.time_weight, b.time_weight) == (1.0, 0)
+    assert len(a.comments) == 1
+
+
 def test_relabel_info_noop_when_disabled_or_empty():
     event, origin, t = _event()
     locator = NllLoc.__new__(NllLoc)

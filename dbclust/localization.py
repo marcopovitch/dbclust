@@ -2995,7 +2995,9 @@ class NllLoc(object):
         """Copy the relabel comments of relabel_dict onto the arrivals of origin.
 
         1. add the relabel comment of each arrival listed in relabel_dict;
-        2. deactivate (time_weight = 0) the arrivals whose action is "removed".
+        2. deactivate (time_weight = 0) the arrivals whose action is
+           "removed: already set" (not "ignored: already set (holder removed)",
+           a conflicting pick kept because its holder was removed).
 
         Arrivals are matched through event.picks, so this must run while the
         arrivals still reference event's own picks (before the remap onto the
@@ -3014,7 +3016,9 @@ class NllLoc(object):
             if key in relabel_dict:
                 arrival.comments.append(copy.deepcopy(relabel_dict[key]))
                 info = json.loads(relabel_dict[key].text)
-                if "removed" in info["relabel"]["action"]:
+                # Exact match: "ignored: already set (holder removed)" also
+                # contains "removed" but marks a pick deliberately kept.
+                if info["relabel"]["action"] == "removed: already set":
                     arrival.time_weight = 0
 
     @staticmethod
@@ -3265,7 +3269,8 @@ class NllLoc(object):
             * 'score too low': score is too low, nothing done
             * 'ignored: already set': pick is manual, conflicts with an already existing pick, do nothing
             * "removed: already set": pick is automatic, conflicts with an already existing pick, remove it
-            * 'removed': pick is not within a polygon
+            * 'ignored: already set (holder removed)': automatic conflicting pick kept
+              because the arrival holding the phase is itself removed
         """
 
         # Minimum distance to epicenter to consider an arrival to be relabeled
