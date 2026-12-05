@@ -107,6 +107,12 @@ NON_STANDARD_EVENT_TYPES = [
 # QuakeML standard type; the event_coordinates view leaves "not existing" events out.
 NOISE_EVENT_TYPE = "not existing"
 
+# event_type values left out of the event_coordinates view (and so of the
+# CSV/QuakeML/QGIS exports). "outside of network interest" events are real
+# and stay in; a "duplicate" (agency type) is the copy of another event.
+VIEW_EXCLUDED_EVENT_TYPES = ("not existing", "not locatable", "duplicate")
+VIEW_EXCLUDED_EVENT_TYPES_SQL = ", ".join(f"'{t}'" for t in VIEW_EXCLUDED_EVENT_TYPES)
+
 # -----------------------------------------------------------------------------
 # spectrocnn 6-class (v20) classification: schema, noise rules, class mapping
 # (see PLAN_spectrocnn_v20_injection.md)
@@ -324,8 +330,8 @@ EVENT_COORDINATES_VIEW = """
         LEFT JOIN magnitudes AS m ON o.id = m.origin_id AND m.preferred = 1
         LEFT JOIN silence_scores AS ss ON ss.origin_id = o.id
     WHERE
-        COALESCE(e.event_type, '') NOT IN ('not existing', 'not locatable');
-"""
+        COALESCE(e.event_type, '') NOT IN ({excluded_types});
+""".format(excluded_types=VIEW_EXCLUDED_EVENT_TYPES_SQL)
 
 RELABELING_VIEW = """
     CREATE VIEW IF NOT EXISTS relabeling AS
@@ -2423,10 +2429,9 @@ def print_view_statistics(conn: sqlite3.Connection):
     cursor.execute("SELECT COUNT(*) FROM event_coordinates;")
     view_count = cursor.fetchone()[0]
 
-    # Count excluded events (not existing, not locatable)
+    # Count the events the view leaves out (same list as the view)
     cursor.execute(
-        "SELECT COUNT(*) FROM events WHERE event_type IN "
-        "('not existing', 'not locatable', 'outside of network interest');"
+        f"SELECT COUNT(*) FROM events WHERE event_type IN ({VIEW_EXCLUDED_EVENT_TYPES_SQL});"
     )
     excluded_events = cursor.fetchone()[0]
 
@@ -2436,7 +2441,7 @@ def print_view_statistics(conn: sqlite3.Connection):
     print(f"    - Total origins in database: {total_origins}")
     print(f"    - Preferred origins: {preferred_origins}")
     print(
-        f"    - Excluded events (not existing/not locatable/outside of network interest): {excluded_events}"
+        f"    - Excluded events ({'/'.join(VIEW_EXCLUDED_EVENT_TYPES)}): {excluded_events}"
     )
     print(f"    - Rows in event_coordinates view: {view_count}")
 

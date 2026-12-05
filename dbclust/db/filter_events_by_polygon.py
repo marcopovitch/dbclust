@@ -9,6 +9,7 @@ import pandas as pd
 from shapely import wkb
 
 from dbclust.db import validate_sql_identifier
+from dbclust.inject_spatialite import VIEW_EXCLUDED_EVENT_TYPES_SQL
 
 
 def create_filtered_view(conn: sqlite3.Connection, shape_table: str) -> None:
@@ -60,7 +61,7 @@ def create_filtered_view(conn: sqlite3.Connection, shape_table: str) -> None:
     JOIN
         {shape_table} s ON ST_Within(o.geometry, s.geometry)
     WHERE
-        COALESCE(e.event_type, '') NOT IN ('not existing', 'not locatable');
+        COALESCE(e.event_type, '') NOT IN ({VIEW_EXCLUDED_EVENT_TYPES_SQL});
     """
 
     conn.execute(query)
