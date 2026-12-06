@@ -1328,7 +1328,12 @@ class NllLoc(object):
         if cat:
             new_loc = cat.events[0]
             new_loc.origins.append(orig)
-            new_loc.picks.extend(event.picks)
+            # NLLoc's reader already attached the localized subset of the
+            # picks (same ids): add only the missing ones.
+            known_ids = {p.resource_id.id for p in new_loc.picks}
+            new_loc.picks.extend(
+                p for p in event.picks if p.resource_id.id not in known_ids
+            )
         else:
             raise LocalizationError(f"using {self.loc_method} method.")
 
@@ -4557,7 +4562,7 @@ def make_preloc_origin(
     preloc_origin.depth_type = "from location"
     preloc_origin.earth_model_id = model_name_used
 
-    if "author" in quakeml_settings:
+    if quakeml_settings and "author" in quakeml_settings:
         author = quakeml_settings["author"]
     else:
         author = "DBClust"

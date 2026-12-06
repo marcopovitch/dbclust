@@ -48,3 +48,39 @@ def test_reloc_event_without_preferred_origin():
     nll = NllLoc.__new__(NllLoc)  # no NLL install needed: fails before any run
     with pytest.raises(LocalizationError, match="no preferred origin"):
         nll.reloc_event(ev)
+
+
+def test_reloc_event_does_not_duplicate_picks(tmp_path, monkeypatch):
+    """M41: NLLoc's reader already attaches the localized picks (same ids):
+    the returned event must hold each pick id once."""
+    import copy
+
+    from obspy import Catalog
+    from obspy.core.event import Pick, WaveformStreamID
+
+    t0 = UTCDateTime(2014, 7, 9)
+    picks = [
+        Pick(time=t0 + i, phase_hint="P",
+             waveform_id=WaveformStreamID("FR", f"S{i}", "00", "HHZ"))
+        for i in range(3)
+    ]
+    o = _origin()
+    o.arrivals = [Arrival(phase="P", pick_id=p.resource_id) for p in picks]
+    ev = Event(origins=[o], picks=picks)
+    ev.preferred_origin_id = o.resource_id
+
+    nll = NllLoc.__new__(NllLoc)
+    nll.force_uncertainty = False
+    nll.use_deactivated_arrivals = True
+    nll.dist_km_cutoff = None
+    nll.tmpdir = str(tmp_path)
+    nll.loc_method = "test"
+
+    def fake_localisation(picks):
+        new = Event(origins=[_origin()], picks=copy.deepcopy(picks))
+        return Catalog(events=[new])
+
+    monkeypatch.setattr(nll, "nll_localisation", fake_localisation)
+    cat = nll.reloc_event(ev)
+    ids = [p.resource_id.id for p in cat.events[0].picks]
+    assert len(ids) == len(set(ids)) == 3
