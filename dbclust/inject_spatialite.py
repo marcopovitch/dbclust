@@ -839,6 +839,7 @@ def recompute_erh_erz_and_mag_uncertainty(
     (total,) = cursor.fetchone()
 
     error_count = 0
+    skipped_count = 0  # events imported without --enable-quakeml (data IS NULL)
     update_batch_size = 5000
     pending_origin_updates = []
     pending_magnitude_updates = []
@@ -876,6 +877,9 @@ def recompute_erh_erz_and_mag_uncertainty(
                     for event_id, data in rows
                     if data is not None
                 }
+                skipped = len(rows) - len(futures)
+                skipped_count += skipped
+                pbar.update(skipped)
                 for future in as_completed(futures):
                     event_id = futures[future]
                     result = future.result()
@@ -899,8 +903,14 @@ def recompute_erh_erz_and_mag_uncertainty(
     flush()
     logger.info(
         f"erh/erz/magnitude uncertainty recomputation completed "
-        f"({total - error_count} events processed, {error_count} errors)"
+        f"({total - error_count - skipped_count} events processed, "
+        f"{error_count} errors, {skipped_count} without stored QuakeML)"
     )
+    if skipped_count:
+        logger.warning(
+            f"{skipped_count}/{total} events have no stored QuakeML (imported "
+            "without --enable-quakeml): their erh/erz/uncertainty were not recomputed."
+        )
 
 
 def get_relabel_info(
@@ -2064,6 +2074,7 @@ def create_schema(db_path: str, create_spatial_index: bool = False) -> sqlite3.C
     Returns:
         sqlite3.Connection: The connection object to the SQLite database.
     """
+    conn = None
     try:
         conn = create_safe_connection(db_path, logger=logger)
         spatialite_loaded = load_spatialite(conn, logger)
@@ -2117,6 +2128,10 @@ def create_schema(db_path: str, create_spatial_index: bool = False) -> sqlite3.C
 
     except Exception as e:
         logger.error(f"Error creating schema: {e}")
+        # The caller never gets the connection: close it here. load_spatialite
+        # keeps its own SpatiaLite connection open, so later forks stay safe.
+        if conn is not None:
+            conn.close()
         raise
 
 
@@ -2635,14 +2650,10 @@ def import_catalog_object_to_sqlite_from_file(
     Exit immediately if connection or SpatiaLite loading fails.
     """
 
-    # Ensure the database file exists
+    # A new database needs the schema: an empty file has no tables and the
+    # import would fail on "no such table".
     if not os.path.exists(db_path):
-        try:
-            with open(db_path, "w"):
-                pass  # Create empty file
-        except Exception as e:
-            logging.error(f"Cannot create or modify database file {db_path}: {e}")
-            raise
+        create_schema(db_path).close()
 
     last_exception = None
 
