@@ -37,6 +37,8 @@ from dbclust.executors import get_executor
 from dbclust.executors.base import config_fingerprint
 from dbclust.executors.base import read_completed_checkpoint
 from dbclust.parallel_import import merge_databases
+from dbclust.proj_local import ensure_local_proj_data
+from dbclust.proj_local import resolve_local_proj_data
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -307,6 +309,22 @@ def main():
     # Run processing
     slurm_enabled = hasattr(cfg, "slurm") and cfg.slurm and cfg.slurm.enabled
     sequential = not slurm_enabled and cfg.parallel.n_workers == 1
+
+    # Node-local copy of pyproj's data: resolved once here, applied by each
+    # worker (parsl_hte/parsl_slurm get it as an argument, the others read it
+    # from cfg), and in this process for executors that run tasks here.
+    if slurm_enabled:
+        executor_name = "parsl_slurm"
+    elif sequential:
+        executor_name = "sequential"
+    else:
+        executor_name = cfg.parallel.executor
+    cfg.local_proj_dir = resolve_local_proj_data(
+        cfg.parallel.local_proj_data, executor_name
+    )
+    if executor_name in ("sequential", "parsl_thread"):
+        ensure_local_proj_data(cfg.local_proj_dir)
+
     if sequential:
         results = run_sequential(cfg)
     else:

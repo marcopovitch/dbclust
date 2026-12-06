@@ -9,7 +9,7 @@ import atexit
 import logging
 import os
 from datetime import datetime
-from typing import Any, Generator, List, Dict
+from typing import Any, Generator, List, Dict, Optional
 
 import parsl
 from parsl.app.app import python_app
@@ -23,7 +23,9 @@ logger = logging.getLogger("dbclust")
 
 
 @python_app
-def _run_dbclust_task(cfg_file: str, log_level: int, job_index: int) -> Dict:
+def _run_dbclust_task(
+    cfg_file: str, log_level: int, job_index: int, proj_dir: Optional[str] = None
+) -> Dict:
     """Parsl python_app wrapper for dbclust task execution.
 
     Accepts the YAML config path instead of a DBClustConfig object to avoid
@@ -35,6 +37,8 @@ def _run_dbclust_task(cfg_file: str, log_level: int, job_index: int) -> Dict:
         cfg_file: Path to the YAML config file.
         log_level: Logging level integer.
         job_index: Index of the time partition to process.
+        proj_dir: Node-local pyproj data directory (None = keep pyproj's),
+            resolved by runner.py from parallel.local_proj_data.
 
     Returns:
         Dictionary with task_index, duration_sec, peak_memory_mb, and result.
@@ -47,7 +51,11 @@ def _run_dbclust_task(cfg_file: str, log_level: int, job_index: int) -> Dict:
 
     from dbclust.config import load_config_cached
     from dbclust.core import dbclust
+    from dbclust.proj_local import ensure_local_proj_data
+    from dbclust.proj_local import log_local_proj_report
 
+    # Before the config is built: it already creates pyproj objects.
+    ensure_local_proj_data(proj_dir)
     cfg = load_config_cached(cfg_file)
     cfg.log_level = log_level
 
@@ -73,6 +81,7 @@ def _run_dbclust_task(cfg_file: str, log_level: int, job_index: int) -> Dict:
 
     start_time = time.time()
     try:
+        log_local_proj_report(logging.getLogger("dbclust"))
         result = dbclust(cfg=cfg, job_index=job_index)
     finally:
         file_handler.close()
@@ -327,7 +336,10 @@ class ParslHTEExecutor(ExecutorBase):
         # own time_partitions from the unmodified pick.start/end and end up
         # processing a different time range than what was actually dispatched.
         return _run_dbclust_task(
-            self.cfg.resolved_config_path, self.cfg.log_level, job_index
+            self.cfg.resolved_config_path,
+            self.cfg.log_level,
+            job_index,
+            getattr(self.cfg, "local_proj_dir", None),
         )
 
     def wait_for_results(self, futures: List[Any]) -> Generator:

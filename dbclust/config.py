@@ -1513,8 +1513,19 @@ class ParallelConfig:
     task_profiles_path: Optional[str] = None  # Path to task_profiles.csv
     task_profiles_reference_path: Optional[str] = None  # Stable reference for longest-first sort
     execution_summary_path: Optional[str] = None  # Path to execution_summary.csv
+    # Copy pyproj's data (proj.db) to node-local storage in each worker
+    # (dbclust/proj_local.py). auto: on for parsl_slurm only; true/false; or a
+    # target directory. Results do not change.
+    local_proj_data: Union[bool, str] = "auto"
 
     def __post_init__(self):
+        if not isinstance(self.local_proj_data, bool) and not (
+            isinstance(self.local_proj_data, str) and self.local_proj_data.strip()
+        ):
+            raise ValueError(
+                "parallel.local_proj_data must be auto, true, false or a directory "
+                f"(got {self.local_proj_data!r})."
+            )
         # null = one worker per CPU; 0 or a negative count is a config error
         # (it used to fall back to cpu_count() silently).
         if self.n_workers is None:
@@ -1621,6 +1632,9 @@ class DBClustConfig:
         self.optional_keys = ["slurm", "reserve_pick"]
         # Runtime attribute set by runner, not from YAML
         self.log_level = logging.INFO
+        # Runtime attribute set by runner: node-local pyproj data directory
+        # for the workers (None = off), see dbclust/proj_local.py
+        self.local_proj_dir = None
 
         self.filename = filename
         # Overwritten below (config_type != "reloc") once yaml_data (with CLI

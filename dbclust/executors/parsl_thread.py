@@ -82,6 +82,11 @@ def _run_dbclust_task(cfg: DBClustConfig, job_index: int) -> Dict:
 
     from dbclust.core import dbclust
     from dbclust.executors import parsl_thread as routing
+    from dbclust.proj_local import ensure_local_proj_data
+    from dbclust.proj_local import log_local_proj_report
+
+    # Threads of the main process: runner.py already did it, this is a no-op.
+    ensure_local_proj_data(getattr(cfg, "local_proj_dir", None))
 
     log_dir = cfg.parallel.worker_log_dir if cfg.parallel.worker_log_dir else "runinfo"
     os.makedirs(log_dir, exist_ok=True)
@@ -111,6 +116,7 @@ def _run_dbclust_task(cfg: DBClustConfig, job_index: int) -> Dict:
 
     start_time = time.time()
     try:
+        log_local_proj_report(logging.getLogger("dbclust"))
         result = dbclust(cfg=cfg, job_index=job_index)
     finally:
         root_logger.removeHandler(file_handler)

@@ -41,6 +41,10 @@ def _run_dbclust_task(cfg, job_index):
     import time
 
     from dbclust.core import dbclust
+    from dbclust.proj_local import ensure_local_proj_data
+    from dbclust.proj_local import log_local_proj_report
+
+    ensure_local_proj_data(getattr(cfg, "local_proj_dir", None))
 
     # Configure file logging for this worker task
     log_dir = cfg.parallel.worker_log_dir if cfg.parallel.worker_log_dir else "runinfo"
@@ -83,6 +87,7 @@ def _run_dbclust_task(cfg, job_index):
 
     start_time = time.time()
     try:
+        log_local_proj_report(logging.getLogger("dbclust"))
         result = dbclust(cfg=cfg, job_index=job_index)
     finally:
         # Clean up: restore original handlers

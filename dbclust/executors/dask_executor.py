@@ -27,6 +27,10 @@ def _run_dbclust_task(cfg: DBClustConfig, job_index: int):
     from contextlib import ExitStack, redirect_stderr, redirect_stdout
 
     from dbclust.core import dbclust
+    from dbclust.proj_local import ensure_local_proj_data
+    from dbclust.proj_local import log_local_proj_report
+
+    ensure_local_proj_data(getattr(cfg, "local_proj_dir", None))
 
     log_dir = cfg.parallel.worker_log_dir or "runinfo"
     os.makedirs(log_dir, exist_ok=True)
@@ -65,6 +69,7 @@ def _run_dbclust_task(cfg: DBClustConfig, job_index: int):
 
     start = time.time()
     try:
+        log_local_proj_report(logging.getLogger("dbclust"))
         result = dbclust(cfg=cfg, job_index=job_index)
     finally:
         io_redirect_stack.close()
