@@ -10,7 +10,7 @@ script can be launched from anywhere):
   test_config (YAML)
       template_config : path to a base dbclust config (anchors like
                         run_id: &RUN_ID are required — see
-                        TEST_HARNESS_METHODOLOGY.md for patching rules)
+                        notes/analyses/TEST_HARNESS_METHODOLOGY.md for patching rules)
       dest_dir        : root directory where each window's run is written
       windows_file    : path to a CSV with header  run_id,start,end
       run_id_prefix   : prefix for generated run ids (default: basename of
@@ -55,7 +55,7 @@ import yaml
 DBCLUST_BIN = "dbclust"
 INJECTDB_BIN = "injectdb"
 
-# dbclust template config anchors/keys we patch (see TEST_HARNESS_METHODOLOGY.md)
+# dbclust template config anchors/keys we patch (see notes/analyses/TEST_HARNESS_METHODOLOGY.md)
 RUN_ID_RE = re.compile(r'^(\s*run_id:\s*&RUN_ID\s*)"(?P<id>[^"]*)"', re.MULTILINE)
 START_RE = re.compile(r'^(\s+start:\s*)\S+\s+\S+', re.MULTILINE)
 END_RE = re.compile(r'^(\s+end:\s*)\S+\s+\S+', re.MULTILINE)
