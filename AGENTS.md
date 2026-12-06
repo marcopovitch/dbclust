@@ -240,3 +240,18 @@ disabled after pass 2 because `_apply_relabel_info` tested the substring
 Measured neutral: no final arrival carries that status on 2014-07-09 or
 close_in_time, and both catalogues are identical (74/74 events 1:1,
 Jaccard 1.0; 163/163 events, 0/52 windows differ).
+
+## P-S coherence filter drops both picks (2026-12-06)
+
+`filter_incoherent_ps_pairs` drops both picks of a same-station P/S pair
+whose S-P does not fit the PyOcto origin. This is intended. PyOcto gives
+an event at most one P and one S per station, so no alternative coherent
+pair can exist at that station (review finding CL1 is a false positive).
+Keeping only the pick with the larger PyOcto residual was measured and
+rejected. Dropped pairs on 2014-07-09 / close_in_time (104 / 79): both
+picks end in the same final event 64 / 37, both in another event 15 / 29,
+both nowhere 24 / 11, split 1 / 2. A pair almost never holds one good and
+one foreign pick, so keeping one would only keep foreign picks. The pairs
+that end in the same event are mostly stations beyond 200 km (homogeneous
+vp/vs overestimates S-P there); they come back as native picks, so these
+false alarms cost nothing today.

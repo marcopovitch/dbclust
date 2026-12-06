@@ -2308,7 +2308,10 @@ def filter_incoherent_ps_pairs(
         missing an event_id (automatic picks): unconfirmed pairing -> soft
         rule, larger picking error `pick_err_soft`.
     On a mismatch both picks are dropped: which of the two is the foreign
-    one cannot be determined from the pair alone.
+    one cannot be determined from the pair alone. PyOcto assigns at most
+    one P and one S per station (NET.STA) to an event, so a station never
+    holds an alternative coherent pair here. Keeping only the pick with the
+    smaller PyOcto residual was measured and rejected (see AGENTS.md).
 
     `external_candidates` covers the case where PyOcto assigned only one of
     a same-station P/S pair to this origin (the other stayed unassigned or
