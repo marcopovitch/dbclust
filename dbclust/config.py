@@ -1476,8 +1476,17 @@ class SlurmConfig:
     scheduler_options: str = ""
     max_blocks: int = 10
     min_blocks: int = 0
+    # Release (scancel) blocks whose workers have run no task for this many
+    # seconds, once the remaining tasks need fewer blocks than are running
+    # (end of run: a whole node is billed for nothing). Checked every 5 min
+    # by the autoscale thread. null: keep every block until the end.
+    scale_in_idle_s: Optional[float] = 120.0
 
     def __post_init__(self):
+        if self.scale_in_idle_s is not None and self.scale_in_idle_s < 0:
+            raise ValueError(
+                f"slurm.scale_in_idle_s must be >= 0 or null (got {self.scale_in_idle_s})"
+            )
         if self.cores_per_node is not None and self.cores_per_node <= 0:
             raise ValueError(
                 f"slurm.cores_per_node must be > 0 or null (got {self.cores_per_node})"

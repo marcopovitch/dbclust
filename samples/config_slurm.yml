@@ -222,3 +222,9 @@ slurm:
 
   # Minimum blocks to keep alive (0 = scale down to zero when idle)
   min_blocks: 0
+
+  # At the end of a run, release (scancel) blocks whose workers have had no
+  # task for this many seconds: the last long tasks no longer hold idle
+  # nodes. Checked every 5 min; never while a task waits for a worker.
+  # null = keep every block until the end.
+  scale_in_idle_s: 120

@@ -124,12 +124,14 @@ class ParslHTEExecutor(ExecutorBase):
         return self.cfg.slurm.max_blocks
 
     def _autoscale_thread(self, executor, stop_event, lock, futures=None) -> None:
-        """Background thread: submit replacement blocks for dead ones.
+        """Background thread: replace dead blocks, release idle ones.
 
         Runs every 5 minutes, counts active SLURM blocks via squeue, and calls
         scale_out_facade() to fill the deficit up to the blocks still needed
-        by the unfinished futures (never above max_blocks).
-        Only used for SLURM executor (_submit_all_upfront=True).
+        by the unfinished futures (never above max_blocks). When more blocks
+        run than needed (end of run), releases the surplus through
+        _release_idle_blocks(). Only used for SLURM executor
+        (_submit_all_upfront=True).
         """
         while not stop_event.wait(timeout=300):
             try:
@@ -157,8 +159,47 @@ class ParslHTEExecutor(ExecutorBase):
                     )
                     with lock:
                         executor.scale_out_facade(deficit)
+                elif deficit < 0:
+                    self._release_idle_blocks(executor, lock, n_active, target)
             except Exception as e:
                 logger.warning(f"Autoscale check failed: {e}")
+
+    def _release_idle_blocks(self, executor, lock, n_active: int, target: int) -> None:
+        """Cancel up to n_active - target blocks that have no task.
+
+        Parsl's own scale-in strategy stays disabled (strategy="none": it
+        raised ZMQError mid-run). Here HTEX.scale_in(max_idletime=...) picks
+        only blocks whose managers hold no task and have been idle longer
+        than slurm.scale_in_idle_s, puts them on hold so the interchange
+        sends them nothing more, then cancels their Slurm job. A block
+        running a task is never chosen. target never exceeds the blocks
+        still holding tasks (each holds at most max_workers_per_node of
+        them), so a released block is not resubmitted on the next check.
+        """
+        slurm = self.cfg.slurm
+        idle_s = getattr(slurm, "scale_in_idle_s", None)
+        if idle_s is None:
+            return
+        surplus = n_active - max(target, getattr(slurm, "min_blocks", 0) or 0)
+        if surplus <= 0:
+            return
+        with lock:
+            # A task still waiting for a worker means every block is needed,
+            # including those not started yet (Slurm PENDING, no task).
+            running = sum(
+                m["tasks"] for m in executor.connected_managers() if m["active"]
+            )
+            outstanding = executor.outstanding
+            if callable(outstanding):  # a method in Parsl 2025.12
+                outstanding = outstanding()
+            if outstanding > running:
+                return
+            released = executor.scale_in_facade(surplus, max_idletime=idle_s)
+        if released:
+            logger.info(
+                f"Autoscale: {n_active} blocks active, {target} needed, "
+                f"released {len(released)} idle block(s): {', '.join(map(str, released))}"
+            )
 
     def _warn_if_stale_rundir(self, run_dir: str) -> None:
         """Warn if run_dir contains state from a previous run (causes MISSING task replays)."""
@@ -589,7 +630,9 @@ class ParslHTEExecutor(ExecutorBase):
             if _stop_autoscale is not None:
                 try:
                     _stop_autoscale.set()
-                    _autoscale_t.join(timeout=10)
+                    # a scale-in in progress (hold + scancel) must end before
+                    # cleanup closes the interchange
+                    _autoscale_t.join(timeout=60)
                 except Exception:
                     pass
             # Unregister atexit handler to avoid double cleanup

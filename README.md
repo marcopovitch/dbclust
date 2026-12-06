@@ -938,6 +938,7 @@ slurm:
 | `scheduler_options` | Additional SBATCH options (e.g., `#SBATCH --mem=128G\n#SBATCH --exclusive`) |
 | `max_blocks` | Maximum number of concurrent SLURM job blocks (higher = more parallelism) |
 | `min_blocks` | Minimum blocks to keep alive (`0` = scale down to zero when idle) |
+| `scale_in_idle_s` | Release blocks with no task for this many seconds once fewer blocks are needed (end of run); `null` keeps every block until the end (default `120`) |
 
 ## License
 
