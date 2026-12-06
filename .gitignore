@@ -147,3 +147,6 @@ nll_times
 .claude/settings.local.json
 .ruff_cache/
 catboost_info/
+
+# Agent guide, kept locally
+AGENTS.md
