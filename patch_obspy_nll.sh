@@ -19,6 +19,13 @@ fi
 
 echo "Found target file: $TARGET_FILE"
 
+# Already patched (e.g. a second run): nothing to do. patch --forward would
+# skip it but exit 1, which stops this script under set -e.
+if patch --dry-run -f -R -s "$TARGET_FILE" < "$PATCH_FILE" >/dev/null 2>&1; then
+    echo "Patch already applied."
+    exit 0
+fi
+
 # Apply the patch
 patch --batch --forward "$TARGET_FILE" < "$PATCH_FILE"
 
