@@ -55,6 +55,7 @@ from obspy.core.event import Event
 from obspy.core.event import Magnitude
 from obspy.core.event import Origin
 from obspy.core.event import OriginQuality
+from obspy.core.event import Pick
 from tqdm import tqdm
 
 from dbclust.constants import KM_PER_DEGREE
@@ -946,6 +947,19 @@ def get_relabel_info(
     return None, None, None, {}
 
 
+def _picks_by_id(event: Event) -> Dict[str, Pick]:
+    """Map pick resource id -> pick (first one wins, as a linear search would)."""
+    picks = {}
+    for p in event.picks:
+        picks.setdefault(p.resource_id.id, p)
+    return picks
+
+
+def _pick_of(picks_by_id: Dict[str, Pick], arrival) -> Optional[Pick]:
+    """Pick referenced by an arrival, or None."""
+    return picks_by_id.get(arrival.pick_id.id) if arrival.pick_id else None
+
+
 def phase_count(event: Event, origin: Origin, phase_type: str) -> int:
     """
     Count the number of used phases of a given type in an origin.
@@ -962,12 +976,13 @@ def phase_count(event: Event, origin: Origin, phase_type: str) -> int:
         int: The number of used phases of the given type.
     """
     count = 0
+    picks_by_id = _picks_by_id(event)
     for arrival in origin.arrivals:
         # Skip phases not used in localization (weight = 0 or missing)
         if not hasattr(arrival, "time_weight") or arrival.time_weight == 0:
             continue
 
-        pick = next((p for p in event.picks if p.resource_id == arrival.pick_id), None)
+        pick = _pick_of(picks_by_id, arrival)
         if pick is None:
             logger.error(
                 f"Pick not found for arrival {arrival.resource_id.id} in event {event.resource_id.id}"
@@ -1017,13 +1032,12 @@ def compute_used_station_count(event: Event, origin: Origin) -> int:
         int: The number of unique stations used.
     """
     weighted_stations = set()
+    picks_by_id = _picks_by_id(event)
     for arrival in origin.arrivals:
         if arrival.time_weight is None or arrival.time_weight == 0:
             continue
         if arrival.pick_id:
-            pick = next(
-                (p for p in event.picks if p.resource_id == arrival.pick_id), None
-            )
+            pick = _pick_of(picks_by_id, arrival)
             if pick and pick.waveform_id:
                 station_code = (
                     f"{pick.waveform_id.network_code}.{pick.waveform_id.station_code}"
@@ -1061,10 +1075,11 @@ def compute_ps_ratio_and_station_score(
     """
     station_phases = defaultdict(set)
     reserve_weights = {}
+    picks_by_id = _picks_by_id(event)
     for arrival in origin.arrivals:
         if arrival.time_weight is None or arrival.time_weight == 0:
             continue
-        pick = next((p for p in event.picks if p.resource_id == arrival.pick_id), None)
+        pick = _pick_of(picks_by_id, arrival)
         if pick is None or pick.waveform_id is None:
             continue
         station_code = (
@@ -1418,6 +1433,7 @@ def inject_event(
 
         # Insert arrivals for each origin
         logger.debug(f"Inserting arrivals for event {event.resource_id.id}.")
+        picks_by_id = _picks_by_id(event)
         for origin in inserted_origins:
             insert_arrivals(conn, origin)
 
@@ -1428,9 +1444,7 @@ def inject_event(
             for arrival in origin.arrivals:
                 if not arrival.pick_id:
                     continue
-                pick = next(
-                    (p for p in event.picks if p.resource_id == arrival.pick_id), None
-                )
+                pick = _pick_of(picks_by_id, arrival)
                 if pick is None:
                     continue
                 # Use pick probability if available, otherwise fallback
@@ -1510,13 +1524,12 @@ def insert_origin(conn: sqlite3.Connection, origin: Origin, event: Event) -> boo
     ]
 
     if valid_arrivals:
+        picks_by_id = _picks_by_id(event)
         stations_10km = set()
         stations_30km = set()
         stations_150km = set()
         for arrival in valid_arrivals:
-            pick = next(
-                (p for p in event.picks if p.resource_id == arrival.pick_id), None
-            )
+            pick = _pick_of(picks_by_id, arrival)
             if pick is None or pick.waveform_id is None:
                 continue
             station_id = (
