@@ -36,6 +36,7 @@ Usage:
         -e, --evaluation: Override pick evaluation mode (automatic|manual)
         -m, --method: Override pick method_id (AIC|PHASENET|...)
         -a, --agency: Agency name
+        -t, --event-type: Keep only events of these types (repeatable, e.g. -t earthquake "quarry blast")
         --from: Select start time window
         --to: Select end time window
         -l, --loglevel: Set log level (debug, warning, info, error)
@@ -183,6 +184,16 @@ def main():
         type=str,
     )
     parser.add_argument(
+        "-t",
+        "--event-type",
+        default=None,
+        dest="event_types",
+        help='keep only events of these QuakeML event types (several allowed, e.g. -t earthquake "quarry blast")',
+        nargs="+",
+        action="extend",
+        type=str,
+    )
+    parser.add_argument(
         "--from",
         default=None,
         dest="from_time",
@@ -242,6 +253,18 @@ def main():
     if len(rqt):
         logger.info(f"Filtering in time {rqt}")
         cat = cat.filter(*rqt)
+
+    if args.event_types:
+        wanted = {t.strip().lower() for t in args.event_types}
+        n_before = len(cat)
+        cat = Catalog(
+            events=[
+                e for e in cat.events if str(e.event_type).lower() in wanted
+            ]
+        )
+        logger.info(
+            f"Filtering on event_type {sorted(wanted)}: {len(cat)}/{n_before} events kept"
+        )
 
     df = pd.DataFrame(
         columns=[
