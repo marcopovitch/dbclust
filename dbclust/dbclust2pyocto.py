@@ -364,7 +364,7 @@ def _dedup_cross_cluster_picks(myclust: Clusterize, min_com_phases: int) -> None
     downstream repairs this (neither the promotion append nor this function's
     entry enforced "one pick <= one cluster"), the window overlap re-reads the
     same picks at every boundary, and PyOcto ends up processing the same picks
-    twice (PERF_pyocto_duplicate_picks.md: 478/1622 picks duplicated in one
+    twice (notes/analyses/PERF_pyocto_duplicate_picks.md: 478/1622 picks duplicated in one
     window; one attempt cut from 366.8 s to 167.2 s after merging).
 
     An earlier version MERGED clusters that shared >= ``min_com_phases`` picks

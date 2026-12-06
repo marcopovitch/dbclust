@@ -5,7 +5,7 @@ merge_cluster_with_common_phases() (clusterize.py) absorbs each new-window
 cluster into the FIRST carried-over cluster that matches and then breaks, so
 the same new-window community can leave its picks duplicated across several
 carried-over clusters. With the window overlap re-reading the same picks at
-every boundary, those duplicates persist until PyOcto (PERF_pyocto_duplicate_picks.md:
+every boundary, those duplicates persist until PyOcto (notes/analyses/PERF_pyocto_duplicate_picks.md:
 478/1622 picks, 29 %, in one window; one PyOcto attempt cut from 366.8 s to 167.2 s
 after merging). dbclust2pyocto() must make sure no pick is handed to PyOcto twice.
 
