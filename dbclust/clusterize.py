@@ -1666,7 +1666,7 @@ class Clusterize(object):
             f"(len={len(self.clusters_stability)}) — defaulting to {ORPHAN_STABILITY}"
         )
         # Unknown stability must not let a cluster pass stability-based
-        # overrides (see AGENTS.md, cluster_stability).
+        # overrides: never default to 1.0.
         return ORPHAN_STABILITY
 
     def _has_reserve_s_candidates(self, cluster, station_phase_sets) -> bool:

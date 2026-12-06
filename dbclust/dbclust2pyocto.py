@@ -2313,7 +2313,9 @@ def filter_incoherent_ps_pairs(
     one cannot be determined from the pair alone. PyOcto assigns at most
     one P and one S per station (NET.STA) to an event, so a station never
     holds an alternative coherent pair here. Keeping only the pick with the
-    smaller PyOcto residual was measured and rejected (see AGENTS.md).
+    smaller PyOcto residual was measured and rejected: the two picks of a
+    dropped pair almost always end up together (same event, another event
+    or none), so keeping one would mostly keep foreign picks.
 
     `external_candidates` covers the case where PyOcto assigned only one of
     a same-station P/S pair to this origin (the other stayed unassigned or
