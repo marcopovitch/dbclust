@@ -108,7 +108,7 @@ def _tolerance_candidates(original_tolerance, tolerance_steps, min_tolerance):
 def adjust_associator_tolerance(
     myclust,
     cfg,
-    tolerance_steps={1: 0.5, 0: 0.1},
+    tolerance_steps=None,
     min_tolerance=0.5,
     include_noise_in_aggregation=False,
     log_level=logging.INFO,
@@ -141,8 +141,8 @@ def adjust_associator_tolerance(
     Args:
         myclust (Clusterize): The cluster object to process.
         cfg: Configuration object containing associator and other settings.
-        tolerance_steps (dict): Dictionary with ranges and step sizes, e.g.,
-                                {1: 0.5, 0: 0.1}.
+        tolerance_steps (dict): Dictionary with ranges and step sizes;
+                                None means {1: 0.5, 0: 0.1}.
         min_tolerance (float): Minimum allowed pick match tolerance.
         include_noise_in_aggregation (bool): If True, HDBSCAN noise picks are included
             in the pool of picks available for re-injection. Defaults to False.
@@ -152,6 +152,8 @@ def adjust_associator_tolerance(
         Clusterize or None: Returns the processed cluster if successful,
                             otherwise returns None.
     """
+    if tolerance_steps is None:
+        tolerance_steps = {1: 0.5, 0: 0.1}
     # Work on a private copy: cfg (hence its associator) is shared by every
     # task of a thread-based executor (parsl_thread), and two tasks changing
     # pick_match_tolerance on the same object would corrupt each other's

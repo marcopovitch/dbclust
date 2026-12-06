@@ -91,7 +91,6 @@ def deduplicate_cross_partition_events(
             ev_auto_picks[ev].add((sta, phase[0] if phase else '', ptime))
 
     # Find duplicate pairs in Python
-    ev_ids = sorted(set(ev_catalog_ids) | set(ev_auto_picks))
     pair_shared: dict = {}  # (ev1, ev2) → n_shared
 
     # Criterion 1: shared source_event_ids (manual)
@@ -252,12 +251,15 @@ def detect_suspicious_duplicates(
     max_pick_dt_s: float = 0.5,
     max_dist_km: float = 15.0,
     min_conflict_stations: int = 2,
+    max_origin_dt_s: float = 5.0,
 ) -> list:
     """Detect same-window Leiden fragment duplicates caused by manual/automatic pick conflicts.
 
     Two events are suspicious if they share >= min_conflict_stations stations where one
     event has an automatic pick and the other a manual pick on the same phase within
     max_pick_dt_s seconds, AND their hypocentres are within max_dist_km of each other.
+    Only events whose origin times differ by at most max_origin_dt_s seconds are
+    compared: pairs further apart in time are never flagged.
 
     Unlike cross-partition duplicates these events cannot be safely removed automatically
     — they require manual review. A WARNING is logged for each suspicious pair.
@@ -287,7 +289,6 @@ def detect_suspicious_duplicates(
 
     # Step 1: find candidate pairs from origins — bbox pre-filter then exact distance
     bbox_deg = max_dist_km / 60.0
-    max_origin_dt_s = 5.0
     # Sort by origin time and compare each event only with those within
     # max_origin_dt_s after it (sliding window): linear instead of comparing
     # every pair of the catalog.

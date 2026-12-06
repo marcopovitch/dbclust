@@ -661,9 +661,6 @@ class NllLoc(object):
             )
         )
 
-        # keep track of cluster affiliation
-        self.event_cluster_mapping = {}
-
         # localization only if is nll_obs_file provided at init level
         if self.nll_obs_file:
             try:
@@ -679,32 +676,6 @@ class NllLoc(object):
         else:
             self.catalog = Catalog()
         self.nb_events = len(self.catalog)
-
-    @staticmethod
-    def check_stations_with_P_and_S(
-        event: Event, origin: Origin, min_count: int
-    ) -> int:
-        """
-        Counts the number of stations that have both a P and an S phase.
-
-        Returns that count (min_count is unused but kept for API compatibility).
-        """
-        phase_types = {}
-        for arrival in origin.arrivals:
-            if arrival.time_weight is not None and isclose(
-                arrival.time_weight, 0, abs_tol=time_weight_tolerance
-            ):
-                continue
-            pick = get_pick_from_arrival(event, arrival)
-            if pick is None:
-                continue
-            wfid = pick.waveform_id
-            station_name = f"{wfid.network_code}.{wfid.station_code}"
-            phase_type = arrival.phase[0]  # first letter: P or S
-
-            phase_types.setdefault(station_name, set()).add(phase_type)
-
-        return sum(1 for types in phase_types.values() if {"P", "S"} <= types)
 
     def get_origin_station_score(self, event: Event, origin: Origin) -> float:
         """Station score: P+S native = 2.0, P-only = 1.0, S-only = 0.5.
@@ -3299,7 +3270,6 @@ class NllLoc(object):
         cleaned_by_polygon = 0
         cleaned_by_nll = 0
         cleaned_by_residual = 0
-        cleaned_by_gap_dist = 0
         cleaned_by_cutoff = 0
 
         arrival_to_delete = []
@@ -4122,32 +4092,6 @@ class NllLoc(object):
         return outlier_arrivals
 
 
-    def show_localizations(self, output: str = "stdout", log_level: int = logging.INFO) -> None:
-        """Show all localizations in the catalog.
-
-        Args:
-            output: Output destination, either "stdout" or "logger"
-            log_level: Logging level to use when output="logger" (default: logging.INFO)
-        """
-        lines = []
-        lines.append("%d events in catalog:" % len(self.catalog))
-        lines.append("Text, T0, lat, lon, depth(m), RMS, sta_count, phase_count, gap1, gap2")
-        for e in self.catalog.events:
-            try:
-                nll_obs = self.event_cluster_mapping[e.resource_id.id]
-            except KeyError:
-                nll_obs = ""
-            lines.extend(format_event(e, nll_obs))
-
-        # Output the buffer
-        if output == "logger":
-            for line in lines:
-                logger.log(log_level, line)
-        else:
-            for line in lines:
-                print(line)
-
-
 def get_pick_from_arrival(event: Event, arrival: Arrival) -> Pick:
     """
     Retrieve a Pick object from given Arrival in a given Event.
@@ -4281,11 +4225,6 @@ def format_origin(o: Origin, txt: str) -> str:
             ],
         )
     )
-
-
-def show_origin(o: Origin, txt: str) -> None:
-    """Print origin information to stdout."""
-    print(format_origin(o, txt))
 
 
 def show_bulletin(

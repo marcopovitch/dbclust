@@ -4,15 +4,11 @@ import argparse
 import json
 import os
 import sys
-from math import isclose
 from pathlib import Path
 
 import pandas as pd
 from obspy import Catalog
 from obspy import read_events
-
-# set time_weight tolerance
-time_weight_tolerance = 0.01
 
 
 # export phase relabeling info to dataframe
@@ -63,13 +59,6 @@ def export_phase_relabeling(cat: Catalog = None) -> pd.DataFrame:
             continue
 
         for arrival in origin.arrivals:
-            if getattr(arrival, "time_weight", None) is not None and isclose(
-                arrival.time_weight, 0, abs_tol=time_weight_tolerance
-            ):
-                used = False
-            else:
-                used = True
-
             pick = next(
                 (p for p in event.picks if p.resource_id == arrival.pick_id), None
             )

@@ -8,7 +8,6 @@ from typing import Optional, Tuple
 import numpy as np
 from geopy.distance import geodesic
 from obspy.core.event import Event
-from scipy.special import erf
 from scipy.special import expit
 
 from dbclust.constants import KM_PER_DEGREE
@@ -33,67 +32,6 @@ def haversine_distance(lat1, lon1, lat2, lon2):
     except Exception as e:
         logger.error(f"Error calculating distance: {str(e)}")
         return float("inf")
-
-
-def chauvenet_filter(data) -> np.ndarray:
-    """
-    Filters out data points that do not meet Chauvenet's criterion.
-
-    Args:
-        data (array-like): Array of RMS values.
-
-    Returns:
-        filtered_data (numpy.ndarray): Array of data points that meet Chauvenet's criterion.
-    """
-    # Convert to a numpy array for easier computation
-    data = np.array(data)
-
-    # Calculate mean and standard deviation
-    mean = np.mean(data)
-    std_dev = np.std(data)
-    N = len(data)
-
-    # Handle edge case: if std_dev is 0, all points are identical
-    if std_dev == 0:
-        return data
-
-    # Calculate the threshold probability
-    threshold_prob = 1.0 / (2 * N)
-
-    # Calculate Z-scores for each data point
-    z_scores = np.abs(data - mean) / std_dev
-
-    # Calculate the two-tailed probability for each Z-score
-    probs = 1 - (erf(z_scores / np.sqrt(2)))
-
-    # Apply Chauvenet's criterion
-    filtered_data = data[probs >= threshold_prob]
-
-    return filtered_data
-
-
-def normalize_rms(
-    rms, num_stations, avg_distance, azimuthal_gap, alpha=0.01, beta=0.01
-):
-    """
-    Normalize the RMS to evaluate the localization quality.
-
-    Parameters:
-    - rms : float, the RMS of the localization.
-    - num_stations : int, the number of seismic stations used.
-    - avg_distance : float, the average or median distance of the stations to the epicenter (in km).
-    - azimuthal_gap : float, the azimuthal gap (in degrees).
-    - alpha : float, weighting factor for the distance.
-    - beta : float, weighting factor for the azimuthal gap.
-
-    Returns:
-    - float, the normalized RMS.
-    """
-    return rms / (
-        (num_stations ** (1 / 10))
-        * (1 + alpha * avg_distance)
-        * (1 + beta * azimuthal_gap)
-    )
 
 
 def classify_event(

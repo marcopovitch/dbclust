@@ -33,62 +33,6 @@ def safe_deduplicate_picks_by_time(*args, **kwargs):
         return deduplicate_picks_by_time(*args, **kwargs)
 
 
-def get_index(group: pd.DataFrame, debug=False) -> int:
-    """
-    Determines the index of the pick with the highest phase_score.
-    If there are multiple picks with the highest score, it returns the index of the median phase_time,
-    giving preference to manually evaluated picks.
-
-    Args:
-        group (GroupBy): A group of picks associated with a single station and phase (P|S).
-        debug (bool, optional): If True, outputs debug information. Defaults to False.
-
-    Returns:
-        int: The index of the chosen pick.
-    """
-    max_value = group["phase_score"].max()
-    max_value_indices = group[group["phase_score"] == max_value].index
-    if len(max_value_indices) == 1:
-        # only one absolute max
-        max_index = max_value_indices[0]
-        if debug:
-            max_value = group.loc[max_index, "phase_score"]
-            logger.debug(
-                f"Preprocessing pick: nb picks {len(group)}, proba max {len(group)}: max_index={max_index} max_value={max_value}"
-            )
-        return max_index
-    else:
-        # multiple picks with the highest phase_score
-
-        # check if there are manual picks
-        if "phase_evaluation" in group.columns:
-            manual_df = group[group["phase_evaluation"] == "manual"]
-        else:
-            manual_df = pd.DataFrame()
-
-        # prioritize manual picks
-        if len(manual_df) >= 1:
-            # get the index of the phase_time median pick
-            median_index = (
-                manual_df["phase_time"].sort_values().index[len(manual_df) // 2]
-            )
-            if debug:
-                median_value = manual_df.loc[median_index, "phase_time"]
-                logger.debug(
-                    f"Preprocessing pick: nb picks {len(group)}, median manual {len(manual_df)}: median_index={median_index} median_value={median_value}"
-                )
-            return median_index
-        else:
-            # no manual pick, get the index of the phase_time median pick
-            median_index = group["phase_time"].sort_values().index[len(group) // 2]
-            if debug:
-                median_value = group.loc[median_index, "phase_time"]
-                logger.debug(
-                    f"cluster nb picks {len(group)}, median other {len(group)}: median_index={median_index} median_value={median_value}"
-                )
-            return median_index
-
-
 def deduplicate_picks_by_time(
     df: pd.DataFrame, P_delta_time: float, S_delta_time: float
 ) -> pd.DataFrame:
@@ -128,7 +72,7 @@ def deduplicate_picks_by_time(
     # phase family: sorted by (station, time), a new group starts when the
     # station changes or when the gap to the previous pick exceeds eps.
     # Chaining consecutive gaps <= eps gives exactly DBSCAN's connected
-    # components. One pick is kept per group, chosen as get_index() does.
+    # components. One pick is kept per group (see _select_one_pick_per_time_group).
     parts = []
     for phase, eps in (("P", P_delta_time), ("S", S_delta_time)):
         phase_df = df[df["phase_type"].str.contains(phase)]
@@ -150,7 +94,7 @@ def _select_one_pick_per_time_group(phase_df: pd.DataFrame, eps: float) -> pd.Da
     """Keep one pick per group of picks at most ``eps`` seconds apart (chained)
     on the same station.
 
-    Choice within a group (same rule as get_index()): the pick with the
+    Choice within a group: the pick with the
     highest phase_score if it is unique; otherwise the median-time pick of
     the group's manual picks if there are any, else of the whole group.
     Returned rows are ordered by (station_id, phase_time).

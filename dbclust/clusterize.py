@@ -408,24 +408,16 @@ def merge_cluster_with_common_phases(
         )
         for i in c1_order:
             c1 = clusters1.clusters[i]
-            # Count common phases using hash equality
+            # Count common phases: Phase.__hash__ is the (network, station,
+            # phase family, time) identity and ignores event_id.
             common_count = sum((Counter(c1) & Counter(c2)).values())
-            # Also count spatiotemporal matches (station+phase+time, ignoring event_id)
-            # Used as fallback when Phase.__hash__ differs due to event_id mismatch
-            c1_keys = {
-                (p.network, p.station, p.phase[0].upper(), p.time.datetime) for p in c1
-            }
-            c2_keys = {
-                (p.network, p.station, p.phase[0].upper(), p.time.datetime) for p in c2
-            }
-            spatio_count = len(c1_keys & c2_keys)
             c1_times = sorted(p.time for p in c1)
             c1_t0 = c1_times[0] if c1_times else None
             c1_t1 = c1_times[-1] if c1_times else None
             c1_eids = [p.event_id for p in c1 if p.event_id]
             logger.debug(
                 f"  vs c1[{i}] [{c1_t0} .. {c1_t1}] {len(c1)} picks, {len(c1_eids)} with event_id "
-                f"=> hash_common={common_count}, spatio_common={spatio_count}"
+                f"=> common={common_count}"
             )
 
             # Check for shared event IDs
@@ -438,15 +430,10 @@ def merge_cluster_with_common_phases(
             )
 
             # Merge clusters if conditions are met
-            # spatio_count is used as fallback when Phase.__hash__ differs due to event_id mismatch
-            if (
-                common_count >= min_com_phases
-                or spatio_count >= min_com_phases
-                or eventid_shared
-            ):
+            if common_count >= min_com_phases or eventid_shared:
                 logger.debug(
                     f"Merging cluster from clusters2 into clusters1: "
-                    f"picks shared: {common_count}, spatio_shared: {spatio_count}, event ID shared: {eventid_shared}"
+                    f"picks shared: {common_count}, event ID shared: {eventid_shared}"
                 )
                 # Deduplicate by physical pick identity, preferring picks with event_id over those without
                 seen: dict = {}
