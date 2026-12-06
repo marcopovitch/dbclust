@@ -97,20 +97,31 @@ def main():
 
     # Merge contributing catalogs into main catalog
     logger.info("Starting merge process...")
+    # Lookups by resource id, built once (a scan per CSV row was O(rows x events)).
+    # The last event wins for the main catalog, as the former .pop() did;
+    # contributing events keep their catalog order.
+    main_by_id = {e.resource_id.id: e for e in mycat.events}
+    contrib_by_id = {}
+    for pos, e in enumerate(contributing_cat.events):
+        contrib_by_id.setdefault(e.resource_id.id, []).append((pos, e))
     for index, row in df.iterrows():
         # Get the main event_id from the merge_info_file
         myevent_id = row["event_id"]
 
         # Get the main event from the main catalog
-        try:
-            myevent = [e for e in mycat.events if e.resource_id.id == myevent_id].pop()
-        except IndexError:
+        myevent = main_by_id.get(myevent_id)
+        if myevent is None:
             logger.warning(f"Event {myevent_id} not found in main catalog. Skipping.")
             continue
 
         # Get contributing events from the contributing catalogs
         agencies_event_list = row["agencies_list"].split()
-        events = [e for e in contributing_cat.events if e.resource_id.id in agencies_event_list]
+        events = [
+            e
+            for _, e in sorted(
+                pe for rid in set(agencies_event_list) for pe in contrib_by_id.get(rid, [])
+            )
+        ]
 
         if not events:
             logger.warning(f"No contributing events found for {myevent_id}. Skipping.")

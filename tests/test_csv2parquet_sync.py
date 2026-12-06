@@ -461,3 +461,35 @@ def test_conversion_failure_leaves_dataset_and_manifest_untouched(tmp_path):
         )
 
     assert not os.path.exists(os.path.join(output, "year=2025"))
+
+
+def test_paths_with_an_apostrophe(tmp_path):
+    # Paths are interpolated into DuckDB SQL: an apostrophe must be escaped.
+    base = tmp_path / "l'apostrophe"
+    csv_dir = base / "csv"
+    csv_dir.mkdir(parents=True)
+    make_csv(csv_dir / "a.csv", [default_row("2025-03-01T10:00:00")])
+    output = str(base / "out.pq")
+    for _ in range(2):  # second run goes through the republish path
+        make_csv(csv_dir / "a.csv", [default_row("2025-03-01T10:00:00"),
+                                     default_row("2025-03-02T10:00:00")])
+        run_sync(
+            output=output,
+            directory=str(csv_dir),
+            explicit_inputs=None,
+            sync_mode=True,
+            dry_run=False,
+            verify=False,
+            batch_size=500,
+            max_workers=1,
+        )
+    assert count_partition_files(output, 2025, 3) == 1
+    conn = duckdb.connect()
+    try:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM read_parquet(?)",
+            [os.path.join(output, "year=2025", "month=3", "*.parquet")],
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert n == 2

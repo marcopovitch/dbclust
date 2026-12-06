@@ -9,6 +9,12 @@ import duckdb
 import tqdm
 
 
+def _sql_str(value) -> str:
+    """SQL string literal for DuckDB: single quotes doubled, so a path with
+    an apostrophe neither breaks nor alters the query."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 def convert_csv_to_parquet_duckdb(
     csv_files: List[str],
     parquet_dir: str,
@@ -24,7 +30,7 @@ def convert_csv_to_parquet_duckdb(
     """
     conn = duckdb.connect()
     try:
-        files_list = ", ".join([f"'{f}'" for f in csv_files])
+        files_list = ", ".join(_sql_str(f) for f in csv_files)
 
         # write each batch to a separate parquet file (no partitioning here)
         sql = f"""
@@ -54,7 +60,7 @@ def convert_csv_to_parquet_duckdb(
                     header = true
                 )
             )
-            TO '{parquet_dir}/batch_{batch_id:06d}.parquet'
+            TO {_sql_str(f'{parquet_dir}/batch_{batch_id:06d}.parquet')}
             (FORMAT 'parquet', COMPRESSION 'snappy');
         """
         conn.execute(sql)
@@ -88,10 +94,10 @@ def merge_parquet_partitions(parquet_file_in: str, parquet_file_out: str) -> Non
                     agency,
                     year(phase_time) as year,
                     month(phase_time) as month
-                FROM read_parquet('{parquet_file_in}/*.parquet')
+                FROM read_parquet({_sql_str(f'{parquet_file_in}/*.parquet')})
                 ORDER BY phase_time
             )
-            TO '{parquet_file_out}'
+            TO {_sql_str(parquet_file_out)}
             (FORMAT 'parquet', PARTITION_BY (year, month), COMPRESSION 'snappy');
         """
         conn.execute(sql)

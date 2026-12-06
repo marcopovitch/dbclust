@@ -25,6 +25,12 @@ from typing import Tuple
 import duckdb
 import tqdm
 
+
+def _sql_str(value) -> str:
+    """SQL string literal for DuckDB: single quotes doubled, so a path with
+    an apostrophe neither breaks nor alters the query."""
+    return "'" + str(value).replace("'", "''") + "'"
+
 CSV_COLUMNS = {
     "station_id": "VARCHAR",
     "channel": "VARCHAR",
@@ -293,7 +299,7 @@ def convert_batch_to_staging(
             selects.append(
                 f"""
                 SELECT
-                    '{csv_id}' AS _csv_id,
+                    {_sql_str(csv_id)} AS _csv_id,
                     station_id,
                     channel,
                     phase_type,
@@ -303,7 +309,7 @@ def convert_batch_to_staging(
                     phase_method,
                     event_id,
                     agency
-                FROM read_csv(['{path}'], columns = {CSV_COLUMNS!r}, header = true)
+                FROM read_csv([{_sql_str(path)}], columns = {CSV_COLUMNS!r}, header = true)
                 """
             )
         union_sql = " UNION ALL BY NAME ".join(selects)
@@ -312,7 +318,7 @@ def convert_batch_to_staging(
                 SELECT *, year(phase_time) AS year, month(phase_time) AS month
                 FROM ({union_sql})
             )
-            TO '{staging_dir}'
+            TO {_sql_str(staging_dir)}
             (FORMAT 'parquet', PARTITION_BY (year, month), COMPRESSION 'snappy');
         """
         conn.execute(sql)
@@ -357,13 +363,13 @@ def republish_partition(
     if has_existing:
         exclusion_clause = ""
         if excluded_csv_ids:
-            ids_list = ", ".join(f"'{cid}'" for cid in excluded_csv_ids)
+            ids_list = ", ".join(_sql_str(cid) for cid in excluded_csv_ids)
             exclusion_clause = f"WHERE _csv_id NOT IN ({ids_list})"
         select_parts.append(
-            f"SELECT * EXCLUDE (year, month) FROM read_parquet(['{existing_file}']) {exclusion_clause}"
+            f"SELECT * EXCLUDE (year, month) FROM read_parquet([{_sql_str(existing_file)}]) {exclusion_clause}"
         )
     if staging_parquet_files:
-        staged_list = ", ".join(f"'{f}'" for f in staging_parquet_files)
+        staged_list = ", ".join(_sql_str(f) for f in staging_parquet_files)
         select_parts.append(
             f"SELECT * EXCLUDE (year, month) FROM read_parquet([{staged_list}])"
         )
@@ -376,12 +382,12 @@ def republish_partition(
             COPY (
                 {union_sql}
             )
-            TO '{tmp_file}'
+            TO {_sql_str(tmp_file)}
             (FORMAT 'parquet', COMPRESSION 'snappy');
             """
         )
         row_count, min_phase_time, max_phase_time = conn.execute(
-            f"SELECT COUNT(*), MIN(phase_time), MAX(phase_time) FROM read_parquet('{tmp_file}')"
+            f"SELECT COUNT(*), MIN(phase_time), MAX(phase_time) FROM read_parquet({_sql_str(tmp_file)})"
         ).fetchone()
     finally:
         conn.close()
@@ -547,7 +553,7 @@ def run_sync(
         try:
             for batch_dir in batch_dirs:
                 count = conn.execute(
-                    f"SELECT COUNT(*) FROM read_parquet('{batch_dir}/**/*.parquet')"
+                    f"SELECT COUNT(*) FROM read_parquet({_sql_str(f'{batch_dir}/**/*.parquet')})"
                 ).fetchone()[0]
                 if count == 0:
                     raise RuntimeError(f"Batch {batch_dir} produced zero rows, aborting run.")
@@ -575,7 +581,7 @@ def run_sync(
                 rows = conn.execute(
                     f"""
                     SELECT _csv_id, printf('%04d-%02d', year, month) AS partition_key, COUNT(*) AS n
-                    FROM read_parquet('{staging_root}/**/*.parquet')
+                    FROM read_parquet({_sql_str(f'{staging_root}/**/*.parquet')})
                     GROUP BY _csv_id, year, month
                     """
                 ).fetchall()

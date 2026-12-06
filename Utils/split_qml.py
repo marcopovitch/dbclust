@@ -28,13 +28,12 @@ def process_month(cat: Catalog, year: int, month: int, output_dir: str, split_by
 
     if split_by_event:
         # split the catalog by events and write each event in year/month directory
+        # Directory of the month cat.filter selected the event for (filter
+        # uses the preferred origin; origins[0] may be another month).
+        path = f"{output_dir}/{year}/{month:02d}"
+        os.makedirs(path, exist_ok=True)
         for e in month_cat.events:
             event_id = e.resource_id.id.split("/")[-1]
-            year = e.origins[0].time.year
-            # month zero padded
-            month = f"{e.origins[0].time.month:02d}"
-            os.makedirs(f"{output_dir}/{year}/{month}", exist_ok=True)
-            path = f"{output_dir}/{year}/{month}"
             event_file = f"{path}/{event_id}.qml"
             e.write(event_file, format="QUAKEML")
     else:
@@ -54,7 +53,14 @@ def split(filename: str, output_dir: str, n_jobs: int = 4, split_by_event=False)
 
     # split catalog by year and month using cat.filter on time attribute
     # get the min and max years from the events in catalog
-    time_list = [ev.origins[0].time for ev in cat]
+    # same origin as cat.filter (preferred, else the first); events without
+    # origin are never selected by the time filter
+    time_list = [
+        (ev.preferred_origin() or ev.origins[0]).time for ev in cat if ev.origins
+    ]
+    if not time_list:
+        print("No event with an origin, nothing to split")
+        return
     min_year = min(time_list).year
     max_year = max(time_list).year
 

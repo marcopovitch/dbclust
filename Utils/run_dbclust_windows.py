@@ -127,8 +127,10 @@ def generate_config(
     #   !join [*DATA, "/runs/", *RUN_ID, "/db"]
     # Both must end up as dest_dir/<run_id>/db (see db_path in main()).
     abs_run = str(dest_dir / run_id)
-    text, n_joined = DATA_RUNS_RUNID_RE.subn(f'"{abs_run}"', text)
-    text, n_root = RUNS_PATH_RE.subn(f'"{abs_run}"', text)
+    # A function replacement: a str one would interpret backslashes in the path.
+    quoted_run = f'"{abs_run}"'
+    text, n_joined = DATA_RUNS_RUNID_RE.subn(lambda _m: quoted_run, text)
+    text, n_root = RUNS_PATH_RE.subn(lambda _m: quoted_run, text)
     if n_joined + n_root == 0:
         raise RuntimeError('Could not patch "/runs/" output paths in template')
 
@@ -278,7 +280,7 @@ def check_log(log_path: Path) -> tuple[bool, str]:
     return True, "no OOM markers"
 
 
-def final_window_done(log_path: Path, n_windows: int) -> tuple[bool, str]:
+def final_window_done(log_path: Path) -> tuple[bool, str]:
     """Check the log for the last internal window extraction marker."""
     if not log_path.exists():
         return False, "log not found"
@@ -402,7 +404,7 @@ def main() -> int:
         log_ok, log_detail = check_log(log_path)
         if not log_ok:
             overall = False
-        win_ok, win_detail = final_window_done(log_path, 1)
+        win_ok, win_detail = final_window_done(log_path)
         if not win_ok:
             overall = False
 

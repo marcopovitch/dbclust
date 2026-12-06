@@ -226,7 +226,6 @@ def export_phasenet_to_parquet(
     # handle the partition
     df["year"] = df["phase_time"].dt.year
     df["month"] = df["phase_time"].dt.month
-    df["day"] = df["phase_time"].dt.day
 
     col_order = [
         "station_id",
@@ -239,7 +238,7 @@ def export_phasenet_to_parquet(
         "event_id",
         "agency",
     ]
-    col_order += ["year", "month", "day"]
+    col_order += ["year", "month"]
     df = df[col_order]
 
     # Export the partitioned Dask DataFrame to a Parquet file
@@ -249,7 +248,9 @@ def export_phasenet_to_parquet(
         compression="snappy",
         append=True,
         write_index=False,
-        partition_on=["year", "month", "day"],
+        # Same (year, month) layout as export_dbclust_to_parquet and
+        # csv2parquet: both exports may append to one dataset.
+        partition_on=["year", "month"],
     )
 
 
@@ -267,7 +268,7 @@ def export_dbclust_to_parquet(
     df = dd.read_csv(inputfile, dtype={"event_id": str})
     if len(df) == 0:
         logger.warning(f"No data found in file {inputfile}, skipping ...")
-        return df
+        return
 
     # Convert 'phase_time' to datetime and remove timezone
     # limits to 10^-4 seconds same as NLL
