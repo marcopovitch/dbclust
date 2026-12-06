@@ -59,9 +59,11 @@ class FilesConfig:
     tmp_path: str
     obs_path: str
     automatic_cleanup_tmp: bool
-    # YAML anchor only (run_id: &RUN_ID "..."), reused by the output paths
-    # through !join; not read by the code.
+    # YAML anchors only (run_id: &RUN_ID "...", run_root: &RUN_ROOT "..."),
+    # reused by the output paths through !join; not read by the code. The
+    # test harness (Utils/run_dbclust_windows.py) rewrites both lines.
     run_id: Optional[str] = None
+    run_root: Optional[str] = None
     # Run tracking (formerly parallel.*).
     # Per-task application log directory (dbclust_task_*.log). Can be long and
     # nested (e.g. under a per-run directory): it is a plain directory, not

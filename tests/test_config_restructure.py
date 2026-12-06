@@ -113,10 +113,14 @@ def test_unknown_keys_reported_with_full_path():
     assert "nonsense" in msg
 
 
-def test_pick_path_and_file_run_id_are_accepted():
-    """Anchors kept in the YAML (pick.path, file.run_id) are declared keys."""
+def test_anchor_keys_are_accepted():
+    """Anchors kept in the YAML (pick.path, file.run_id, file.run_root) are
+    declared keys."""
     _, unknown = config_key_errors(
-        {"pick": {"path": "/x"}, "file": {"run_id": "r", "data_path": "/d"}}
+        {
+            "pick": {"path": "/x"},
+            "file": {"run_id": "r", "run_root": "/runs/", "data_path": "/d"},
+        }
     )
     assert unknown == []
 
