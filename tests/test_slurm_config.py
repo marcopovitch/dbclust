@@ -1,4 +1,4 @@
-"""slurm.cores_per_node may be null and slurm.cores_per_worker is passed to Parsl.
+"""parallel.slurm.cores_per_node may be null and cores_per_worker is passed to Parsl.
 
 - cores_per_node null: the Slurm submit script requests no --cpus-per-task and
   exports no PARSL_CORES, so Parsl counts the CPUs of the (exclusive) node it
@@ -22,9 +22,11 @@ def _executor(**slurm_kw):
     ex = ParslSlurmExecutor.__new__(ParslSlurmExecutor)
     slurm = from_dict(
         data_class=SlurmConfig,
-        data={"enabled": True, "account": "acc", "walltime": "01:00:00", **slurm_kw},
+        data={"account": "acc", "walltime": "01:00:00", **slurm_kw},
     )
-    ex.cfg = SimpleNamespace(slurm=slurm, parallel=SimpleNamespace(parsl_run_dir=None))
+    ex.cfg = SimpleNamespace(
+        parallel=SimpleNamespace(slurm=slurm, parsl=SimpleNamespace(run_dir=None))
+    )
     return ex
 
 
@@ -41,11 +43,11 @@ def _submit_script(tmp_path, monkeypatch, **slurm_kw) -> str:
 
 
 def test_config_accepts_null_cores_and_fractional_worker():
-    s = _executor(cores_per_node=None, cores_per_worker=0.85).cfg.slurm
+    s = _executor(cores_per_node=None, cores_per_worker=0.85).cfg.parallel.slurm
     assert s.cores_per_node is None and s.cores_per_worker == 0.85
     # YAML integers are accepted for the float field; default stays 1
-    assert _executor(cores_per_worker=1).cfg.slurm.cores_per_worker == 1
-    assert _executor().cfg.slurm.cores_per_worker == 1.0
+    assert _executor(cores_per_worker=1).cfg.parallel.slurm.cores_per_worker == 1
+    assert _executor().cfg.parallel.slurm.cores_per_worker == 1.0
 
 
 @pytest.mark.parametrize("kw", [{"cores_per_worker": 0}, {"cores_per_node": 0}])

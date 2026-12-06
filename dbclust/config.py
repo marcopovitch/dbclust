@@ -9,12 +9,16 @@ import warnings
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import fields
+from dataclasses import is_dataclass
 from datetime import datetime
 from typing import Dict
 from typing import List
 from typing import Optional
 from typing import Tuple
 from typing import Union
+from typing import get_args
+from typing import get_origin
+from typing import get_type_hints
 from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import urlopen
@@ -24,6 +28,7 @@ import geopandas as gpd
 import pandas as pd
 import pyproj
 import yaml
+from dacite import Config as DaciteConfig
 from dacite import from_dict
 from obspy import Inventory
 from obspy import read_inventory
@@ -54,6 +59,18 @@ class FilesConfig:
     tmp_path: str
     obs_path: str
     automatic_cleanup_tmp: bool
+    # YAML anchor only (run_id: &RUN_ID "..."), reused by the output paths
+    # through !join; not read by the code.
+    run_id: Optional[str] = None
+    # Run tracking (formerly parallel.*).
+    # Per-task application log directory (dbclust_task_*.log). Can be long and
+    # nested (e.g. under a per-run directory): it is a plain directory, not
+    # used for IPC sockets. Used by every executor.
+    worker_log_dir: Optional[str] = "/tmp/dbclust_logs"
+    task_profiles_path: Optional[str] = None  # Path to task_profiles.csv
+    # Stable reference for the longest-first task sort
+    task_profiles_reference_path: Optional[str] = None
+    execution_summary_path: Optional[str] = None  # Path to execution_summary.csv
 
     def __post_init__(self):
         if not os.path.isdir(self.data_path):
@@ -90,6 +107,9 @@ class PickConfig:
     # Geographic extent filter (optional)
     # bbox: {"min_lat": float, "max_lat": float, "min_lon": float, "max_lon": float}
     bbox: Optional[Dict[str, float]] = None
+    # YAML anchor only (path: &PICK_PATH "..."), reused by filenames through
+    # !join; not read by the code.
+    path: Optional[str] = None
 
     def __post_init__(self) -> None:
         # Validate geographic extent parameters
@@ -461,6 +481,49 @@ class TimeConfig:
 
     time_window: int  # minutes
     overlap_window: int  # seconds
+    # Duration of each time partition (one task per partition), formerly
+    # time.partition_duration. Part of the resume fingerprint.
+    partition_duration: str = "1D"
+    # Computed by get_time_partitions(), not read from YAML
+    nb_partitions: Optional[int] = None
+    time_partitions: Optional[List] = None
+
+    def get_time_partitions(self, pick_cfg: "PickConfig") -> List:
+        """Split [pick.start, pick.end] into partition_duration slices."""
+        # Convert cleanly to Timestamp and round
+        start = pd.to_datetime(pick_cfg.start).replace(second=0, microsecond=0)
+        original_end = pd.to_datetime(pick_cfg.end)
+
+        end = original_end.replace(second=0, microsecond=0)
+        if original_end > end:
+            end += pd.Timedelta(minutes=1)
+
+        if start >= end:
+            raise ValueError(
+                f"Empty time range: pick start ({start}) must be before pick "
+                f"end ({end})."
+            )
+
+        duration = pd.Timedelta(self.partition_duration)
+        total_duration = end - start
+        nb_full_partitions = math.floor(total_duration / duration)
+        remainder = total_duration % duration
+
+        if remainder > pd.Timedelta(0):
+            nb_full_partitions = nb_full_partitions + 1
+        end = start + nb_full_partitions * duration
+        logger.info(
+            f"start: {start}, end: {end}, duration: {duration}, nb_partitions: {nb_full_partitions}"
+        )
+
+        time_divisions = pd.date_range(
+            start=start, end=end, freq=duration, inclusive="left"
+        ).to_list()
+
+        adjusted_time_divisions = [(s, s + duration) for s in time_divisions]
+        self.nb_partitions = len(time_divisions)
+
+        return adjusted_time_divisions
 
 
 @dataclass
@@ -1452,11 +1515,36 @@ class PyoctoConfig:
         return profil_model
 
 
+EXECUTORS = ("sequential", "parsl_thread", "parsl_hte", "ray", "dask", "parsl_slurm")
+
+# parallel sub-sections each executor reads (the others are ignored, with a
+# warning at startup when present in the YAML).
+EXECUTOR_SUBSECTIONS = {
+    "sequential": set(),
+    "parsl_thread": {"local", "parsl"},
+    "parsl_hte": {"local", "parsl"},
+    "ray": {"local", "ray"},
+    "dask": {"local"},
+    "parsl_slurm": {"parsl", "slurm"},
+}
+
+
+
+def unused_parallel_subsections(yaml_data: dict, executor: str) -> List[str]:
+    """parallel sub-sections present in the YAML that the executor does not read."""
+    parallel = (yaml_data or {}).get("parallel") or {}
+    used = EXECUTOR_SUBSECTIONS.get(executor, set())
+    return [
+        name
+        for name in ("local", "parsl", "ray", "slurm")
+        if name in parallel and name not in used
+    ]
+
+
 @dataclass
 class SlurmConfig:
-    """Configuration for SLURM cluster execution with Parsl."""
+    """Slurm cluster settings (parallel.slurm), used by the parsl_slurm executor."""
 
-    enabled: bool = False
     partition: str = "grant"
     account: Optional[str] = None
     nodes_per_block: int = 1
@@ -1489,60 +1577,36 @@ class SlurmConfig:
             )
         if self.cores_per_node is not None and self.cores_per_node <= 0:
             raise ValueError(
-                f"slurm.cores_per_node must be > 0 or null (got {self.cores_per_node})"
+                f"parallel.slurm.cores_per_node must be > 0 or null "
+                f"(got {self.cores_per_node})"
             )
         if self.cores_per_worker <= 0:
             raise ValueError(
-                f"slurm.cores_per_worker must be > 0 (got {self.cores_per_worker})"
+                f"parallel.slurm.cores_per_worker must be > 0 "
+                f"(got {self.cores_per_worker})"
             )
 
 
 @dataclass
-class ParallelConfig:
+class LocalExecConfig:
+    """Workers on this machine (parallel.local): parsl_thread, parsl_hte, ray, dask."""
+
     n_workers: Optional[int] = None
-    partition_duration: str = "1D"
-    nb_partitions: Optional[int] = None
-    time_partitions: Optional[List] = None
-    # Per-task application log directory (dbclust_task_*.log). Can be long/nested
-    # (e.g. under a per-run directory) since it's a plain directory, not used for
-    # IPC sockets. Used by every executor (ray, dask, parsl_thread, parsl_hte).
-    worker_log_dir: Optional[str] = "/tmp/dbclust_logs"
-    # Ray's own _temp_dir (ray.init(_temp_dir=...)), used for AF_UNIX sockets
-    # (~107-byte path length limit). Keep short and stable — do NOT point this
-    # under a long/nested per-run path, or Ray init can fail on socket errors.
-    ray_temp_dir: Optional[str] = "/tmp/ray"
-    # Directory used by Parsl's HighThroughputExecutor/ThreadPoolExecutor for
-    # its own run_dir (state files + ZMQ IPC Unix-domain sockets for HTE,
-    # ~107-byte path length limit). Same constraint as ray_temp_dir above —
-    # keep short and stable.
-    parsl_run_dir: Optional[str] = "/tmp/parsl"
-    executor: Optional[str] = "parsl_thread"  # parsl_thread, parsl_hte, ray, dask
-    dashboard: bool = False
     oversubscription_factor: int = 5  # workers spend ~80% waiting for NLLoc subprocess
-    task_profiles_path: Optional[str] = None  # Path to task_profiles.csv
-    task_profiles_reference_path: Optional[str] = None  # Stable reference for longest-first sort
-    execution_summary_path: Optional[str] = None  # Path to execution_summary.csv
-    # Copy pyproj's data (proj.db) to node-local storage in each worker
-    # (dbclust/proj_local.py). auto: on for parsl_slurm only; true/false; or a
-    # target directory. Results do not change.
-    local_proj_data: Union[bool, str] = "auto"
 
     def __post_init__(self):
-        if not isinstance(self.local_proj_data, bool) and not (
-            isinstance(self.local_proj_data, str) and self.local_proj_data.strip()
-        ):
-            raise ValueError(
-                "parallel.local_proj_data must be auto, true, false or a directory "
-                f"(got {self.local_proj_data!r})."
-            )
         # null = one worker per CPU; 0 or a negative count is a config error
         # (it used to fall back to cpu_count() silently).
         if self.n_workers is None:
             self.n_workers = os.cpu_count()
-            logger.info(f"parallel.n_workers not set: using {self.n_workers} (CPU count)")
+            # debug: the default section also exists with executors that do
+            # not read it (sequential, parsl_slurm)
+            logger.debug(
+                f"parallel.local.n_workers not set: using {self.n_workers} (CPU count)"
+            )
         elif self.n_workers <= 0:
             raise ValueError(
-                f"parallel.n_workers must be > 0, or null for one per CPU "
+                f"parallel.local.n_workers must be > 0, or null for one per CPU "
                 f"(got {self.n_workers})."
             )
         # Ray divides by it (num_cpus = 1 / factor), other executors used
@@ -1551,54 +1615,130 @@ class ParallelConfig:
             self.oversubscription_factor = 1
         elif self.oversubscription_factor <= 0:
             raise ValueError(
-                f"parallel.oversubscription_factor must be > 0 "
+                f"parallel.local.oversubscription_factor must be > 0 "
                 f"(got {self.oversubscription_factor})."
             )
 
-    def get_time_partitions(
-        self, time_cfg: "TimeConfig", pick_cfg: "PickConfig"
-    ) -> List:
-        # Convert cleanly to Timestamp and round
-        start = pd.to_datetime(pick_cfg.start).replace(second=0, microsecond=0)
-        original_end = pd.to_datetime(pick_cfg.end)
 
-        end = original_end.replace(second=0, microsecond=0)
-        if original_end > end:
-            end += pd.Timedelta(minutes=1)
+@dataclass
+class ParslExecConfig:
+    """Parsl settings (parallel.parsl): parsl_thread, parsl_hte, parsl_slurm."""
 
-        if start >= end:
+    # Parsl's own run_dir (state files + ZMQ IPC Unix-domain sockets for HTE,
+    # ~107-byte path length limit): keep it short and stable, and distinct per
+    # run running at the same time.
+    run_dir: Optional[str] = "/tmp/parsl"
+
+
+@dataclass
+class RayExecConfig:
+    """Ray settings (parallel.ray)."""
+
+    # ray.init(_temp_dir=...), used for AF_UNIX sockets (~107-byte path length
+    # limit). Keep it short and stable: a long per-run path makes Ray init
+    # fail on socket errors.
+    temp_dir: Optional[str] = "/tmp/ray"
+    dashboard: bool = False
+
+
+@dataclass
+class ParallelConfig:
+    # sequential | parsl_thread | parsl_hte | ray | dask | parsl_slurm
+    executor: str = "parsl_thread"
+    local: LocalExecConfig = field(default_factory=LocalExecConfig)
+    parsl: ParslExecConfig = field(default_factory=ParslExecConfig)
+    ray: RayExecConfig = field(default_factory=RayExecConfig)
+    slurm: Optional[SlurmConfig] = None
+    # Copy pyproj's data (proj.db) to node-local storage in each worker
+    # (dbclust/proj_local.py). auto: on for parsl_slurm only; true/false; or a
+    # target directory. Results do not change.
+    local_proj_data: Union[bool, str] = "auto"
+
+    def __post_init__(self):
+        if self.executor not in EXECUTORS:
             raise ValueError(
-                f"Empty time range: pick start ({start}) must be before pick "
-                f"end ({end})."
+                f"parallel.executor must be one of {', '.join(EXECUTORS)} "
+                f"(got {self.executor!r})."
+            )
+        if self.executor == "parsl_slurm" and self.slurm is None:
+            raise ValueError("parallel.executor parsl_slurm needs a parallel.slurm section.")
+        if not isinstance(self.local_proj_data, bool) and not (
+            isinstance(self.local_proj_data, str) and self.local_proj_data.strip()
+        ):
+            raise ValueError(
+                "parallel.local_proj_data must be auto, true, false or a directory "
+                f"(got {self.local_proj_data!r})."
             )
 
-        duration = pd.Timedelta(self.partition_duration)
-        total_duration = end - start
-        nb_full_partitions = math.floor(total_duration / duration)
-        remainder = total_duration % duration
 
-        if remainder > pd.Timedelta(0):
-            nb_full_partitions = nb_full_partitions + 1
-        end = start + nb_full_partitions * duration
-        logger.info(
-            f"start: {start}, end: {end}, duration: {duration}, nb_partitions: {nb_full_partitions}"
-        )
+# Keys moved by the 2026-12 restructuring of file/time/parallel/slurm.
+# Old configs are not read any more: each old key is rejected with its new
+# place (also used by Utils/migrate_config.py).
+MOVED_KEYS = {
+    "slurm": "parallel.slurm",
+    "slurm.enabled": "parallel.executor: parsl_slurm",
+    "parallel.n_workers": "parallel.local.n_workers",
+    "parallel.oversubscription_factor": "parallel.local.oversubscription_factor",
+    "parallel.parsl_run_dir": "parallel.parsl.run_dir",
+    "parallel.ray_temp_dir": "parallel.ray.temp_dir",
+    "parallel.dashboard": "parallel.ray.dashboard",
+    "parallel.partition_duration": "time.partition_duration",
+    "parallel.worker_log_dir": "file.worker_log_dir",
+    "parallel.task_profiles_path": "file.task_profiles_path",
+    "parallel.task_profiles_reference_path": "file.task_profiles_reference_path",
+    "parallel.execution_summary_path": "file.execution_summary_path",
+}
 
-        time_divisions = pd.date_range(
-            start=start, end=end, freq=duration, inclusive="left"
-        ).to_list()
 
-        # adjusted_time_divisions = [
-        #     (s, s + duration + pd.Timedelta(seconds=time_cfg.overlap_window))
-        #     for s in time_divisions
-        # ]
-        # self.nb_partitions = len(adjusted_time_divisions)
-        # return adjusted_time_divisions
+def moved_keys_in(yaml_data: dict) -> List[Tuple[str, str]]:
+    """(old key, new place) for each moved key present in a raw config."""
+    found = []
+    for old, new in MOVED_KEYS.items():
+        node = yaml_data
+        for part in old.split("."):
+            if not isinstance(node, dict) or part not in node:
+                break
+            node = node[part]
+        else:
+            found.append((old, new))
+    return found
 
-        adjusted_time_divisions = [(s, s + duration) for s in time_divisions]
-        self.nb_partitions = len(time_divisions)
 
-        return adjusted_time_divisions
+def _unknown_keys(tp, data, path: str, out: List[str]) -> None:
+    """Append to out the full path of each key of data that tp does not declare."""
+    origin = get_origin(tp)
+    if origin is Union:
+        for arg in get_args(tp):
+            if arg is type(None):
+                continue
+            arg_origin = get_origin(arg) or arg
+            if (is_dataclass(arg) and isinstance(data, dict)) or (
+                arg_origin in (list, dict) and isinstance(data, arg_origin)
+            ):
+                _unknown_keys(arg, data, path, out)
+                return
+        return
+    if origin is list and isinstance(data, list):
+        for i, item in enumerate(data):
+            _unknown_keys(get_args(tp)[0], item, f"{path}[{i}]", out)
+        return
+    if origin is dict and isinstance(data, dict):
+        value_type = get_args(tp)[1] if get_args(tp) else None
+        for k, v in data.items():
+            _unknown_keys(value_type, v, f"{path}.{k}", out)
+        return
+    if is_dataclass(tp) and isinstance(data, dict):
+        hints = get_type_hints(tp)
+        declared = {f.name for f in fields(tp) if f.init}
+        for k, v in data.items():
+            if k not in declared:
+                out.append(f"{path}.{k}")
+            else:
+                _unknown_keys(hints[k], v, f"{path}.{k}", out)
+
+
+
+_STRICT = DaciteConfig(strict=True)
 
 
 @dataclass
@@ -1616,7 +1756,6 @@ class DBClustConfig:
     zones: Zones
     parallel: ParallelConfig
     fdsnws_event: FdsnConfig
-    slurm: Optional[SlurmConfig] = None
     # Reserve S-pick consolidation (opt-in, see ReservePickConfig)
     reserve_pick: Optional[ReservePickConfig] = None
 
@@ -1638,7 +1777,7 @@ class DBClustConfig:
             "station",
         ]
         # Optional config sections (not required in YAML)
-        self.optional_keys = ["slurm", "reserve_pick"]
+        self.optional_keys = ["reserve_pick"]
         # Runtime attribute set by runner, not from YAML
         self.log_level = logging.INFO
         # Runtime attribute set by runner: node-local pyproj data directory
@@ -1672,6 +1811,8 @@ class DBClustConfig:
                 pick_end_override, utc=True
             ).to_pydatetime()
 
+        self._check_keys()
+
         for key, data_class in self.__annotations__.items():
             if self.config_type == "reloc" and key in self.reloc_no_required_keys:
                 # skip some config not needed for reloc
@@ -1689,7 +1830,11 @@ class DBClustConfig:
                     setattr(
                         self,
                         key,
-                        from_dict(data_class=inner_type, data=self.yaml_data[key]),
+                        from_dict(
+                            data_class=inner_type,
+                            data=self.yaml_data[key],
+                            config=_STRICT,
+                        ),
                     )
                 else:
                     # Use default values from dataclass
@@ -1705,7 +1850,9 @@ class DBClustConfig:
                 setattr(
                     self,
                     key,
-                    from_dict(data_class=data_class, data=self.yaml_data[key]),
+                    from_dict(
+                        data_class=data_class, data=self.yaml_data[key], config=_STRICT
+                    ),
                 )
 
         validate_eventid_merge_config(getattr(self, "cluster", None))
@@ -1730,10 +1877,8 @@ class DBClustConfig:
         # )
 
         if config_type != "reloc":
-            # parallel
-            self.parallel.time_partitions = self.parallel.get_time_partitions(
-                self.time, self.pick
-            )
+            # one task per time partition
+            self.time.time_partitions = self.time.get_time_partitions(self.pick)
 
             # Write the fully-resolved config (yaml_data, including any CLI
             # overrides like --pick-start/--pick-end already applied above)
@@ -1747,7 +1892,7 @@ class DBClustConfig:
             # into the file they read or they'd silently fall back to the
             # unmodified pick.start/end (or the full pick data range).
             run_dir = os.path.dirname(
-                self.parallel.task_profiles_path or self.catalog.qml_path
+                self.file.task_profiles_path or self.catalog.qml_path
             )
             self.resolved_config_path = os.path.join(run_dir, "dbclust-config.yml")
             try:
@@ -1796,11 +1941,47 @@ class DBClustConfig:
         # Set default velocity model
         self.quakeml.model_id = self.nll.default_velocity_profile
 
+    def _check_keys(self) -> None:
+        """Reject moved keys (with their new place) and any unknown key.
+
+        dacite ignores unknown keys silently: an old config would load and
+        run with defaults (e.g. a top-level slurm: section ignored, the run
+        starting locally on the login node). Moved keys are reported first,
+        so that their message names the new place.
+        """
+        moved, unknown = config_key_errors(self.yaml_data)
+        if moved:
+            lines = "\n".join(f"  {old} -> {new}" for old, new in moved)
+            raise ValueError(
+                f"{self.filename}: config keys moved (see Utils/migrate_config.py):\n"
+                f"{lines}"
+            )
+        if unknown:
+            raise ValueError(
+                f"{self.filename}: unknown config keys: {', '.join(unknown)}"
+            )
+
     def show(self):
         for key, _ in self.__annotations__.items():
             if self.config_type == "reloc" and key in self.reloc_no_required_keys:
                 continue
             logger.info(f"{key}=\n{pprint.pformat(getattr(self, key), indent=2)}")
+
+
+def config_key_errors(yaml_data: dict) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """Moved keys (old, new place) and unknown keys (full path) of a raw config.
+
+    Used by DBClustConfig and by Utils/migrate_config.py, which checks a
+    migrated file without building the whole config (no pick or station data
+    needed).
+    """
+    moved = moved_keys_in(yaml_data)
+    hints = get_type_hints(DBClustConfig)
+    unknown = [key for key in yaml_data if key not in hints]
+    for key, value in yaml_data.items():
+        if key in hints:
+            _unknown_keys(hints[key], value, key, unknown)
+    return moved, unknown
 
 
 _CONFIG_CACHE: Dict[tuple, "DBClustConfig"] = {}

@@ -4,9 +4,9 @@
 This module provides a unified entry point for running DBClust with
 different parallel execution backends (Parsl, Ray, Dask).
 
-The executor is selected based on configuration:
-- parallel.executor: parsl_thread (default), parsl_hte, ray, dask
-- slurm.enabled: true -> uses parsl_slurm
+The executor is parallel.executor: sequential, parsl_thread (default),
+parsl_hte, ray, dask or parsl_slurm. Each reads its own parallel sub-section
+(local, parsl, ray, slurm).
 
 Usage:
     python -m dbclust.runner -c config.yml
@@ -20,6 +20,7 @@ import os
 import signal
 import sys
 import warnings
+from typing import Tuple
 
 # Prevent thread explosion with numerical libraries (must be set before other imports)
 # Restricted to macOS: on Linux/HPC these are intentionally left unset so that
@@ -32,6 +33,7 @@ if sys.platform == "darwin_disable":
     os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
 from dbclust.config import DBClustConfig
+from dbclust.config import unused_parallel_subsections
 from dbclust.core import dbclust
 from dbclust.executors import get_executor
 from dbclust.executors.base import config_fingerprint
@@ -54,9 +56,9 @@ def run_sequential(cfg: DBClustConfig) -> list:
     Returns:
         List of results from all time partitions.
     """
-    logger.info("Running in sequential mode (n_workers=1)")
+    logger.info("Running in sequential mode")
     results = []
-    for idx, (start, end) in enumerate(cfg.parallel.time_partitions):
+    for idx, (start, end) in enumerate(cfg.time.time_partitions):
         logger.info(f"Processing partition {idx}: {start} -- {end}")
         results.append(dbclust(cfg=cfg, df=None, job_index=idx))
     return results
@@ -119,6 +121,30 @@ def run_parallel(cfg: DBClustConfig) -> list:
             signal.signal(signal.SIGTERM, _old_sigterm[0])
 
 
+def run_processing(cfg: DBClustConfig) -> Tuple[list, bool]:
+    """Run every time partition with parallel.executor.
+
+    Returns the results and whether the run was sequential (no checkpoint).
+    """
+    executor_name = cfg.parallel.executor
+    sequential = executor_name == "sequential"
+    for section in unused_parallel_subsections(cfg.yaml_data, executor_name):
+        logger.warning(f"executor {executor_name}: parallel.{section} is ignored")
+
+    # Node-local copy of pyproj's data: resolved once here, applied by each
+    # worker (parsl_hte/parsl_slurm get it as an argument, the others read it
+    # from cfg), and in this process for executors that run tasks here.
+    cfg.local_proj_dir = resolve_local_proj_data(
+        cfg.parallel.local_proj_data, executor_name
+    )
+    if executor_name in ("sequential", "parsl_thread"):
+        ensure_local_proj_data(cfg.local_proj_dir)
+
+    if sequential:
+        return run_sequential(cfg), True
+    return run_parallel(cfg), False
+
+
 def _load_completed_indices(cfg: DBClustConfig) -> set:
     """Load the set of successfully completed job indices from the checkpoint file.
 
@@ -126,7 +152,7 @@ def _load_completed_indices(cfg: DBClustConfig) -> set:
     unreadable or missing checkpoint yields an empty set, so that no temp DB
     from an unknown or incompatible run gets merged.
     """
-    profiles_path = cfg.parallel.task_profiles_path or os.path.join(
+    profiles_path = cfg.file.task_profiles_path or os.path.join(
         cfg.catalog.qml_path, "task_profiles.csv"
     )
     checkpoint_path = profiles_path.replace(".csv", ".completed.json")
@@ -307,28 +333,7 @@ def main():
     cfg.show()
 
     # Run processing
-    slurm_enabled = hasattr(cfg, "slurm") and cfg.slurm and cfg.slurm.enabled
-    sequential = not slurm_enabled and cfg.parallel.n_workers == 1
-
-    # Node-local copy of pyproj's data: resolved once here, applied by each
-    # worker (parsl_hte/parsl_slurm get it as an argument, the others read it
-    # from cfg), and in this process for executors that run tasks here.
-    if slurm_enabled:
-        executor_name = "parsl_slurm"
-    elif sequential:
-        executor_name = "sequential"
-    else:
-        executor_name = cfg.parallel.executor
-    cfg.local_proj_dir = resolve_local_proj_data(
-        cfg.parallel.local_proj_data, executor_name
-    )
-    if executor_name in ("sequential", "parsl_thread"):
-        ensure_local_proj_data(cfg.local_proj_dir)
-
-    if sequential:
-        results = run_sequential(cfg)
-    else:
-        results = run_parallel(cfg)
+    results, sequential = run_processing(cfg)
 
     # Finalize SQLite database. In parallel mode only merge DBs from jobs
     # recorded in the checkpoint; the sequential runner writes no checkpoint
@@ -336,7 +341,7 @@ def main():
     # Restricted to this run's partitions: a temp DB left by a previous run
     # with more partitions in the same directory must not be merged.
     completed_indices = (
-        set(range(len(cfg.parallel.time_partitions)))
+        set(range(len(cfg.time.time_partitions)))
         if sequential
         else _load_completed_indices(cfg)
     )

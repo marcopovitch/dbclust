@@ -47,7 +47,7 @@ def _run_dbclust_task(cfg, job_index):
     ensure_local_proj_data(getattr(cfg, "local_proj_dir", None))
 
     # Configure file logging for this worker task
-    log_dir = cfg.parallel.worker_log_dir if cfg.parallel.worker_log_dir else "runinfo"
+    log_dir = cfg.file.worker_log_dir if cfg.file.worker_log_dir else "runinfo"
     os.makedirs(log_dir, exist_ok=True)
     log_file = os.path.join(log_dir, f"dbclust_task_{job_index}.log")
 
@@ -144,7 +144,7 @@ class RayExecutor(ExecutorBase):
         os.environ["RAY_enable_oom_killer"] = "1"
         os.environ["RAY_memory_usage_threshold"] = "0.95"
 
-        configured_workers = self.cfg.parallel.n_workers
+        configured_workers = self.cfg.parallel.local.n_workers
         if isinstance(configured_workers, int) and configured_workers > 0:
             total_cpus = configured_workers
             cpu_source = "config"
@@ -153,12 +153,12 @@ class RayExecutor(ExecutorBase):
             cpu_source = "auto-detected"
 
         # Ray's _temp_dir is used for AF_UNIX sockets (~107-byte path length
-        # limit) — keep it short via ray_temp_dir, independent of worker_log_dir
+        # limit) — keep it short via parallel.ray.temp_dir, independent of file.worker_log_dir
         # which can be long/nested (e.g. under a per-run directory).
-        include_dashboard = self.cfg.parallel.dashboard
+        include_dashboard = self.cfg.parallel.ray.dashboard
         self.context = ray.init(
             num_cpus=total_cpus,
-            _temp_dir=self.cfg.parallel.ray_temp_dir or "/tmp/ray",
+            _temp_dir=self.cfg.parallel.ray.temp_dir or "/tmp/ray",
             dashboard_host="0.0.0.0",
             dashboard_port=8265,
             include_dashboard=include_dashboard,
@@ -176,9 +176,9 @@ class RayExecutor(ExecutorBase):
         Returns:
             Ray ObjectRef representing the pending task.
         """
-        start, end = self.cfg.parallel.time_partitions[job_index]
+        start, end = self.cfg.time.time_partitions[job_index]
         logger.debug(f"Submitting task {job_index} [{start} -- {end}]")
-        num_cpus = 1.0 / self.cfg.parallel.oversubscription_factor
+        num_cpus = 1.0 / self.cfg.parallel.local.oversubscription_factor
         future = _run_dbclust_task.options(num_cpus=num_cpus).remote(self.cfg, job_index)  # type: ignore[union-attr]
         self._future_index[future] = job_index
         return future

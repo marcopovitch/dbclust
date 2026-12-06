@@ -13,7 +13,7 @@ from dbclust.executors.parsl_thread import ParslThreadExecutor
 
 def test_concurrent_tasks_get_separate_logs_and_shared_state_is_untouched(tmp_path, monkeypatch):
     cfg = make_cfg(tmp_path, n_partitions=2)
-    cfg.parallel.worker_log_dir = str(tmp_path / "logs")
+    cfg.file.worker_log_dir = str(tmp_path / "logs")
     cfg.log_level = logging.INFO
     both_running = threading.Barrier(2)
     seen_levels = []

@@ -13,10 +13,12 @@ from dbclust.executors.parsl_slurm import ParslSlurmExecutor  # noqa: E402
 def _executor(max_blocks=10, nodes_per_block=1, max_workers_per_node=4):
     ex = ParslSlurmExecutor.__new__(ParslSlurmExecutor)
     ex.cfg = SimpleNamespace(
-        slurm=SimpleNamespace(
-            max_blocks=max_blocks,
-            nodes_per_block=nodes_per_block,
-            max_workers_per_node=max_workers_per_node,
+        parallel=SimpleNamespace(
+            slurm=SimpleNamespace(
+                max_blocks=max_blocks,
+                nodes_per_block=nodes_per_block,
+                max_workers_per_node=max_workers_per_node,
+            )
         )
     )
     return ex

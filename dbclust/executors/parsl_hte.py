@@ -59,7 +59,7 @@ def _run_dbclust_task(
     cfg = load_config_cached(cfg_file)
     cfg.log_level = log_level
 
-    log_dir = cfg.parallel.worker_log_dir if cfg.parallel.worker_log_dir else "runinfo"
+    log_dir = cfg.file.worker_log_dir if cfg.file.worker_log_dir else "runinfo"
     os.makedirs(log_dir, exist_ok=True)
     log_file = os.path.join(log_dir, f"dbclust_task_{job_index}.log")
 
@@ -121,7 +121,7 @@ class ParslHTEExecutor(ExecutorBase):
 
     def _target_blocks(self, n_tasks) -> int:
         """Blocks the autoscale thread keeps alive (Slurm overrides this)."""
-        return self.cfg.slurm.max_blocks
+        return self.cfg.parallel.slurm.max_blocks
 
     def _autoscale_thread(self, executor, stop_event, lock, futures=None) -> None:
         """Background thread: replace dead blocks, release idle ones.
@@ -230,10 +230,10 @@ class ParslHTEExecutor(ExecutorBase):
 
         # Kill any orphaned process_worker_pool processes from a previous crashed run.
         # These hold ZMQ ports open and cause SIGSEGV (exit code -11) on the next launch.
-        # Only those started with this run's parsl_run_dir (their --logdir) are
-        # targeted, so a concurrent dbclust run using another parsl_run_dir on
+        # Only those started with this run's parallel.parsl.run_dir (their --logdir) are
+        # targeted, so a concurrent dbclust run using another parallel.parsl.run_dir on
         # the same machine is left alone.
-        own_run_dir = os.path.abspath(self.cfg.parallel.parsl_run_dir or "runinfo")
+        own_run_dir = os.path.abspath(self.cfg.parallel.parsl.run_dir or "runinfo")
         for proc in psutil.process_iter(["pid", "cmdline"]):
             try:
                 cmdline = " ".join(proc.info["cmdline"] or [])
@@ -262,7 +262,7 @@ class ParslHTEExecutor(ExecutorBase):
         if hasattr(parsl, "set_stream_logger"):
             parsl.set_stream_logger(level=logging.WARNING)
 
-        configured_workers = self.cfg.parallel.n_workers
+        configured_workers = self.cfg.parallel.local.n_workers
         if isinstance(configured_workers, int) and configured_workers > 0:
             max_workers = configured_workers
             worker_source = "config"
@@ -271,7 +271,7 @@ class ParslHTEExecutor(ExecutorBase):
             worker_source = "auto-detected"
 
         # Limit workers to number of tasks to avoid idle workers
-        n_tasks = len(self.cfg.parallel.time_partitions)
+        n_tasks = len(self.cfg.time.time_partitions)
         if max_workers > n_tasks:
             logger.info(
                 f"Reducing workers from {max_workers} to {n_tasks} (number of tasks)"
@@ -282,7 +282,7 @@ class ParslHTEExecutor(ExecutorBase):
         # Oversubscribe so that idle-waiting workers don't leave CPUs unused.
         # This is equivalent to Ray's num_cpus=1/oversubscription_factor per task.
         cpu_count = os.cpu_count() or 1
-        oversubscription_factor = self.cfg.parallel.oversubscription_factor
+        oversubscription_factor = self.cfg.parallel.local.oversubscription_factor
         oversubscribed_workers = min(max_workers * oversubscription_factor, n_tasks)
         logger.info(
             f"Oversubscribing: {max_workers} logical → {oversubscribed_workers} workers "
@@ -321,7 +321,7 @@ class ParslHTEExecutor(ExecutorBase):
 
         # Configure HighThroughputExecutor for true multi-process parallelism.
         # run_dir/worker_logdir_root hold Parsl's own state + ZMQ IPC Unix-domain
-        # sockets (~107-byte path length limit) — use parsl_run_dir, NOT the
+        # sockets (~107-byte path length limit) — use parallel.parsl.run_dir, NOT the
         # (possibly long, per-run) application log dir in worker_log_dir.
         # Absolute, so that orphaned workers can be matched on it (see above).
         run_dir = own_run_dir
@@ -368,7 +368,7 @@ class ParslHTEExecutor(ExecutorBase):
         Returns:
             Parsl AppFuture representing the pending task.
         """
-        start, end = self.cfg.parallel.time_partitions[job_index]
+        start, end = self.cfg.time.time_partitions[job_index]
         logger.debug(f"Submitting task {job_index} [{start} -- {end}]")
         # Workers reconstruct DBClustConfig from a file path (not the in-memory
         # object) to avoid serializing large objects over ZMQ — must be the
@@ -490,12 +490,12 @@ class ParslHTEExecutor(ExecutorBase):
 
         self.run_start_time = datetime.now()
         logger.info(f"Starting parallel execution with {self.name}")
-        logger.info(f"Number of workers: {self.cfg.parallel.n_workers}")
-        logger.info(f"Number of time partitions: {len(self.cfg.parallel.time_partitions)}")
+        logger.info(f"Number of workers: {self.cfg.parallel.local.n_workers}")
+        logger.info(f"Number of time partitions: {len(self.cfg.time.time_partitions)}")
 
         # Compute remaining tasks before initialize() so subclasses (e.g. ParslSlurmExecutor)
         # can cap the number of Slurm blocks to the actual workload.
-        _all_partitions = list(enumerate(self.cfg.parallel.time_partitions or []))
+        _all_partitions = list(enumerate(self.cfg.time.time_partitions or []))
         _done_preview = self._load_completed()
         self._n_remaining_tasks = len(_all_partitions) - len(_done_preview)
         logger.info(f"Remaining tasks before initialize(): {self._n_remaining_tasks}")
@@ -535,7 +535,7 @@ class ParslHTEExecutor(ExecutorBase):
         _autoscale_t = None
         logger.info("=== run() started ===")
         try:
-            indexed_partitions = list(enumerate(self.cfg.parallel.time_partitions or []))
+            indexed_partitions = list(enumerate(self.cfg.time.time_partitions or []))
             partition_map = {idx: (s, e) for idx, (s, e) in indexed_partitions}
 
             done = self._load_completed()
@@ -586,8 +586,8 @@ class ParslHTEExecutor(ExecutorBase):
                     # per worker process (n_workers x oversubscription_factor, as
                     # sized in initialize() and as the other executors do) to avoid
                     # flooding the ZMQ queue with thousands of pending tasks.
-                    n_inflight = (self.cfg.parallel.n_workers or 1) * (
-                        self.cfg.parallel.oversubscription_factor or 1
+                    n_inflight = (self.cfg.parallel.local.n_workers or 1) * (
+                        self.cfg.parallel.local.oversubscription_factor or 1
                     )
                     logger.info(
                         f"Submitting tasks with sliding window (max_inflight={n_inflight})..."
@@ -615,7 +615,7 @@ class ParslHTEExecutor(ExecutorBase):
 
                 if self._submit_all_upfront:
                     n_done = len(self._load_completed())
-                    n_total = len(self.cfg.parallel.time_partitions)
+                    n_total = len(self.cfg.time.time_partitions)
                     if n_done < n_total:
                         logger.warning(
                             f"{n_total - n_done} tasks incomplete after all blocks finished. "

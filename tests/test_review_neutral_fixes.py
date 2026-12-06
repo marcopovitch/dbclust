@@ -151,6 +151,6 @@ def test_one_pick_community_gets_orphan_stability():
 def test_dbclust_config_error_raises(partitions, job_index):
     from dbclust.core import dbclust
 
-    cfg = SimpleNamespace(parallel=SimpleNamespace(time_partitions=partitions))
+    cfg = SimpleNamespace(time=SimpleNamespace(time_partitions=partitions))
     with pytest.raises(ValueError):
         dbclust(cfg, job_index=job_index)

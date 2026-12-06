@@ -8,14 +8,13 @@ file:
   # remove tmp_path/obs_path content after each run
   automatic_cleanup_tmp: True
 
-# parallel execution (local, non-SLURM)
+# parallel execution (local, non-SLURM; see config_slurm.yml for parsl_slurm)
 parallel:
-  # number of local workers, null = os.cpu_count()
-  n_workers: null
-  # duration of each time partition (pandas Timedelta unit)
-  partition_duration: "1D"
-  # executor: parsl_thread, parsl_hte, ray, dask
+  # sequential | parsl_thread | parsl_hte | ray | dask | parsl_slurm
   executor: "parsl_thread"
+  local:
+    # number of local workers, null = os.cpu_count()
+    n_workers: null
 
 pick:
   # path to phaseNet/EQT picks file
@@ -68,6 +67,8 @@ time:
   time_window: 15 # minutes
   # time window for data overlapping (mind the units !)
   overlap_window: 30 # seconds
+  # duration of each time partition (pandas Timedelta unit)
+  partition_duration: "1D"
 
 # parameters for clustering
 cluster:

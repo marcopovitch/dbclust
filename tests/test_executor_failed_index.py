@@ -64,7 +64,7 @@ def test_ray_failed_task_keeps_index(tmp_path, monkeypatch):
     monkeypatch.setattr(rx.ray, "get", lambda f: f.result())
 
     ex = rx.RayExecutor(make_cfg(tmp_path, n_partitions=2))
-    ex.cfg.parallel.oversubscription_factor = 1
+    ex.cfg.parallel.local.oversubscription_factor = 1
     submitted = [ex.submit_task(i) for i in (0, 1)]
     out = list(ex.wait_for_results(submitted))
 

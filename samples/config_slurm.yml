@@ -10,6 +10,8 @@ file:
   obs_path: "/tmp/obs"
   # remove tmp_path/obs_path content after each run
   automatic_cleanup_tmp: True
+  # Per-task application log directory (dbclust_task_*.log)
+  worker_log_dir: "/tmp/dbclust_logs"
 
 pick:
   # path to phaseNet/EQT picks file
@@ -45,6 +47,8 @@ station:
 time:
   time_window: 15 # minutes
   overlap_window: 30 # seconds
+  # Duration of each time partition
+  partition_duration: "1D"
 
 cluster:
   min_cluster_size: &MIN_CLUSTER_SISE 3
@@ -162,19 +166,60 @@ zones:
 
 # Parallel execution configuration
 parallel:
-  # Number of workers (ignored when SLURM is enabled)
-  n_workers: 32
-  # Duration of each time partition
-  partition_duration: "1D"
-  # Per-task application log directory (dbclust_task_*.log)
-  worker_log_dir: "/tmp/dbclust_logs"
-  # Parsl's own run_dir (state + IPC sockets) — keep short, ~107-byte path limit
-  parsl_run_dir: "/tmp/parsl"
+  # sequential | parsl_thread | parsl_hte | ray | dask | parsl_slurm
+  # Each executor reads its own sub-section: local (parsl_thread, parsl_hte,
+  # ray, dask), parsl (parsl_*), ray, slurm (parsl_slurm).
+  executor: parsl_slurm
   # Copy pyproj's data (proj.db) to node-local storage (/dev/shm) in each
   # worker: hundreds of workers reading it from a shared filesystem made each
   # PyOcto projection ~100x slower. auto: on for Slurm only; true/false; or a
   # target directory. Results do not change.
   local_proj_data: auto
+  # ============================================
+  # SLURM HPC CLUSTER CONFIGURATION (parsl_slurm)
+  # ============================================
+  slurm:
+    # SLURM partition name
+    partition: "grant"
+
+    # SLURM account for billing (-A option)
+    # Set to null if not required
+    account: "my_project"
+
+    # Number of nodes per SLURM job block
+    nodes_per_block: 1
+
+    # Number of CPU cores per node
+    cores_per_node: 32
+
+    # Maximum workers per node (typically = cores_per_node for CPU tasks)
+    max_workers_per_node: 32
+
+    # Maximum walltime (HH:MM:SS format)
+    walltime: "72:00:00"
+
+    # Command to initialize the Python environment on compute nodes
+    # This is executed before any task runs
+    worker_init: "module load python; conda activate dbclust"
+
+    # Additional SBATCH options (optional)
+    # Example: "#SBATCH --mem=128G\n#SBATCH --exclusive"
+    scheduler_options: ""
+
+    # Maximum number of concurrent SLURM job blocks
+    # Higher = more parallelism but more resource usage
+    max_blocks: 10
+
+    # Minimum blocks to keep alive (0 = scale down to zero when idle)
+    min_blocks: 0
+    # At the end of a run, release (scancel) blocks whose workers have had no
+    # task for this many seconds: the last long tasks no longer hold idle
+    # nodes. Checked every 5 min; never while a task waits for a worker.
+    # null = keep every block until the end.
+    scale_in_idle_s: 120
+  parsl:
+    # Parsl's own run_dir (state + IPC sockets) — keep short, ~107-byte path limit
+    run_dir: "/tmp/parsl"
 
 # FDSN web service for fetching existing events
 fdsnws_event:
@@ -182,49 +227,3 @@ fdsnws_event:
   hosts:
     renass: http://renass-sc1.u-strasbg.fr:8080
 
-# ============================================
-# SLURM HPC CLUSTER CONFIGURATION
-# ============================================
-slurm:
-  # Enable SLURM execution (set to false for local execution)
-  enabled: true
-
-  # SLURM partition name
-  partition: "grant"
-
-  # SLURM account for billing (-A option)
-  # Set to null if not required
-  account: "my_project"
-
-  # Number of nodes per SLURM job block
-  nodes_per_block: 1
-
-  # Number of CPU cores per node
-  cores_per_node: 32
-
-  # Maximum workers per node (typically = cores_per_node for CPU tasks)
-  max_workers_per_node: 32
-
-  # Maximum walltime (HH:MM:SS format)
-  walltime: "72:00:00"
-
-  # Command to initialize the Python environment on compute nodes
-  # This is executed before any task runs
-  worker_init: "module load python; conda activate dbclust"
-
-  # Additional SBATCH options (optional)
-  # Example: "#SBATCH --mem=128G\n#SBATCH --exclusive"
-  scheduler_options: ""
-
-  # Maximum number of concurrent SLURM job blocks
-  # Higher = more parallelism but more resource usage
-  max_blocks: 10
-
-  # Minimum blocks to keep alive (0 = scale down to zero when idle)
-  min_blocks: 0
-
-  # At the end of a run, release (scancel) blocks whose workers have had no
-  # task for this many seconds: the last long tasks no longer hold idle
-  # nodes. Checked every 5 min; never while a task waits for a worker.
-  # null = keep every block until the end.
-  scale_in_idle_s: 120

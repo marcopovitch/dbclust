@@ -88,7 +88,7 @@ def _run_dbclust_task(cfg: DBClustConfig, job_index: int) -> Dict:
     # Threads of the main process: runner.py already did it, this is a no-op.
     ensure_local_proj_data(getattr(cfg, "local_proj_dir", None))
 
-    log_dir = cfg.parallel.worker_log_dir if cfg.parallel.worker_log_dir else "runinfo"
+    log_dir = cfg.file.worker_log_dir if cfg.file.worker_log_dir else "runinfo"
     os.makedirs(log_dir, exist_ok=True)
     log_file = os.path.join(log_dir, f"dbclust_task_{job_index}.log")
 
@@ -189,7 +189,7 @@ class ParslThreadExecutor(ExecutorBase):
         if hasattr(parsl, "set_stream_logger"):
             parsl.set_stream_logger(level=logging.WARNING)
 
-        configured_workers = self.cfg.parallel.n_workers
+        configured_workers = self.cfg.parallel.local.n_workers
         if isinstance(configured_workers, int) and configured_workers > 0:
             max_threads = configured_workers
             worker_source = "config"
@@ -214,10 +214,10 @@ class ParslThreadExecutor(ExecutorBase):
         )
 
         # run_dir holds Parsl's own state (no IPC sockets for ThreadPoolExecutor,
-        # but kept consistent with parsl_hte.py's use of parsl_run_dir).
+        # but kept consistent with parsl_hte.py's use of parallel.parsl.run_dir).
         config = Config(
             executors=[executor],
-            run_dir=self.cfg.parallel.parsl_run_dir or "runinfo",
+            run_dir=self.cfg.parallel.parsl.run_dir or "runinfo",
             retries=3,
         )
 
@@ -237,7 +237,7 @@ class ParslThreadExecutor(ExecutorBase):
         Returns:
             Parsl AppFuture representing the pending task.
         """
-        start, end = self.cfg.parallel.time_partitions[job_index]
+        start, end = self.cfg.time.time_partitions[job_index]
         logger.info(f"Submitting task {job_index} [{start} -- {end}]")
         future = _run_dbclust_task(self.cfg, job_index)
         self._future_index[future] = job_index

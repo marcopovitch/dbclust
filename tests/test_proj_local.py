@@ -118,10 +118,10 @@ def test_default_target_names_user_and_version():
 
 @pytest.mark.parametrize("value", ["auto", True, False, "/tmp/x"])
 def test_config_accepts(value):
-    assert ParallelConfig(n_workers=1, local_proj_data=value).local_proj_data == value
+    assert ParallelConfig(local_proj_data=value).local_proj_data == value
 
 
 @pytest.mark.parametrize("value", ["", "  ", 3])
 def test_config_rejects(value):
     with pytest.raises(ValueError, match="local_proj_data"):
-        ParallelConfig(n_workers=1, local_proj_data=value)
+        ParallelConfig(local_proj_data=value)

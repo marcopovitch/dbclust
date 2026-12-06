@@ -42,7 +42,7 @@ class ParslSlurmExecutor(ParslHTEExecutor):
         Used at start-up and by the autoscale thread, so a dead block is
         only replaced while the remaining work still needs it.
         """
-        slurm = self.cfg.slurm
+        slurm = self.cfg.parallel.slurm
         if n_tasks is None:
             return slurm.max_blocks
         workers_per_block = (slurm.nodes_per_block * slurm.max_workers_per_node) or 1
@@ -53,9 +53,9 @@ class ParslSlurmExecutor(ParslHTEExecutor):
         """Get the SLURM provider for HTE.
 
         Returns:
-            SlurmProvider configured from cfg.slurm settings.
+            SlurmProvider configured from cfg.parallel.slurm settings.
         """
-        slurm = self.cfg.slurm
+        slurm = self.cfg.parallel.slurm
 
         return SlurmProvider(
             partition=slurm.partition,
@@ -94,7 +94,7 @@ class ParslSlurmExecutor(ParslHTEExecutor):
         # Keep dflow at INFO to log task retries with task_id and hostname
         logging.getLogger("parsl.dataflow.dflow").setLevel(logging.INFO)
 
-        slurm = self.cfg.slurm
+        slurm = self.cfg.parallel.slurm
 
         # Configure HighThroughputExecutor with SLURM provider
         executor = HighThroughputExecutor(
@@ -109,8 +109,8 @@ class ParslSlurmExecutor(ParslHTEExecutor):
         )
 
         # run_dir holds Parsl's own state + ZMQ IPC Unix-domain sockets
-        # (~107-byte path length limit) — use parsl_run_dir, same as parsl_hte.py.
-        run_dir = self.cfg.parallel.parsl_run_dir or "runinfo"
+        # (~107-byte path length limit) — use parallel.parsl.run_dir, same as parsl_hte.py.
+        run_dir = self.cfg.parallel.parsl.run_dir or "runinfo"
         self._warn_if_stale_rundir(run_dir)
 
         config = Config(

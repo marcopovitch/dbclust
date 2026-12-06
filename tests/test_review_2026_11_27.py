@@ -370,27 +370,27 @@ def test_gt5_score_too_few_stations_returns_tuple():
 
 @pytest.mark.parametrize("n_workers", [0, -2])
 def test_parallel_config_rejects_non_positive_n_workers(n_workers):
-    from dbclust.config import ParallelConfig
+    from dbclust.config import LocalExecConfig
 
     with pytest.raises(ValueError, match="n_workers"):
-        ParallelConfig(n_workers=n_workers)
+        LocalExecConfig(n_workers=n_workers)
 
 
 def test_parallel_config_null_n_workers_is_cpu_count():
     import os
 
-    from dbclust.config import ParallelConfig
+    from dbclust.config import LocalExecConfig
 
-    assert ParallelConfig(n_workers=None).n_workers == os.cpu_count()
+    assert LocalExecConfig(n_workers=None).n_workers == os.cpu_count()
 
 
 @pytest.mark.parametrize("start, end", [("2014-07-09", "2014-07-09"), ("2014-07-10", "2014-07-09")])
 def test_time_partitions_empty_range_raises(start, end):
-    from dbclust.config import ParallelConfig
+    from dbclust.config import TimeConfig
 
     pick_cfg = SimpleNamespace(start=start, end=end)
     with pytest.raises(ValueError, match="Empty time range"):
-        ParallelConfig(n_workers=1).get_time_partitions(None, pick_cfg)
+        TimeConfig(time_window=5, overlap_window=8).get_time_partitions(pick_cfg)
 
 
 @pytest.mark.parametrize(

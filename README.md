@@ -214,10 +214,13 @@ catalog:
   picks_file: "picks.parquet"
   keep_temp_db: false
 
-parallel:
-  n_workers: 12
+time:
   partition_duration: "1D"
+
+parallel:
   executor: "dask"
+  local:
+    n_workers: 12
 
 localization:
   nll_template: "nll_template.in"
@@ -766,22 +769,22 @@ Configure parallel execution based on your system:
 
 ```yaml
 # For local machines (best performance)
-parallel:
-  n_workers: 12  # Number of CPU cores
+time:
   partition_duration: "1D"
+parallel:
   executor: "dask"
+  local:
+    n_workers: 12  # Number of CPU cores
 
 # For HPC clusters
-parallel:
-  n_workers: 32
+time:
   partition_duration: "6H"
+parallel:
   executor: "parsl_slurm"
-
-slurm:
-  enabled: true
-  partition: "compute"
-  cores_per_node: 32
-  walltime: "72:00:00"
+  slurm:
+    partition: "compute"
+    cores_per_node: 32
+    walltime: "72:00:00"
 ```
 
 ### Memory Optimization
@@ -789,10 +792,12 @@ slurm:
 For memory-constrained systems:
 ```yaml
 # Reduce memory usage
-parallel:
-  n_workers: 4  # Fewer workers
+time:
   partition_duration: "6H"  # Shorter windows
-  
+parallel:
+  local:
+    n_workers: 4  # Fewer workers
+
 catalog:
   keep_temp_db: false  # Clean up temporary databases
 ```
@@ -859,13 +864,40 @@ DBClust supports multiple parallel execution backends, configurable via the `par
 | `parsl_thread` | Parsl ThreadPoolExecutor | Limited by Python GIL |
 | `parsl_slurm` | Parsl with SLURM provider | HPC clusters (experimental) |
 
+`sequential` runs every time partition one after the other in the main
+process (no checkpoint, no worker).
+
 ### Configuration Example
 
 ```yaml
+time:
+  partition_duration: "1D"   # length of one task
+
+file:
+  worker_log_dir: "/tmp/dbclust_logs"   # dbclust_task_*.log
+
 parallel:
-  n_workers: 12
-  partition_duration: "1D"
-  executor: "dask"  # dask, ray, parsl_hte, parsl_thread
+  # sequential, parsl_thread, parsl_hte, ray, dask or parsl_slurm
+  executor: "dask"
+  local:                     # sequential: unused; parsl_slurm: unused
+    n_workers: 12
+    oversubscription_factor: 5
+  parsl:                     # parsl_thread, parsl_hte, parsl_slurm
+    run_dir: "/tmp/parsl"    # keep short (socket path limit)
+  ray:                       # ray only
+    temp_dir: "/tmp/ray"
+    dashboard: false
+```
+
+Each executor reads only its own sub-sections; the others are ignored with a
+warning. Unknown keys are rejected with their full path, and keys of the
+former layout (`parallel.n_workers`, `parallel.partition_duration`, a
+top-level `slurm:` section...) are rejected with their new place. Convert an
+old config with:
+
+```bash
+python Utils/migrate_config.py --dry-run my_config.yml   # show the diff
+python Utils/migrate_config.py my_config.yml             # keeps a .bak-<date>
 ```
 
 ### macOS Considerations
@@ -906,28 +938,28 @@ The `parsl_slurm` executor enables execution on HPC clusters with SLURM workload
 
 ```yaml
 parallel:
-  n_workers: 32
-  executor: "parsl_hte"  # Will use SLURM if slurm.enabled is true
-
-slurm:
-  enabled: true
-  partition: "compute"
-  account: "my_project"
-  nodes_per_block: 1
-  cores_per_node: 32
-  max_workers_per_node: 32
-  walltime: "72:00:00"
-  worker_init: "module load python; conda activate dbclust"
-  scheduler_options: ""
-  max_blocks: 10
-  min_blocks: 0
+  executor: "parsl_slurm"
+  parsl:
+    run_dir: "/tmp/parsl"
+  slurm:
+    partition: "compute"
+    account: "my_project"
+    nodes_per_block: 1
+    cores_per_node: 32
+    max_workers_per_node: 32
+    walltime: "72:00:00"
+    worker_init: "module load python; conda activate dbclust"
+    scheduler_options: ""
+    max_blocks: 10
+    min_blocks: 0
+  # copy pyproj's proj.db to /dev/shm on each node (auto: on for parsl_slurm)
+  local_proj_data: auto
 ```
 
-#### SLURM Configuration Options
+#### SLURM Configuration Options (`parallel.slurm`)
 
 | Option | Description |
 |--------|-------------|
-| `enabled` | Enable SLURM execution (`true`/`false`) |
 | `partition` | SLURM partition name (e.g., `compute`, `gpu`) |
 | `account` | SLURM account for billing (`-A` option), set to `null` if not required |
 | `nodes_per_block` | Number of nodes per SLURM job block |

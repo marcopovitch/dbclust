@@ -21,26 +21,24 @@ __all__ = ["ExecutorBase", "get_executor"]
 
 
 def get_executor(cfg):
-    """Factory function to select executor based on configuration.
+    """Factory function to select the executor named by parallel.executor.
 
     Args:
-        cfg: DBClustConfig instance containing parallel and slurm settings.
+        cfg: DBClustConfig instance.
 
     Returns:
         An executor instance appropriate for the configuration.
 
     Raises:
-        ValueError: If the specified executor type is unknown.
+        ValueError: If the executor is unknown or runs in the main process
+            (sequential, see runner.run_sequential).
     """
-    # Check for SLURM first (takes precedence)
-    if hasattr(cfg, 'slurm') and cfg.slurm and cfg.slurm.enabled:
+    executor_type = cfg.parallel.executor
+
+    if executor_type == 'parsl_slurm':
         from dbclust.executors.parsl_slurm import ParslSlurmExecutor
         return ParslSlurmExecutor(cfg)
-
-    # Get executor type from config, default to parsl_thread
-    executor_type = getattr(cfg.parallel, 'executor', 'parsl_thread')
-
-    if executor_type == 'ray':
+    elif executor_type == 'ray':
         from dbclust.executors.ray_executor import RayExecutor
         return RayExecutor(cfg)
     elif executor_type == 'parsl_hte':
@@ -53,5 +51,6 @@ def get_executor(cfg):
         from dbclust.executors.dask_executor import DaskExecutor
         return DaskExecutor(cfg)
     else:
-        raise ValueError(f"Unknown executor type: {executor_type}. "
-                         f"Valid options: ray, parsl_hte, parsl_thread, dask")
+        raise ValueError(f"No executor class for {executor_type!r}. "
+                         f"Valid options: parsl_slurm, ray, parsl_hte, parsl_thread, dask "
+                         f"(sequential runs without an executor)")

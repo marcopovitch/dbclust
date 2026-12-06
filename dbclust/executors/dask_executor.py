@@ -32,7 +32,7 @@ def _run_dbclust_task(cfg: DBClustConfig, job_index: int):
 
     ensure_local_proj_data(getattr(cfg, "local_proj_dir", None))
 
-    log_dir = cfg.parallel.worker_log_dir or "runinfo"
+    log_dir = cfg.file.worker_log_dir or "runinfo"
     os.makedirs(log_dir, exist_ok=True)
     log_file = os.path.join(log_dir, f"dbclust_task_{job_index}.log")
 
@@ -122,7 +122,7 @@ class DaskExecutor(ExecutorBase):
         except Exception as e:
             logger.warning(f"Could not raise fd limit: {e}")
 
-        configured_workers = self.cfg.parallel.n_workers or os.cpu_count() or 1
+        configured_workers = self.cfg.parallel.local.n_workers or os.cpu_count() or 1
         oversubscription = getattr(self.cfg.parallel, "oversubscription_factor", 1) or 1
 
         # Tasks are I/O-bound (NLLoc subprocess).  Use one process per logical

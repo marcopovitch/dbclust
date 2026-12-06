@@ -872,13 +872,13 @@ def dbclust(
         # parallel mode is enabled
         parallel_mode = True
 
-        if cfg.parallel.time_partitions is None:
+        if cfg.time.time_partitions is None:
             raise ValueError("time_partitions not configured for parallel mode.")
 
-        if job_index < 0 or job_index >= len(cfg.parallel.time_partitions):
+        if job_index < 0 or job_index >= len(cfg.time.time_partitions):
             raise ValueError(f"Invalid job_index {job_index}, out of range.")
 
-        if job_index == len(cfg.parallel.time_partitions) - 1:
+        if job_index == len(cfg.time.time_partitions) - 1:
             last_job = True
         else:
             last_job = False
@@ -887,10 +887,10 @@ def dbclust(
         parallel_mode = False
         last_job = True
         job_index = 0
-        if cfg.parallel.time_partitions is None:
+        if cfg.time.time_partitions is None:
             raise ValueError("time_partitions not configured.")
 
-    start, stop = cfg.parallel.time_partitions[job_index]
+    start, stop = cfg.time.time_partitions[job_index]
 
     # Remove any leftover temp DB from a previous run at job startup (once per job).
     if cfg.catalog.enable_sqlite:

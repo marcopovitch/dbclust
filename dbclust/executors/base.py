@@ -25,12 +25,37 @@ logger = logging.getLogger("dbclust")
 #: Config entries that do not influence the catalog (execution resources, output
 #: locations, logging): changing them must not invalidate a resume.
 _FINGERPRINT_IGNORED = {
-    "slurm": None,  # whole section
-    "file": None,
+    "file": None,  # None = ignore the whole section, set = keep these keys
     "fdsnws_event": None,
-    "parallel": {"partition_duration"},  # None = ignore all, set = keep these
+    # executor and its settings: not result-affecting (time.partition_duration
+    # is, and time stays entirely in the fingerprint)
+    "parallel": None,
     "catalog": {"keep_not_existing_event"},
 }
+
+
+
+def _summary_worker_settings(parallel) -> List[Tuple[str, object]]:
+    """Worker settings of the executor actually used, for execution_summary.csv.
+
+    n_workers is not written for parsl_slurm: it is ignored there and was
+    misleading in the summary.
+    """
+    rows = [("parallel_executor", parallel.executor)]
+    if parallel.executor == "parsl_slurm":
+        slurm = parallel.slurm
+        rows += [
+            ("max_blocks", slurm.max_blocks),
+            ("max_workers_per_node", slurm.max_workers_per_node),
+            ("cores_per_worker", slurm.cores_per_worker),
+            ("cores_per_node", slurm.cores_per_node),
+        ]
+    elif parallel.executor != "sequential":
+        rows += [
+            ("n_workers", parallel.local.n_workers),
+            ("oversubscription_factor", parallel.local.oversubscription_factor),
+        ]
+    return rows
 
 
 def _result_affecting_config(yaml_data: dict) -> dict:
@@ -89,7 +114,7 @@ def config_fingerprint(cfg: DBClustConfig) -> str:
     key = "|".join([
         str(cfg.pick.start),
         str(cfg.pick.end),
-        str(cfg.parallel.partition_duration),
+        str(cfg.time.partition_duration),
         str(cfg.time.time_window),
         str(cfg.time.overlap_window),
     ])
@@ -158,10 +183,10 @@ class ExecutorBase(ABC):
             cfg: DBClust configuration containing parallel execution settings.
         """
         self.cfg = cfg
-        self.profile_csv_path = cfg.parallel.task_profiles_path or os.path.join(
+        self.profile_csv_path = cfg.file.task_profiles_path or os.path.join(
             cfg.catalog.qml_path, "task_profiles.csv"
         )
-        self.summary_csv_path = cfg.parallel.execution_summary_path or os.path.join(
+        self.summary_csv_path = cfg.file.execution_summary_path or os.path.join(
             cfg.catalog.qml_path, "execution_summary.csv"
         )
         self.run_start_time = None
@@ -235,8 +260,8 @@ class ExecutorBase(ABC):
         """
         self.run_start_time = datetime.now()
         logger.info(f"Starting parallel execution with {self.name}")
-        logger.info(f"Number of workers: {self.cfg.parallel.n_workers}")
-        logger.info(f"Number of time partitions: {len(self.cfg.parallel.time_partitions)}")
+        logger.info(f"Number of workers: {self.cfg.parallel.local.n_workers}")
+        logger.info(f"Number of time partitions: {len(self.cfg.time.time_partitions)}")
 
         self.initialize()
         try:
@@ -255,7 +280,7 @@ class ExecutorBase(ABC):
             self.on_initialized()
 
         # Build partition map: job_index -> (start, end)
-        indexed_partitions = list(enumerate(self.cfg.parallel.time_partitions))
+        indexed_partitions = list(enumerate(self.cfg.time.time_partitions))
         partition_map: Dict[int, Tuple] = {
             idx: (start, end) for idx, (start, end) in indexed_partitions
         }
@@ -278,7 +303,7 @@ class ExecutorBase(ABC):
         # when n_tasks is large (e.g. 10k+).  We keep at most max_inflight futures
         # alive at any time; new ones are submitted as old ones complete.
         n_submit = len(indexed_partitions)
-        n_workers = self.cfg.parallel.n_workers or 1
+        n_workers = self.cfg.parallel.local.n_workers or 1
         oversubscription = getattr(self.cfg.parallel, "oversubscription_factor", 1) or 1
         max_inflight = n_workers * oversubscription
         logger.info(
@@ -296,7 +321,7 @@ class ExecutorBase(ABC):
         Unknown partitions (no prior record) are shuffled and appended after known ones.
         Falls back to random shuffle if no profile file exists.
         """
-        ref = self.cfg.parallel.task_profiles_reference_path
+        ref = self.cfg.file.task_profiles_reference_path
         profile_path = Path(ref) if ref else Path(self.profile_csv_path)
         if not profile_path.exists():
             random.shuffle(indexed_partitions)
@@ -623,7 +648,8 @@ class ExecutorBase(ABC):
             writer.writerow(["start_time", self.run_start_time.isoformat()])
             writer.writerow(["end_time", end_time.isoformat()])
             writer.writerow(["total_duration_sec", f"{total_duration:.2f}"])
-            writer.writerow(["n_workers", self.cfg.parallel.n_workers])
+            for key, value in _summary_worker_settings(self.cfg.parallel):
+                writer.writerow([key, value])
             writer.writerow(["total_tasks", len(results)])
 
         logger.info(f"Execution summary written to {self.summary_csv_path}")

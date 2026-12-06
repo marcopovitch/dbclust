@@ -30,15 +30,22 @@ logging.disable(logging.WARNING)
 def make_cfg(tmp_path, n_partitions=4, start="2020-01-01"):
     return SimpleNamespace(
         pick=SimpleNamespace(start=start, end="2020-01-02"),
-        time=SimpleNamespace(time_window=10, overlap_window=60),
-        parallel=SimpleNamespace(
+        time=SimpleNamespace(
+            time_window=10,
+            overlap_window=60,
+            partition_duration="6h",
+            time_partitions=[(f"s{i}", f"e{i}") for i in range(n_partitions)],
+        ),
+        file=SimpleNamespace(
             task_profiles_path=str(tmp_path / "task_profiles.csv"),
             execution_summary_path=str(tmp_path / "execution_summary.csv"),
             task_profiles_reference_path=None,
-            n_workers=n_partitions,
-            oversubscription_factor=1,
-            partition_duration="6h",
-            time_partitions=[(f"s{i}", f"e{i}") for i in range(n_partitions)],
+            worker_log_dir=str(tmp_path / "logs"),
+        ),
+        parallel=SimpleNamespace(
+            executor="parsl_thread",
+            local=SimpleNamespace(n_workers=n_partitions, oversubscription_factor=1),
+            parsl=SimpleNamespace(run_dir=str(tmp_path / "parsl")),
         ),
         catalog=SimpleNamespace(
             qml_path=str(tmp_path),
@@ -218,7 +225,7 @@ def test_parsl_thread_more_tasks_than_max_inflight(tmp_path, monkeypatch):
     outcomes[4] = "raise"
     executor_cls = _patch_parsl_thread(monkeypatch, outcomes)
     cfg = make_cfg(tmp_path, n_partitions=7)
-    cfg.parallel.n_workers = 2  # max_inflight = 2 < 7 tasks
+    cfg.parallel.local.n_workers = 2  # max_inflight = 2 < 7 tasks
 
     results = executor_cls(cfg).run()
 
@@ -239,23 +246,25 @@ def _cfg_with_yaml(yaml_data):
 def _base_yaml():
     return {
         "pick": {"start": "2020-01-01", "P_proba_threshold": 0.6, "filenames": ["a.pq"]},
-        "time": {"time_window": 10, "overlap_window": 250},
+        "time": {"time_window": 10, "overlap_window": 250, "partition_duration": "1h"},
         "cluster": {"min_cluster_size": 4},
         "nll": {"loc_method": "EDT_OT_WT_ML", "verbose": False},
-        "parallel": {"n_workers": 12, "partition_duration": "1h"},
-        "file": {"run_id": "a", "tmp_path": "/tmp/a"},
+        "parallel": {"executor": "parsl_thread", "local": {"n_workers": 12}},
+        "file": {"run_id": "a", "tmp_path": "/tmp/a", "worker_log_dir": "/tmp/la"},
         "catalog": {"qml_path": "/x/a", "keep_not_existing_event": False},
-        "slurm": {"enabled": False},
     }
 
 
 def test_fingerprint_ignores_operational_settings():
     ref = config_fingerprint(_cfg_with_yaml(_base_yaml()))
     changed = _base_yaml()
-    changed["parallel"]["n_workers"] = 4
-    changed["file"] = {"run_id": "b", "tmp_path": "/tmp/b"}
+    changed["parallel"] = {
+        "executor": "parsl_slurm",
+        "slurm": {"max_blocks": 30},
+        "local_proj_data": True,
+    }
+    changed["file"] = {"run_id": "b", "tmp_path": "/tmp/b", "worker_log_dir": "/tmp/lb"}
     changed["catalog"]["qml_path"] = "/x/b"
-    changed["slurm"]["enabled"] = True
     changed["nll"]["verbose"] = True
     assert config_fingerprint(_cfg_with_yaml(changed)) == ref
 
@@ -267,7 +276,7 @@ def test_fingerprint_follows_result_affecting_settings():
         ("cluster", "min_cluster_size", 5),
         ("nll", "loc_method", "EDT"),
         ("time", "overlap_window", 300),
-        ("parallel", "partition_duration", "2h"),
+        ("time", "partition_duration", "2h"),
         ("catalog", "keep_not_existing_event", True),
     ):
         changed = _base_yaml()
