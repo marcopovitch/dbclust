@@ -137,3 +137,18 @@ plan-reservePickConsolidation.prompt.md
 bug_repport_complet_mouveout_re-fuse.md
 LEIDEN_EXPERIMENTS.md
 BUGS_REVIEW_2026-07-07.md
+
+# Personal notes, reports and generated outputs (kept locally, see notes/)
+notes/
+
+# Local link to the NonLinLoc travel-time grids
+nll_times
+
+# Personal tool settings and caches
+.envrc
+.windsurfrules
+.devin/
+.archify/
+.claude/settings.local.json
+.ruff_cache/
+catboost_info/
