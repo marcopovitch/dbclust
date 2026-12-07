@@ -16,6 +16,8 @@ Moves (see dbclust.config.MOVED_KEYS):
   parallel.ray_temp_dir, dashboard -> parallel.ray.temp_dir, dashboard
   parallel.worker_log_dir, task_profiles_path, task_profiles_reference_path,
   execution_summary_path         -> file.*
+  pick.data_path                 -> pick.path (YAML anchor holder, renamed in
+                                    place; skipped if pick.path exists)
 
 The file is edited as text: ruamel.yaml only locates the keys, then the
 lines of each moved key (with the comment lines just above it and its end of
@@ -79,6 +81,9 @@ class MigrationError(Exception):
 def migrate_resolved(data: dict) -> dict:
     """The moves applied to a resolved config (plain dict)."""
     d = copy.deepcopy(data)
+    pick = d.get("pick")
+    if isinstance(pick, dict) and "data_path" in pick and "path" not in pick:
+        pick["path"] = pick.pop("data_path")
     executor = None
     if isinstance(d.get("slurm"), dict):
         slurm = d.pop("slurm")
@@ -200,6 +205,12 @@ def migrate_text(text: str) -> Tuple[str, List[str]]:
     for name in ("file", "time"):
         if not isinstance(doc.get(name), CommentedMap):
             raise MigrationError(f"no '{name}:' section in block style")
+
+    pick = doc.get("pick")
+    if isinstance(pick, CommentedMap) and "data_path" in pick and "path" not in pick:
+        i = _key_line(pick, "data_path")
+        t.replaced[i] = re.sub(r"^(\s*)data_path(\s*:)", r"\g<1>path\2", t.lines[i])
+        done.append("pick.data_path -> pick.path")
 
     par = doc.get("parallel")
     if par is not None and not isinstance(par, CommentedMap):

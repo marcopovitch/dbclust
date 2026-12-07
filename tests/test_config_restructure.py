@@ -260,6 +260,19 @@ def test_migrate_sequential():
     assert new == "file:\n  a: 1\ntime:\n  b: 2\nparallel:\n  executor: sequential\n"
 
 
+def test_migrate_pick_data_path_keeps_its_anchor():
+    old = (
+        "file:\n  data_path: &DATA /d\ntime:\n  b: 2\n"
+        "pick:\n  data_path: !join &P [*DATA, \"/\", \"picks\"]  # picks\n"
+        "  filenames:\n    - !join [*P, \"/\", \"a.pq\"]\n"
+    )
+    new, done = migrate_config.migrate_text(old)
+    assert new == old.replace("  data_path: !join &P", "  path: !join &P")
+    assert done == ["pick.data_path -> pick.path"]
+    # already migrated, or both keys present: left alone
+    assert migrate_config.migrate_text(new) == (new, [])
+
+
 def test_migrate_file_checks_and_backup(tmp_path, capsys):
     path = tmp_path / "cfg.yml"
     path.write_text(OLD)

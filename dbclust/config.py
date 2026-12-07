@@ -1689,6 +1689,7 @@ MOVED_KEYS = {
     "parallel.task_profiles_path": "file.task_profiles_path",
     "parallel.task_profiles_reference_path": "file.task_profiles_reference_path",
     "parallel.execution_summary_path": "file.execution_summary_path",
+    "pick.data_path": "pick.path",
 }
 
 
