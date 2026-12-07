@@ -6,16 +6,86 @@ for execution on SLURM-managed HPC clusters.
 
 import logging
 import math
-from typing import Any
+import subprocess
+from typing import Any, Iterable, List
 
 from parsl.addresses import address_by_hostname
+from parsl.jobs.states import JobState, JobStatus
 from parsl.launchers import SrunLauncher
 from parsl.providers import SlurmProvider
+from parsl.providers.slurm.slurm import squeue_translate_table
 
 from dbclust.config import DBClustConfig
 from dbclust.executors.parsl_hte import ParslHTEExecutor
 
 logger = logging.getLogger("dbclust")
+
+
+class SqueueSlurmProvider(SlurmProvider):
+    """SlurmProvider that reads job states from squeue, never from sacct.
+
+    Parsl uses sacct whenever Slurm accounting is enabled. sacct reads
+    slurmdbd, which can lag behind a fresh submission: on the HPC
+    (2026-12-07, partition full, jobs pending) its first answer was empty,
+    Parsl took the three new jobs for finished ones whose workers never
+    registered (MISSING), declared the executor failed and every task with
+    it. squeue asks slurmctld, which knows a job as soon as sbatch returns.
+
+    A job squeue no longer lists has ended (it keeps finished jobs for
+    MinJobAge, 300 s on the HPC). When every queried job is gone, squeue
+    exits 1 with "Invalid job id specified"; Parsl's own squeue fallback
+    then updates nothing and the jobs stay "running" forever. Here they are
+    marked completed, like any job missing from the answer.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        cmd = "squeue" + (f" --clusters={self.clusters}" if self.clusters else "")
+        self._cmd = cmd + " --noheader --format='%i %t' --job '{0}'"
+        self._translate_table = squeue_translate_table
+
+    def _status(self):
+        active = [jid for jid, job in self.resources.items() if not job["status"].terminal]
+        if not active:
+            return
+        seen = {}
+        for start in range(0, len(active), self.status_batch_size):
+            batch = active[start:start + self.status_batch_size]
+            retcode, stdout, stderr = self.execute_wait(self._cmd.format(",".join(batch)))
+            if retcode != 0:
+                if "Invalid job id" in (stderr or ""):
+                    continue  # every job of the batch has left squeue
+                logger.warning(f"squeue failed (exit {retcode}): {stderr.strip()}")
+                return  # no update: keep the previous states
+            for line in stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 2:
+                    seen[parts[0]] = parts[1]
+        for jid in active:
+            job = self.resources[jid]
+            state = (
+                self._translate_table.get(seen[jid], JobState.UNKNOWN)
+                if jid in seen
+                else JobState.COMPLETED
+            )
+            job["status"] = JobStatus(
+                state, stdout_path=job["job_stdout_path"], stderr_path=job["job_stderr_path"]
+            )
+
+
+def queued_jobs(job_ids: Iterable[str]) -> List[str]:
+    """Job ids of job_ids that squeue still lists (pending or running)."""
+    ids = [str(j) for j in job_ids]
+    if not ids:
+        return []
+    out = subprocess.run(
+        ["squeue", "--noheader", "--format=%i", "--job", ",".join(ids)],
+        capture_output=True, text=True, timeout=60,
+    )
+    if out.returncode != 0:  # "Invalid job id": none is left
+        return []
+    listed = {line.strip() for line in out.stdout.splitlines()}
+    return [j for j in ids if j in listed]
 
 
 class ParslSlurmExecutor(ParslHTEExecutor):
@@ -57,7 +127,7 @@ class ParslSlurmExecutor(ParslHTEExecutor):
         """
         slurm = self.cfg.parallel.slurm
 
-        return SlurmProvider(
+        self._provider = SqueueSlurmProvider(
             partition=slurm.partition,
             account=slurm.account,
             nodes_per_block=slurm.nodes_per_block,
@@ -72,6 +142,7 @@ class ParslSlurmExecutor(ParslHTEExecutor):
             launcher=SrunLauncher(),
             cmd_timeout=120,
         )
+        return self._provider
 
     def initialize(self) -> None:
         """Initialize Parsl with HighThroughputExecutor and SlurmProvider."""
@@ -166,7 +237,13 @@ class ParslSlurmExecutor(ParslHTEExecutor):
         )
 
     def cleanup(self) -> None:
-        """Cleanup Parsl SLURM resources."""
+        """Cleanup Parsl SLURM resources, then cancel this run's jobs still queued."""
+        try:
+            self._cleanup_parsl()
+        finally:
+            self._cancel_leftover_jobs()
+
+    def _cleanup_parsl(self) -> None:
         import parsl
 
         try:
@@ -186,3 +263,25 @@ class ParslSlurmExecutor(ParslHTEExecutor):
             logger.info("Parsl SLURM executor cleaned up")
         except Exception as e:
             logger.warning(f"Error during Parsl SLURM cleanup: {e}")
+
+    def _cancel_leftover_jobs(self) -> None:
+        """scancel the jobs this run submitted that are still queued.
+
+        Parsl only cancels the blocks it believes alive: once its executor
+        is in a failed state (HPC 2026-12-07) it left 4 pending jobs that
+        would have started later on billed nodes with nothing to run. Only
+        the job ids of this run's provider are touched.
+        """
+        provider = getattr(self, "_provider", None)
+        if provider is None:
+            return
+        try:
+            left = queued_jobs(provider.resources.keys())
+            if left:
+                subprocess.run(["scancel", *left], check=False, timeout=60)
+                logger.warning(
+                    f"Cancelled {len(left)} Slurm job(s) of this run still queued "
+                    f"after shutdown: {' '.join(left)}"
+                )
+        except Exception as e:
+            logger.warning(f"Could not cancel leftover Slurm jobs: {e}")
