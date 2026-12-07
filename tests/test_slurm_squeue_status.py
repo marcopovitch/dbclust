@@ -94,12 +94,13 @@ def _run_recorder(monkeypatch, squeue_rc=0, squeue_out=""):
 
 
 def test_cancel_only_this_runs_queued_jobs(monkeypatch):
-    runs = _run_recorder(monkeypatch, squeue_out="11\n13\n")
+    # 12 has left squeue, 14 is completing (Parsl cancelled it already)
+    runs = _run_recorder(monkeypatch, squeue_out="11 PD\n13 R\n14 CG\n")
     ex = ParslSlurmExecutor.__new__(ParslSlurmExecutor)
-    ex._provider = SimpleNamespace(resources={"11": {}, "12": {}, "13": {}})
+    ex._provider = SimpleNamespace(resources={"11": {}, "12": {}, "13": {}, "14": {}})
     ex._cancel_leftover_jobs()
-    assert runs[0][:4] == ["squeue", "--noheader", "--format=%i", "--job"]
-    assert runs[0][4] == "11,12,13"
+    assert runs[0][:4] == ["squeue", "--noheader", "--format=%i %t", "--job"]
+    assert runs[0][4] == "11,12,13,14"
     assert runs[1] == ["scancel", "11", "13"]
 
 
@@ -118,7 +119,7 @@ def test_cleanup_cancels_even_without_dfk(monkeypatch):
         raise RuntimeError("no DFK")
 
     monkeypatch.setattr(parsl, "dfk", no_dfk)
-    runs = _run_recorder(monkeypatch, squeue_out="21\n")
+    runs = _run_recorder(monkeypatch, squeue_out="21 PD\n")
     ex = ParslSlurmExecutor.__new__(ParslSlurmExecutor)
     ex._provider = SimpleNamespace(resources={"21": {}})
     ex.cleanup()

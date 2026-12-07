@@ -73,19 +73,29 @@ class SqueueSlurmProvider(SlurmProvider):
             )
 
 
+# squeue states of a job that still holds or waits for nodes. CG
+# (completing: already cancelled, nodes being released) is left out, so a
+# block Parsl has just cancelled is not cancelled a second time.
+ALIVE_STATES = {"PD", "CF", "R", "S", "RQ", "RH", "RS"}
+
+
 def queued_jobs(job_ids: Iterable[str]) -> List[str]:
-    """Job ids of job_ids that squeue still lists (pending or running)."""
+    """Job ids of job_ids that squeue lists as pending or running."""
     ids = [str(j) for j in job_ids]
     if not ids:
         return []
     out = subprocess.run(
-        ["squeue", "--noheader", "--format=%i", "--job", ",".join(ids)],
+        ["squeue", "--noheader", "--format=%i %t", "--job", ",".join(ids)],
         capture_output=True, text=True, timeout=60,
     )
     if out.returncode != 0:  # "Invalid job id": none is left
         return []
-    listed = {line.strip() for line in out.stdout.splitlines()}
-    return [j for j in ids if j in listed]
+    alive = {
+        parts[0]
+        for parts in (line.split() for line in out.stdout.splitlines())
+        if len(parts) >= 2 and parts[1] in ALIVE_STATES
+    }
+    return [j for j in ids if j in alive]
 
 
 class ParslSlurmExecutor(ParslHTEExecutor):
