@@ -176,7 +176,7 @@ class ParslHTEExecutor(ExecutorBase):
         still holding tasks (each holds at most max_workers_per_node of
         them), so a released block is not resubmitted on the next check.
         """
-        slurm = self.cfg.slurm
+        slurm = self.cfg.parallel.slurm
         idle_s = getattr(slurm, "scale_in_idle_s", None)
         if idle_s is None:
             return

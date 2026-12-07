@@ -121,8 +121,8 @@ class _HTEX:
 
 def _slurm_ex(scale_in_idle_s=120.0, min_blocks=0):
     ex = _executor()
-    ex.cfg.slurm.scale_in_idle_s = scale_in_idle_s
-    ex.cfg.slurm.min_blocks = min_blocks
+    ex.cfg.parallel.slurm.scale_in_idle_s = scale_in_idle_s
+    ex.cfg.parallel.slurm.min_blocks = min_blocks
     return ex
 
 
