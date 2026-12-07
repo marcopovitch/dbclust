@@ -1429,6 +1429,10 @@ class PyoctoConfig:
     # assumes success is monotonic toward low tolerances) or "descending"
     # (try each lower tolerance in turn, keep the first without conflict).
     tolerance_search: str = "binary"
+    # Prototype: resolve a same-agency event_id conflict inside one cluster by
+    # splitting it locally (dominant event_id kept, the rest re-checked), instead
+    # of rejecting the tolerance attempt for the whole window. Default False.
+    split_clusters_local: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.associate_threads, int) or self.associate_threads < 1:
@@ -1440,6 +1444,11 @@ class PyoctoConfig:
             raise ValueError(
                 f"pyocto.tolerance_search must be 'binary' or 'descending', "
                 f"got {self.tolerance_search!r}"
+            )
+        if not isinstance(self.split_clusters_local, bool):
+            raise ValueError(
+                f"pyocto.split_clusters_local must be a boolean, "
+                f"got {self.split_clusters_local!r}"
             )
         if not self.default_model_name:
             self.current_model = None

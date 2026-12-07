@@ -200,6 +200,7 @@ def adjust_associator_tolerance(
                 log_level=log_level,
                 associate_threads=getattr(cfg.pyocto, "associate_threads", 1),
                 reinject_orphan_picks=getattr(cfg.pyocto, "reinject_orphan_picks", False),
+                split_clusters_local=getattr(cfg.pyocto, "split_clusters_local", False),
             )
             if result_myclust is None:
                 # No PyOcto event (and no delegation): not a conflict, and
@@ -805,6 +806,7 @@ def dbclust2pyocto(
     log_level=logging.INFO,
     associate_threads: int = 1,
     reinject_orphan_picks: bool = False,
+    split_clusters_local: bool = False,
 ) -> Optional[Clusterize]:
     """
     Processes clusters using the pyocto library to check, split, and filter them.
@@ -827,6 +829,10 @@ def dbclust2pyocto(
             keeps the sequential loop. The result does not depend on it.
         reinject_orphan_picks (bool, optional): Run _attach_orphan_picks()
             after cluster_merge. Defaults to False.
+        split_clusters_local (bool, optional): Resolve a same-agency event_id
+            conflict inside one cluster by splitting it locally instead of
+            rejecting the tolerance attempt for the whole window. Defaults to
+            False (raise MultipleEventIDsWithSameAgencyError).
 
     Returns:
         Clusterize: A new Clusterize object with processed clusters.
@@ -1310,6 +1316,7 @@ def dbclust2pyocto(
             all_picks_list,
             min_com_phases,
             pick_match_tolerance=associator_cfg.pick_match_tolerance,
+            split_clusters_local=split_clusters_local,
         )
     except MultipleEventIDsWithSameAgencyError as e:
         # Re-fuse moveout fragments on the partial result too. The window that
@@ -1919,11 +1926,78 @@ def cluster_merge_one_pass(
     return clusters, preloc, merge_count
 
 
+def _split_cluster_by_event_id(
+    cluster: List[Phase],
+    conflicting_event_ids: set,
+    tol_label: str,
+    tag: str,
+) -> Tuple[List[List[Phase]], List[List[Phase]]]:
+    """Split a conflicting cluster into (dominant, remainder).
+
+    The dominant part keeps every pick of the strongest conflicting event_id
+    (most picks; tie: earliest first pick). Every pick whose event_id is one of
+    the conflicting ids but not the dominant one goes to the remainder; the
+    remainder may hold several conflicting event_ids — a caller that splits
+    again must call this function on the result. All other picks (no event_id,
+    or an event_id not in conflict) go to the remainder too.
+
+    Returns ``(dominant, remainder)``; each may be empty.
+    """
+    event_id_counts = Counter(p.event_id for p in cluster if p.event_id)
+    if not event_id_counts:
+        raise ValueError(f"{tag} split with no event_id to keep")
+    best_eid = None
+    best_key = None
+    for eid, count in event_id_counts.items():
+        first_time = min(p.time.datetime for p in cluster if p.event_id == eid)
+        key = (count, -first_time.timestamp())
+        if eid not in conflicting_event_ids:
+            key = (-1, key)  # never keep a non-conflicting event_id as dominant
+        if best_key is None or key > best_key:
+            best_key = key
+            best_eid = eid
+    dominant = [p for p in cluster if p.event_id == best_eid]
+    remainder = [p for p in cluster if p.event_id != best_eid]
+    logger.info(
+        f"{tag} split by event_id: dominant {best_eid.split('/')[-1]} "
+        f"({len(dominant)} picks), remainder {len(remainder)} pick(s) "
+        f"(event_ids: {sorted(set(p.event_id for p in remainder if p.event_id))})"
+    )
+    return dominant, remainder
+
+
+def _conflicting_event_ids(
+    cluster: List[Phase], pick_count_threshold: int
+) -> Optional[Dict[str, set]]:
+    """Same-agency conflict map of one cluster, or None if it has none.
+
+    Only event_ids with more than ``pick_count_threshold`` picks count: a few
+    picks of an unrelated known event_id must not trigger a conflict (see the
+    comment at the agency mapping in
+    aggregate_pick_to_cluster_with_common_event_id).
+    """
+    event_id_counts = Counter(p.event_id for p in cluster if p.event_id)
+    event_id_agency = {}
+    for eid, count in event_id_counts.items():
+        if count > pick_count_threshold:
+            event_id_agency[eid] = {p.agency for p in cluster if p.event_id == eid}
+    agency_event_map = defaultdict(set)
+    for eid, agencies in event_id_agency.items():
+        for agency in agencies:
+            agency_event_map[agency].add(eid)
+    return {
+        agency: eids
+        for agency, eids in agency_event_map.items()
+        if len(eids) > 1
+    } or None
+
+
 def aggregate_pick_to_cluster_with_common_event_id(
     clusters: List[List[Phase]],
     picks: List[Phase],
     pick_count_threshold: int = 3,
     pick_match_tolerance: Optional[float] = None,
+    split_clusters_local: bool = False,
 ) -> List[List[Phase]]:
     """
     Aggregates picks into clusters based on common event IDs.
@@ -1946,6 +2020,12 @@ def aggregate_pick_to_cluster_with_common_event_id(
             picks (List[Phase]): A list of Phase objects to be aggregated into clusters.
         pick_count_threshold (int, optional):
             The threshold for the number of picks with the same event ID in a cluster. Defaults to 5.
+        split_clusters_local (bool, optional):
+            If True, a same-agency conflict inside one cluster splits that
+            cluster locally (dominant event_id kept, the rest becomes a new
+            cluster that goes through the same conflict check again) instead of
+            raising MultipleEventIDsWithSameAgencyError and rejecting the whole
+            tolerance attempt for the window. Defaults to False (raise).
 
     Returns:
         List[List[Phase]]: The updated list of clusters with aggregated picks.
@@ -1970,108 +2050,130 @@ def aggregate_pick_to_cluster_with_common_event_id(
                 owner_of_event_id[eid] = idx
                 owner_rank[eid] = rank
 
+    result: List[List[Phase]] = []
     for cluster_idx, cluster in enumerate(clusters):
-        # Note: cluster_idx here indexes `clusters` (PyOcto's output, aggregated
-        # picks already merged in) — a different indexing than the input_cluster#i
-        # used in dbclust2pyocto()'s "events found" log (PyOcto's input, before
-        # splitting/merging). Do not assume the two indices refer to the same cluster.
-        tag = f"[{tol_label}, output_cluster#{cluster_idx}]"
-        # Count the occurrences of event_id in the cluster
-        event_id_counts = Counter([p.event_id for p in cluster if p.event_id])
-        if event_id_counts:
-            counts_str = ", ".join(
-                f"{eid.split('/')[-1]}({count} picks "
-                + (
-                    "> threshold, will aggregate"
-                    if count > pick_count_threshold and owner_of_event_id.get(eid) == cluster_idx
-                    else f"> threshold but owned by cluster#{owner_of_event_id.get(eid)}, kept as is"
-                    if count > pick_count_threshold
-                    else f"<= threshold({pick_count_threshold}), skipped"
+        # Work on a pending queue so a local split can re-check its remainder
+        # with the same logic (one pass of a while loop below).
+        pending = [(cluster_idx, cluster)]
+        while pending:
+            cluster_idx, cluster = pending.pop(0)
+            tag = f"[{tol_label}, output_cluster#{cluster_idx}]"
+            # Note: cluster_idx here indexes `clusters` (PyOcto's output, aggregated
+            # picks already merged in) — a different indexing than the input_cluster#i
+            # used in dbclust2pyocto()'s "events found" log (PyOcto's input, before
+            # splitting/merging). Do not assume the two indices refer to the same cluster.
+            # Count the occurrences of event_id in the cluster
+            event_id_counts = Counter([p.event_id for p in cluster if p.event_id])
+            if event_id_counts:
+                counts_str = ", ".join(
+                    f"{eid.split('/')[-1]}({count} picks "
+                    + (
+                        "> threshold, will aggregate"
+                        if count > pick_count_threshold and owner_of_event_id.get(eid) == cluster_idx
+                        else f"> threshold but owned by cluster#{owner_of_event_id.get(eid)}, kept as is"
+                        if count > pick_count_threshold
+                        else f"<= threshold({pick_count_threshold}), skipped"
+                    )
+                    + ")"
+                    for eid, count in event_id_counts.most_common()
                 )
-                + ")"
-                for eid, count in event_id_counts.most_common()
-            )
-            logger.info(f"{tag} Cluster has picks from known event(s): {counts_str}")
+                logger.info(f"{tag} Cluster has picks from known event(s): {counts_str}")
 
-        # count the number of agency in each event_id in event_id_counts
-        # (only for event_ids that actually exceed the threshold and are
-        # therefore candidates for aggregation — otherwise a benign trace of
-        # picks from an unrelated event_id below the threshold would wrongly
-        # trigger a MultipleEventIDsWithSameAgencyError)
-        event_id_agency = {}
-        for p in picks:
-            if p.event_id in event_id_counts and event_id_counts[p.event_id] > pick_count_threshold:
-                if p.event_id not in event_id_agency:
-                    event_id_agency[p.event_id] = set()
-                event_id_agency[p.event_id].add(p.agency)
+            # count the number of agency in each event_id in event_id_counts
+            # (only for event_ids that actually exceed the threshold and are
+            # therefore candidates for aggregation — otherwise a benign trace of
+            # picks from an unrelated event_id below the threshold would wrongly
+            # trigger a MultipleEventIDsWithSameAgencyError)
+            event_id_agency = {}
+            for p in picks:
+                if p.event_id in event_id_counts and event_id_counts[p.event_id] > pick_count_threshold:
+                    if p.event_id not in event_id_agency:
+                        event_id_agency[p.event_id] = set()
+                    event_id_agency[p.event_id].add(p.agency)
 
-        # Invert the mapping to find agencies associated with multiple event_ids
-        agency_event_map = {}
-        for event_id, agencies in event_id_agency.items():
-            for agency in agencies:
-                if agency not in agency_event_map:
-                    agency_event_map[agency] = set()
-                agency_event_map[agency].add(event_id)
-        if agency_event_map:
-            logger.info(f"{tag} agency_event_map: {agency_event_map}")
+            # Invert the mapping to find agencies associated with multiple event_ids
+            agency_event_map = {}
+            for event_id, agencies in event_id_agency.items():
+                for agency in agencies:
+                    if agency not in agency_event_map:
+                        agency_event_map[agency] = set()
+                    agency_event_map[agency].add(event_id)
+            if agency_event_map:
+                logger.info(f"{tag} agency_event_map: {agency_event_map}")
 
-        # Detect agencies associated with multiple event_ids
-        duplicate_agency_event_ids = {
-            agency: event_ids
-            for agency, event_ids in agency_event_map.items()
-            if len(event_ids) > 1
-        }
+            # Detect agencies associated with multiple event_ids
+            duplicate_agency_event_ids = {
+                agency: event_ids
+                for agency, event_ids in agency_event_map.items()
+                if len(event_ids) > 1
+            }
 
-        if duplicate_agency_event_ids:
-            logger.warning(
-                f"{tag} UNRESOLVED: {sum(len(v) for v in duplicate_agency_event_ids.values())} "
-                f"event_id(s) from the same agency still share this cluster after "
-                f"aggregation — {duplicate_agency_event_ids}. This tolerance attempt "
-                f"will be rejected for the whole window."
-            )
-            raise MultipleEventIDsWithSameAgencyError(duplicate_agency_event_ids)
-        elif event_id_agency:
-            logger.info(
-                f"{tag} RESOLVED: {len(event_id_agency)} known event_id(s) aggregated "
-                f"into this cluster with no same-agency conflict."
-            )
-
-        # Event_ids this cluster owns (and may aggregate): above the threshold
-        # here AND not held in larger number by another cluster.
-        owned_event_ids = {
-            eid
-            for eid, count in event_id_counts.items()
-            if count > pick_count_threshold and owner_of_event_id.get(eid) == cluster_idx
-        }
-        if not owned_event_ids:
-            continue
-
-        # Partition picks into those added to cluster and those remaining.
-        # Exclude picks already in the cluster up front so extend() below
-        # cannot introduce duplicates (picks_to_add is drawn from the full
-        # `picks` pool, which includes picks already assigned to clusters).
-        existing_ids = set(id(p) for p in cluster)
-        picks_to_add = [
-            p
-            for p in picks
-            if p.event_id in owned_event_ids and id(p) not in existing_ids
-        ]
-        cluster.extend(picks_to_add)
-        clusters[cluster_idx] = cluster
-        added = set(id(p) for p in picks_to_add)
-        picks = [p for p in picks if id(p) not in added]
-        # Move, do not copy: drop the aggregated picks from any other cluster.
-        n_moved = 0
-        for other_idx, other in enumerate(clusters):
-            if other_idx == cluster_idx:
+            if duplicate_agency_event_ids:
+                if not split_clusters_local:
+                    logger.warning(
+                        f"{tag} UNRESOLVED: {sum(len(v) for v in duplicate_agency_event_ids.values())} "
+                        f"event_id(s) from the same agency still share this cluster after "
+                        f"aggregation — {duplicate_agency_event_ids}. This tolerance attempt "
+                        f"will be rejected for the whole window."
+                    )
+                    raise MultipleEventIDsWithSameAgencyError(duplicate_agency_event_ids)
+                # Local resolution (prototype): split this cluster. The dominant
+                # event_id (strongest conflict member) keeps its picks; the rest
+                # (the other conflicting event_ids plus the non-conflicting ones)
+                # becomes a new cluster re-checked by the same logic below.
+                conflicting = set().union(*duplicate_agency_event_ids.values())
+                dominant, remainder = _split_cluster_by_event_id(
+                    cluster, conflicting, tol_label, tag
+                )
+                result.append(dominant)
+                if remainder:
+                    pending.append((len(result), remainder))
                 continue
-            kept = [p for p in other if id(p) not in added]
-            n_moved += len(other) - len(kept)
-            other[:] = kept
-        if n_moved:
-            logger.info(f"{tag} {n_moved} aggregated pick(s) moved from other cluster(s).")
+            elif event_id_agency:
+                logger.info(
+                    f"{tag} RESOLVED: {len(event_id_agency)} known event_id(s) aggregated "
+                    f"into this cluster with no same-agency conflict."
+                )
 
-    return clusters
+            # Event_ids this cluster owns (and may aggregate): above the threshold
+            # here AND not held in larger number by another cluster.
+            owned_event_ids = {
+                eid
+                for eid, count in event_id_counts.items()
+                if count > pick_count_threshold and owner_of_event_id.get(eid) == cluster_idx
+            }
+            if not owned_event_ids:
+                result.append(cluster)
+                continue
+
+            # Partition picks into those added to cluster and those remaining.
+            # Exclude picks already in the cluster up front so extend() below
+            # cannot introduce duplicates (picks_to_add is drawn from the full
+            # `picks` pool, which includes picks already assigned to clusters).
+            existing_ids = set(id(p) for p in cluster)
+            picks_to_add = [
+                p
+                for p in picks
+                if p.event_id in owned_event_ids and id(p) not in existing_ids
+            ]
+            cluster.extend(picks_to_add)
+            added = set(id(p) for p in picks_to_add)
+            picks = [p for p in picks if id(p) not in added]
+            # Move, do not copy: drop the aggregated picks from any other
+            # cluster. Only the original (pre-split) clusters can hold them:
+            # the pending remainders are not in `clusters` yet.
+            n_moved = 0
+            for other_idx, other in enumerate(clusters):
+                if other_idx == cluster_idx:
+                    continue
+                kept = [p for p in other if id(p) not in added]
+                n_moved += len(other) - len(kept)
+                other[:] = kept
+            if n_moved:
+                logger.info(f"{tag} {n_moved} aggregated pick(s) moved from other cluster(s).")
+            result.append(cluster)
+
+    return result
 
 
 def _filter_by_min_ps_ratio(

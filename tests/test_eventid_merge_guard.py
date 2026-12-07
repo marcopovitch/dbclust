@@ -19,6 +19,7 @@ from dbclust.dbclust2pyocto import (
     MOVEOUT_INCOMPATIBLE,
     MOVEOUT_UNDETERMINED,
     EventIdMergeGuard,
+    MultipleEventIDsWithSameAgencyError,
     aggregate_pick_to_cluster_with_common_event_id,
     cluster_merge,
     clusters_moveout_fraction,
@@ -249,6 +250,77 @@ def test_owner_rule_independent_of_cluster_order():
     out = aggregate_pick_to_cluster_with_common_event_id(clusters[::-1], pool, pick_count_threshold=3)
     assert [sum(p.event_id == "LDG1" for p in c) for c in out] == [0, 52]
     assert not {id(p) for p in out[0]} & {id(p) for p in out[1]}
+
+
+# --- local cluster split on same-agency conflict (split_clusters_local) -----
+
+def _conflict_case():
+    """One cluster holding two GEOBS events (4 and 6 picks, both above the
+    threshold of 3) plus one unrelated PHASENET event (5 picks) and 2 noise
+    picks with no event_id. The default path must raise; the local split must
+    keep the strongest GEOBS event and re-check the remainder."""
+    geo_a = _event(4, 44.0, 1.0, T0, event_id="GEOBS_A", agency="GEOBS")
+    geo_b = _event(6, 44.1, 1.1, T0 + 1.5, event_id="GEOBS_B", agency="GEOBS", start=50)
+    other = _event(5, 44.2, 1.2, T0 + 3.0, event_id="PNET", agency="PHASENET", start=100)
+    noise = _event(2, 44.3, 1.3, T0 + 4.5, start=200)
+    return [geo_a + geo_b + other + noise], geo_a + geo_b + other + noise
+
+
+def test_local_split_raises_by_default():
+    clusters, pool = _conflict_case()
+    try:
+        aggregate_pick_to_cluster_with_common_event_id(clusters, pool, pick_count_threshold=3)
+    except MultipleEventIDsWithSameAgencyError:
+        return
+    raise AssertionError("no exception raised without split_clusters_local")
+
+
+def test_local_split_keeps_dominant_and_rechecks_remainder():
+    clusters, pool = _conflict_case()
+    out = aggregate_pick_to_cluster_with_common_event_id(
+        clusters, pool, pick_count_threshold=3, split_clusters_local=True
+    )
+    # GEOBS_B is stronger (6 > 4): it owns the dominant cluster; GEOBS_A goes
+    # to the remainder, which still carries PNET + noise and must not conflict.
+    dominant = [c for c in out if any(p.event_id == "GEOBS_B" for p in c)]
+    assert len(dominant) == 1
+    assert all(p.event_id == "GEOBS_B" for p in dominant[0])
+    remainder = [c for c in out if any(p.event_id == "GEOBS_A" for p in c)]
+    assert len(remainder) == 1
+    rem_ids = [p.event_id for p in remainder[0]]
+    assert "GEOBS_A" in rem_ids and "PNET" in rem_ids
+    # no pick in two clusters
+    ids = [id(p) for c in out for p in c]
+    assert len(ids) == len(set(ids))
+
+
+def test_local_split_chain_of_conflicts():
+    """Three GEOBS events in one cluster: each split must leave a remainder
+    that is itself checked (GEOBS_B + GEOBS_C still conflict after A leaves)."""
+    a = _event(4, 44.0, 1.0, T0, event_id="GEOBS_A", agency="GEOBS")
+    b = _event(6, 44.1, 1.1, T0 + 1.5, event_id="GEOBS_B", agency="GEOBS", start=50)
+    c = _event(5, 44.2, 1.2, T0 + 3.0, event_id="GEOBS_C", agency="GEOBS", start=100)
+    out = aggregate_pick_to_cluster_with_common_event_id(
+        [a + b + c], a + b + c, pick_count_threshold=3, split_clusters_local=True
+    )
+    per_eid = [sum(p.event_id == "GEOBS_B" for p in cl) for cl in out]
+    assert sum(1 for cl in out if any(p.event_id == "GEOBS_B" for p in cl)) == 1
+    assert sum(1 for cl in out if any(p.event_id == "GEOBS_C" for p in cl)) == 1
+    assert sum(1 for cl in out if any(p.event_id == "GEOBS_A" for p in cl)) == 1
+    ids = [id(p) for cl in out for p in cl]
+    assert len(ids) == len(set(ids))
+
+
+def test_local_split_below_threshold_does_not_split():
+    """A single GEOBS event_id above the threshold is not a conflict: the
+    cluster is aggregated normally, no split."""
+    a = _event(5, 44.0, 1.0, T0, event_id="GEOBS_A", agency="GEOBS")
+    b = _event(2, 44.1, 1.1, T0 + 1.5, event_id="GEOBS_A", agency="GEOBS", start=50)
+    clusters = [a + b]
+    out = aggregate_pick_to_cluster_with_common_event_id(
+        clusters, a + b, pick_count_threshold=3, split_clusters_local=True
+    )
+    assert len(out) == 1 and len(out[0]) == 7
 
 
 # --- config validation ------------------------------------------------------
