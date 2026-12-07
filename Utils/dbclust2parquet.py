@@ -5,11 +5,8 @@ import logging
 import os
 import sys
 
-import dask
 import pandas as pd
 
-dask.config.set({"dataframe.query-planning-warning": False})
-dask.config.set({"dataframe.query-planning": False})
 import dask.dataframe as dd
 import glob
 

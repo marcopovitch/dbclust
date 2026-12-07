@@ -65,8 +65,12 @@ def test_non_oct_locsearch_untouched():
 
 
 @pytest.mark.skipif(
-    not os.path.exists(
-        os.path.join(TEMPLATE_DIR, "nll_haslach-0.2_template.conf")
+    not all(
+        os.path.exists(os.path.join(TEMPLATE_DIR, name))
+        for name in (
+            "nll_haslach-0.2_template.conf",
+            "nll_haslach-0.2-surface_template.conf",  # untracked, local only
+        )
     ),
     reason="NLL test templates not available",
 )
