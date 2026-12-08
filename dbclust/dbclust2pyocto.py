@@ -831,8 +831,11 @@ def dbclust2pyocto(
             after cluster_merge. Defaults to False.
         split_clusters_local (bool, optional): Resolve a same-agency event_id
             conflict inside one cluster by splitting it locally instead of
-            rejecting the tolerance attempt for the whole window. Defaults to
-            False (raise MultipleEventIDsWithSameAgencyError).
+            rejecting the tolerance attempt for the whole window. The
+            non-dominant remainder is re-associated with PyOcto (rather than
+            emitted as-is) so its picks are not lost to an under-constrained
+            localization. Defaults to False (raise
+            MultipleEventIDsWithSameAgencyError).
 
     Returns:
         Clusterize: A new Clusterize object with processed clusters.
@@ -1221,6 +1224,70 @@ def dbclust2pyocto(
             return list(sp_clusters)
         return []
 
+    def _reassociate_split_remainders(
+        clusters: List[List[Phase]], prelocs: List[dict], remainders: List[int]
+    ) -> Tuple[List[List[Phase]], List[dict]]:
+        """Re-associate the split remainders with PyOcto instead of emitting
+        them as-is.
+
+        A remainder is the non-dominant part of a cluster split by
+        aggregate_pick_to_cluster_with_common_event_id (split_clusters_local):
+        it holds the losing event_id(s) plus the non-conflicting picks, with no
+        preloc. Emitting it directly sends a pick-poor cluster to localization,
+        which then fails with "too few observations". Instead, run each
+        remainder through the same _prepare/_associate/_postprocess pipeline as
+        the first-pass clusters (its unassigned picks are re-clustered by
+        _postprocess), and keep the events PyOcto finds, with their prelocs.
+
+        Returns the new (clusters, prelocs) lists with the remainders replaced
+        by their re-associated events. A remainder PyOcto cannot associate is
+        kept as-is (better an under-constrained event than lost picks).
+        """
+        if not remainders:
+            return clusters, prelocs
+        new_clusters: List[List[Phase]] = []
+        new_prelocs: List[dict] = []
+        rem_idx = set(remainders)
+        for idx, (cluster, preloc) in enumerate(zip(clusters, prelocs)):
+            if idx not in rem_idx:
+                new_clusters.append(cluster)
+                new_prelocs.append(preloc)
+                continue
+            job = _prepare(idx, cluster)
+            if job is None:
+                logger.warning(
+                    f"[split remainder #{idx}] _prepare returned None; kept as-is"
+                )
+                new_clusters.append(cluster)
+                new_prelocs.append(preloc)
+                continue
+            events, assignments = _associate(job)
+            if len(events) == 0:
+                logger.warning(
+                    f"[split remainder #{idx}] PyOcto found no event "
+                    f"({len(cluster)} picks); kept as-is"
+                )
+                new_clusters.append(cluster)
+                new_prelocs.append(preloc)
+                continue
+            event_prelocs = get_events_list(events, assignments, job[2], model_name)
+            assigned_clusters = get_clusters_from_assignment(cluster, job[1], events, assignments)
+            n_unassigned = len(cluster) - sum(len(c) for c in assigned_clusters)
+            logger.info(
+                f"[split remainder #{idx}] re-associated: {len(events)} event(s) "
+                f"found with {len(cluster)} picks ({n_unassigned} unassigned)"
+            )
+            new_clusters.extend(assigned_clusters)
+            new_prelocs.extend(event_prelocs)
+            # Re-cluster the picks PyOcto left unassigned, like a first-pass
+            # cluster would (they are the leftover picks of the remainder).
+            if n_unassigned >= myclust.min_cluster_size:
+                assigned_ids = {id(p) for c in assigned_clusters for p in c}
+                unassigned = [p for p in cluster if id(p) not in assigned_ids]
+                sp_clusters, _sp_noise = _recluster_unassigned(myclust, unassigned)
+                new_clusters.extend(sp_clusters)
+        return new_clusters, new_prelocs
+
     if associate_threads <= 1:
         # Sequential: one cluster at a time, prepare -> associate -> postprocess,
         # appending second-pass sub-clusters to the list being iterated.
@@ -1311,13 +1378,28 @@ def dbclust2pyocto(
     # If multiple event_ids share the same agency, attach the partial result to the
     # exception so that the caller can use it as a fallback.
     try:
-        pyocto_clusters = aggregate_pick_to_cluster_with_common_event_id(
-            pyocto_clusters,
-            all_picks_list,
-            min_com_phases,
-            pick_match_tolerance=associator_cfg.pick_match_tolerance,
-            split_clusters_local=split_clusters_local,
-        )
+        if split_clusters_local:
+            pyocto_clusters, remainder_indices = (
+                aggregate_pick_to_cluster_with_common_event_id(
+                    pyocto_clusters,
+                    all_picks_list,
+                    min_com_phases,
+                    pick_match_tolerance=associator_cfg.pick_match_tolerance,
+                    split_clusters_local=True,
+                )
+            )
+            if remainder_indices:
+                pyocto_clusters, pyocto_preloc = _reassociate_split_remainders(
+                    pyocto_clusters, pyocto_preloc, remainder_indices
+                )
+        else:
+            pyocto_clusters = aggregate_pick_to_cluster_with_common_event_id(
+                pyocto_clusters,
+                all_picks_list,
+                min_com_phases,
+                pick_match_tolerance=associator_cfg.pick_match_tolerance,
+                split_clusters_local=False,
+            )
     except MultipleEventIDsWithSameAgencyError as e:
         # Re-fuse moveout fragments on the partial result too. The window that
         # produces a fragment is precisely the one that exhausts all tolerances
@@ -1359,6 +1441,12 @@ def dbclust2pyocto(
     # reflected in newclust.n_clusters. Only meaningful when the moveout
     # filter was active.
     _apply_moveout_refusion(myclust, pyocto_clusters, pyocto_preloc)
+
+    # _reassociate_split_remainders rebuilt pyocto_preloc as a new list, so
+    # newclust.preloc (assigned above from the OLD pyocto_preloc) would point at
+    # a stale list. Re-point it at the current one to keep clusters/preloc
+    # index-aligned.
+    newclust.preloc = pyocto_preloc
 
     newclust.clusters = pyocto_clusters
     newclust.n_clusters = len(newclust.clusters)
@@ -1998,7 +2086,7 @@ def aggregate_pick_to_cluster_with_common_event_id(
     pick_count_threshold: int = 3,
     pick_match_tolerance: Optional[float] = None,
     split_clusters_local: bool = False,
-) -> List[List[Phase]]:
+) -> Union[List[List[Phase]], Tuple[List[List[Phase]], List[int]]]:
     """
     Aggregates picks into clusters based on common event IDs.
     This function iterates through a list of clusters and adds picks to clusters
@@ -2029,6 +2117,9 @@ def aggregate_pick_to_cluster_with_common_event_id(
 
     Returns:
         List[List[Phase]]: The updated list of clusters with aggregated picks.
+        When split_clusters_local is True, returns a tuple
+        (clusters, remainder_indices) where remainder_indices lists the indices
+        in clusters of the split remainders the caller should re-associate.
     """
     tol_label = (
         f"tolerance={pick_match_tolerance:.2f}"
@@ -2051,12 +2142,13 @@ def aggregate_pick_to_cluster_with_common_event_id(
                 owner_rank[eid] = rank
 
     result: List[List[Phase]] = []
+    remainder_indices: List[int] = []
     for cluster_idx, cluster in enumerate(clusters):
         # Work on a pending queue so a local split can re-check its remainder
         # with the same logic (one pass of a while loop below).
-        pending = [(cluster_idx, cluster)]
+        pending = [(cluster_idx, cluster, False)]
         while pending:
-            cluster_idx, cluster = pending.pop(0)
+            cluster_idx, cluster, is_remainder = pending.pop(0)
             tag = f"[{tol_label}, output_cluster#{cluster_idx}]"
             # Note: cluster_idx here indexes `clusters` (PyOcto's output, aggregated
             # picks already merged in) — a different indexing than the input_cluster#i
@@ -2127,7 +2219,11 @@ def aggregate_pick_to_cluster_with_common_event_id(
                 )
                 result.append(dominant)
                 if remainder:
-                    pending.append((len(result), remainder))
+                    # The remainder is pushed back on the queue: it is re-checked
+                    # by the same loop (it may split again). It only becomes a
+                    # final remainder (and is recorded in remainder_indices) if it
+                    # is emitted as-is below, i.e. it no longer conflicts.
+                    pending.append((len(result) - 1, remainder, True))
                 continue
             elif event_id_agency:
                 logger.info(
@@ -2144,6 +2240,8 @@ def aggregate_pick_to_cluster_with_common_event_id(
             }
             if not owned_event_ids:
                 result.append(cluster)
+                if is_remainder:
+                    remainder_indices.append(len(result) - 1)
                 continue
 
             # Partition picks into those added to cluster and those remaining.
@@ -2172,7 +2270,11 @@ def aggregate_pick_to_cluster_with_common_event_id(
             if n_moved:
                 logger.info(f"{tag} {n_moved} aggregated pick(s) moved from other cluster(s).")
             result.append(cluster)
+            if is_remainder:
+                remainder_indices.append(len(result) - 1)
 
+    if split_clusters_local:
+        return result, remainder_indices
     return result
 
 

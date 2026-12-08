@@ -277,7 +277,7 @@ def test_local_split_raises_by_default():
 
 def test_local_split_keeps_dominant_and_rechecks_remainder():
     clusters, pool = _conflict_case()
-    out = aggregate_pick_to_cluster_with_common_event_id(
+    out, remainder_idx = aggregate_pick_to_cluster_with_common_event_id(
         clusters, pool, pick_count_threshold=3, split_clusters_local=True
     )
     # GEOBS_B is stronger (6 > 4): it owns the dominant cluster; GEOBS_A goes
@@ -289,6 +289,8 @@ def test_local_split_keeps_dominant_and_rechecks_remainder():
     assert len(remainder) == 1
     rem_ids = [p.event_id for p in remainder[0]]
     assert "GEOBS_A" in rem_ids and "PNET" in rem_ids
+    # the remainder cluster is the one recorded for re-association
+    assert out[remainder_idx[0]] is remainder[0]
     # no pick in two clusters
     ids = [id(p) for c in out for p in c]
     assert len(ids) == len(set(ids))
@@ -300,13 +302,18 @@ def test_local_split_chain_of_conflicts():
     a = _event(4, 44.0, 1.0, T0, event_id="GEOBS_A", agency="GEOBS")
     b = _event(6, 44.1, 1.1, T0 + 1.5, event_id="GEOBS_B", agency="GEOBS", start=50)
     c = _event(5, 44.2, 1.2, T0 + 3.0, event_id="GEOBS_C", agency="GEOBS", start=100)
-    out = aggregate_pick_to_cluster_with_common_event_id(
+    out, remainder_idx = aggregate_pick_to_cluster_with_common_event_id(
         [a + b + c], a + b + c, pick_count_threshold=3, split_clusters_local=True
     )
-    per_eid = [sum(p.event_id == "GEOBS_B" for p in cl) for cl in out]
     assert sum(1 for cl in out if any(p.event_id == "GEOBS_B" for p in cl)) == 1
     assert sum(1 for cl in out if any(p.event_id == "GEOBS_C" for p in cl)) == 1
     assert sum(1 for cl in out if any(p.event_id == "GEOBS_A" for p in cl)) == 1
+    # Only the FINAL remainder (the cluster a split left that no longer
+    # conflicts, here GEOBS_A) is recorded for re-association. The intermediate
+    # remainder (GEOBS_C dominant) splits again and is emitted without the
+    # marker. Every recorded index points at a cluster.
+    assert remainder_idx == [2]
+    assert all(p.event_id == "GEOBS_A" for p in out[2])
     ids = [id(p) for cl in out for p in cl]
     assert len(ids) == len(set(ids))
 
@@ -317,10 +324,11 @@ def test_local_split_below_threshold_does_not_split():
     a = _event(5, 44.0, 1.0, T0, event_id="GEOBS_A", agency="GEOBS")
     b = _event(2, 44.1, 1.1, T0 + 1.5, event_id="GEOBS_A", agency="GEOBS", start=50)
     clusters = [a + b]
-    out = aggregate_pick_to_cluster_with_common_event_id(
+    out, remainder_idx = aggregate_pick_to_cluster_with_common_event_id(
         clusters, a + b, pick_count_threshold=3, split_clusters_local=True
     )
     assert len(out) == 1 and len(out[0]) == 7
+    assert remainder_idx == []
 
 
 # --- config validation ------------------------------------------------------
