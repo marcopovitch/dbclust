@@ -831,11 +831,10 @@ def dbclust2pyocto(
             after cluster_merge. Defaults to False.
         split_clusters_local (bool, optional): Resolve a same-agency event_id
             conflict inside one cluster by splitting it locally instead of
-            rejecting the tolerance attempt for the whole window. The
-            non-dominant remainder is re-associated with PyOcto (rather than
-            emitted as-is) so its picks are not lost to an under-constrained
-            localization. Defaults to False (raise
-            MultipleEventIDsWithSameAgencyError).
+            rejecting the tolerance attempt for the whole window. The dominant
+            event keeps the cluster's prelocation; the other pieces are
+            re-associated with PyOcto (see _merge_split_pieces).
+            Defaults to False (raise MultipleEventIDsWithSameAgencyError).
 
     Returns:
         Clusterize: A new Clusterize object with processed clusters.
@@ -1224,69 +1223,44 @@ def dbclust2pyocto(
             return list(sp_clusters)
         return []
 
-    def _reassociate_split_remainders(
-        clusters: List[List[Phase]], prelocs: List[dict], remainders: List[int]
-    ) -> Tuple[List[List[Phase]], List[dict]]:
-        """Re-associate the split remainders with PyOcto instead of emitting
-        them as-is.
-
-        A remainder is the non-dominant part of a cluster split by
-        aggregate_pick_to_cluster_with_common_event_id (split_clusters_local):
-        it holds the losing event_id(s) plus the non-conflicting picks, with no
-        preloc. Emitting it directly sends a pick-poor cluster to localization,
-        which then fails with "too few observations". Instead, run each
-        remainder through the same _prepare/_associate/_postprocess pipeline as
-        the first-pass clusters (its unassigned picks are re-clustered by
-        _postprocess), and keep the events PyOcto finds, with their prelocs.
-
-        Returns the new (clusters, prelocs) lists with the remainders replaced
-        by their re-associated events. A remainder PyOcto cannot associate is
-        kept as-is (better an under-constrained event than lost picks).
-        """
-        if not remainders:
-            return clusters, prelocs
-        new_clusters: List[List[Phase]] = []
-        new_prelocs: List[dict] = []
-        rem_idx = set(remainders)
-        for idx, (cluster, preloc) in enumerate(zip(clusters, prelocs)):
-            if idx not in rem_idx:
-                new_clusters.append(cluster)
-                new_prelocs.append(preloc)
-                continue
-            job = _prepare(idx, cluster)
-            if job is None:
-                logger.warning(
-                    f"[split remainder #{idx}] _prepare returned None; kept as-is"
-                )
-                new_clusters.append(cluster)
-                new_prelocs.append(preloc)
-                continue
-            events, assignments = _associate(job)
-            if len(events) == 0:
-                logger.warning(
-                    f"[split remainder #{idx}] PyOcto found no event "
-                    f"({len(cluster)} picks); kept as-is"
-                )
-                new_clusters.append(cluster)
-                new_prelocs.append(preloc)
-                continue
-            event_prelocs = get_events_list(events, assignments, job[2], model_name)
-            assigned_clusters = get_clusters_from_assignment(cluster, job[1], events, assignments)
-            n_unassigned = len(cluster) - sum(len(c) for c in assigned_clusters)
-            logger.info(
-                f"[split remainder #{idx}] re-associated: {len(events)} event(s) "
-                f"found with {len(cluster)} picks ({n_unassigned} unassigned)"
-            )
-            new_clusters.extend(assigned_clusters)
-            new_prelocs.extend(event_prelocs)
-            # Re-cluster the picks PyOcto left unassigned, like a first-pass
-            # cluster would (they are the leftover picks of the remainder).
-            if n_unassigned >= myclust.min_cluster_size:
-                assigned_ids = {id(p) for c in assigned_clusters for p in c}
-                unassigned = [p for p in cluster if id(p) not in assigned_ids]
-                sp_clusters, _sp_noise = _recluster_unassigned(myclust, unassigned)
-                new_clusters.extend(sp_clusters)
-        return new_clusters, new_prelocs
+    def _reassociate_pieces(pieces: List[List[Phase]]) -> Tuple[List[List[Phase]], List[dict]]:
+        """Run secondary split pieces through PyOcto again (see
+        _merge_split_pieces): the same _prepare/_associate/_postprocess steps
+        as a first-pass cluster (P-S coherence and min_ps_ratio filters,
+        leftovers re-clustered once, their sub-clusters associated without
+        further re-clustering). Returns the events found and their prelocs."""
+        nonlocal pyocto_clusters, pyocto_preloc
+        saved = (pyocto_clusters, pyocto_preloc)
+        # _postprocess appends the events it finds to these two lists
+        pyocto_clusters, pyocto_preloc = [], []
+        try:
+            queue = list(pieces)
+            n_pieces = len(queue)
+            k = 0
+            while k < len(queue):
+                piece = queue[k]
+                # below n_first_pass_clusters: leftovers re-clustered once;
+                # at or above: a sub-cluster, never re-clustered again
+                i = 0 if k < n_pieces else n_first_pass_clusters
+                k += 1
+                job = _prepare(i, piece)
+                if job is None:
+                    continue
+                events, assignments = _associate(job)
+                n_before = len(pyocto_clusters)
+                subs = _postprocess(i, piece, job, events, assignments)
+                if k <= n_pieces:
+                    eids = sorted({p.event_id.split("/")[-1] for p in piece if p.event_id})
+                    found = len(pyocto_clusters) - n_before
+                    (logger.info if found else logger.warning)(
+                        f"[split piece {k}/{n_pieces}] re-associated: {found} event(s) "
+                        f"from {len(piece)} picks (event_ids {eids}), "
+                        f"{sum(len(s) for s in subs)} leftover pick(s) re-clustered"
+                    )
+                    queue.extend(subs)
+            return pyocto_clusters, pyocto_preloc
+        finally:
+            pyocto_clusters, pyocto_preloc = saved
 
     if associate_threads <= 1:
         # Sequential: one cluster at a time, prepare -> associate -> postprocess,
@@ -1379,19 +1353,20 @@ def dbclust2pyocto(
     # exception so that the caller can use it as a fallback.
     try:
         if split_clusters_local:
-            pyocto_clusters, remainder_indices = (
-                aggregate_pick_to_cluster_with_common_event_id(
-                    pyocto_clusters,
-                    all_picks_list,
-                    min_com_phases,
-                    pick_match_tolerance=associator_cfg.pick_match_tolerance,
-                    split_clusters_local=True,
-                )
+            split_clusters, origins, secondary = aggregate_and_split_by_event_id(
+                pyocto_clusters,
+                all_picks_list,
+                min_com_phases,
+                pick_match_tolerance=associator_cfg.pick_match_tolerance,
+                split_clusters_local=True,
             )
-            if remainder_indices:
-                pyocto_clusters, pyocto_preloc = _reassociate_split_remainders(
-                    pyocto_clusters, pyocto_preloc, remainder_indices
+            if len(split_clusters) != len(pyocto_clusters) or secondary:
+                pyocto_clusters, pyocto_preloc = _merge_split_pieces(
+                    split_clusters, pyocto_preloc, origins, secondary,
+                    _reassociate_pieces,
                 )
+            else:
+                pyocto_clusters = split_clusters
         else:
             pyocto_clusters = aggregate_pick_to_cluster_with_common_event_id(
                 pyocto_clusters,
@@ -1442,10 +1417,9 @@ def dbclust2pyocto(
     # filter was active.
     _apply_moveout_refusion(myclust, pyocto_clusters, pyocto_preloc)
 
-    # _reassociate_split_remainders rebuilt pyocto_preloc as a new list, so
-    # newclust.preloc (assigned above from the OLD pyocto_preloc) would point at
-    # a stale list. Re-point it at the current one to keep clusters/preloc
-    # index-aligned.
+    # A local split rebuilds pyocto_clusters/pyocto_preloc as new lists:
+    # newclust.preloc (assigned above) would point at the old one. Re-point it
+    # so clusters and prelocations stay index-aligned.
     newclust.preloc = pyocto_preloc
 
     newclust.clusters = pyocto_clusters
@@ -2014,70 +1988,114 @@ def cluster_merge_one_pass(
     return clusters, preloc, merge_count
 
 
+def _merge_split_pieces(
+    clusters: List[List[Phase]],
+    prelocs: List[dict],
+    origins: List[int],
+    secondary: List[int],
+    reassociate,
+) -> Tuple[List[List[Phase]], List[dict]]:
+    """(clusters, prelocs) after a local split, index-aligned again.
+
+    ``prelocs`` is aligned with the clusters given to
+    aggregate_and_split_by_event_id, ``origins`` maps each of its output
+    clusters to that input. A non-secondary piece (the dominant event of a
+    split, or an unsplit cluster) keeps the prelocation of its input cluster.
+    The secondary pieces have none: ``reassociate(pieces)`` runs them through
+    PyOcto again and returns the events found with their own prelocations,
+    appended after the kept clusters. A secondary piece where PyOcto finds
+    no event yields no cluster, as any PyOcto input would.
+    """
+    sec = set(secondary)
+    kept_clusters = [c for k, c in enumerate(clusters) if k not in sec]
+    kept_prelocs = [prelocs[origins[k]] for k in range(len(clusters)) if k not in sec]
+    new_clusters, new_prelocs = reassociate([clusters[k] for k in secondary])
+    if len(new_clusters) != len(new_prelocs):
+        raise ValueError(
+            f"re-association returned {len(new_clusters)} clusters "
+            f"for {len(new_prelocs)} prelocations"
+        )
+    return kept_clusters + list(new_clusters), kept_prelocs + list(new_prelocs)
+
+
+def _station_phase(p: Phase) -> tuple:
+    """(network, station, phase family) of a pick."""
+    return (p.network, p.station, p.phase[0].upper() if p.phase else "")
+
+
 def _split_cluster_by_event_id(
     cluster: List[Phase],
     conflicting_event_ids: set,
-    tol_label: str,
     tag: str,
-) -> Tuple[List[List[Phase]], List[List[Phase]]]:
+) -> Tuple[List[Phase], List[Phase]]:
     """Split a conflicting cluster into (dominant, remainder).
 
-    The dominant part keeps every pick of the strongest conflicting event_id
-    (most picks; tie: earliest first pick). Every pick whose event_id is one of
-    the conflicting ids but not the dominant one goes to the remainder; the
-    remainder may hold several conflicting event_ids — a caller that splits
-    again must call this function on the result. All other picks (no event_id,
-    or an event_id not in conflict) go to the remainder too.
+    The dominant event_id is the conflicting one with the most picks (tie:
+    earliest first pick). Its picks form the dominant part, the picks of the
+    other conflicting event_ids the remainder (which may still conflict: the
+    caller splits it again).
 
-    Returns ``(dominant, remainder)``; each may be empty.
+    The other picks (no event_id, or an event_id of another agency) follow the
+    conflicting event they fit best. The conflicts seen on the Rittershoffen
+    2013 swarm are multiplets: same place, 0.15-6.5 s apart, the shift between
+    two events constant over their shared stations. So a pick goes to the
+    conflicting event whose own pick at the same station and phase is closest
+    in time; a pick whose station has no such reference stays in the
+    remainder, which the caller re-associates with PyOcto (picks that do not
+    fit are left out there). The picks of one other-agency event_id move
+    together, by majority of their nearest events.
+
+    Returns ``(dominant, remainder)``; the remainder may be empty.
     """
-    event_id_counts = Counter(p.event_id for p in cluster if p.event_id)
-    if not event_id_counts:
-        raise ValueError(f"{tag} split with no event_id to keep")
-    best_eid = None
-    best_key = None
-    for eid, count in event_id_counts.items():
-        first_time = min(p.time.datetime for p in cluster if p.event_id == eid)
-        key = (count, -first_time.timestamp())
-        if eid not in conflicting_event_ids:
-            key = (-1, key)  # never keep a non-conflicting event_id as dominant
-        if best_key is None or key > best_key:
-            best_key = key
-            best_eid = eid
-    dominant = [p for p in cluster if p.event_id == best_eid]
-    remainder = [p for p in cluster if p.event_id != best_eid]
+    counts = Counter(p.event_id for p in cluster if p.event_id in conflicting_event_ids)
+    if not counts:
+        raise ValueError(f"{tag} split with no conflicting event_id")
+
+    def rank(eid):
+        first = min(float(p.time) for p in cluster if p.event_id == eid)
+        return (counts[eid], -first)
+
+    best_eid = max(counts, key=rank)
+
+    # reference time of each conflicting event at each station/phase
+    ref: Dict[tuple, Dict[str, float]] = defaultdict(dict)
+    for p in cluster:
+        if p.event_id in conflicting_event_ids:
+            key = _station_phase(p)
+            t = float(p.time)
+            if p.event_id not in ref[key] or t < ref[key][p.event_id]:
+                ref[key][p.event_id] = t
+
+    def nearest(p) -> Optional[str]:
+        refs = ref.get(_station_phase(p))
+        if not refs:
+            return None
+        return min(refs, key=lambda eid: abs(float(p.time) - refs[eid]))
+
+    others = [p for p in cluster if p.event_id not in conflicting_event_ids]
+    to_dominant = set()
+    groups: Dict[Optional[str], List[Phase]] = defaultdict(list)
+    for p in others:
+        groups[p.event_id].append(p)
+    for eid, group in groups.items():
+        if eid is None or eid == "":
+            to_dominant.update(id(p) for p in group if nearest(p) == best_eid)
+            continue
+        votes = Counter(nearest(p) for p in group)
+        votes.pop(None, None)
+        if votes and votes.most_common(1)[0][0] == best_eid:
+            to_dominant.update(id(p) for p in group)
+
+    dominant = [p for p in cluster if p.event_id == best_eid or id(p) in to_dominant]
+    dominant_ids = {id(p) for p in dominant}
+    remainder = [p for p in cluster if id(p) not in dominant_ids]
     logger.info(
         f"{tag} split by event_id: dominant {best_eid.split('/')[-1]} "
-        f"({len(dominant)} picks), remainder {len(remainder)} pick(s) "
-        f"(event_ids: {sorted(set(p.event_id for p in remainder if p.event_id))})"
+        f"({counts[best_eid]} catalogue + {len(dominant) - counts[best_eid]} other picks), "
+        f"remainder {len(remainder)} pick(s) "
+        f"(event_ids: {sorted(e.split('/')[-1] for e in set(p.event_id for p in remainder if p.event_id))})"
     )
     return dominant, remainder
-
-
-def _conflicting_event_ids(
-    cluster: List[Phase], pick_count_threshold: int
-) -> Optional[Dict[str, set]]:
-    """Same-agency conflict map of one cluster, or None if it has none.
-
-    Only event_ids with more than ``pick_count_threshold`` picks count: a few
-    picks of an unrelated known event_id must not trigger a conflict (see the
-    comment at the agency mapping in
-    aggregate_pick_to_cluster_with_common_event_id).
-    """
-    event_id_counts = Counter(p.event_id for p in cluster if p.event_id)
-    event_id_agency = {}
-    for eid, count in event_id_counts.items():
-        if count > pick_count_threshold:
-            event_id_agency[eid] = {p.agency for p in cluster if p.event_id == eid}
-    agency_event_map = defaultdict(set)
-    for eid, agencies in event_id_agency.items():
-        for agency in agencies:
-            agency_event_map[agency].add(eid)
-    return {
-        agency: eids
-        for agency, eids in agency_event_map.items()
-        if len(eids) > 1
-    } or None
 
 
 def aggregate_pick_to_cluster_with_common_event_id(
@@ -2086,7 +2104,7 @@ def aggregate_pick_to_cluster_with_common_event_id(
     pick_count_threshold: int = 3,
     pick_match_tolerance: Optional[float] = None,
     split_clusters_local: bool = False,
-) -> Union[List[List[Phase]], Tuple[List[List[Phase]], List[int]]]:
+) -> List[List[Phase]]:
     """
     Aggregates picks into clusters based on common event IDs.
     This function iterates through a list of clusters and adds picks to clusters
@@ -2110,16 +2128,43 @@ def aggregate_pick_to_cluster_with_common_event_id(
             The threshold for the number of picks with the same event ID in a cluster. Defaults to 5.
         split_clusters_local (bool, optional):
             If True, a same-agency conflict inside one cluster splits that
-            cluster locally (dominant event_id kept, the rest becomes a new
-            cluster that goes through the same conflict check again) instead of
-            raising MultipleEventIDsWithSameAgencyError and rejecting the whole
+            cluster (see aggregate_and_split_by_event_id) instead of raising
+            MultipleEventIDsWithSameAgencyError, which rejects the whole
             tolerance attempt for the window. Defaults to False (raise).
 
     Returns:
         List[List[Phase]]: The updated list of clusters with aggregated picks.
-        When split_clusters_local is True, returns a tuple
-        (clusters, remainder_indices) where remainder_indices lists the indices
-        in clusters of the split remainders the caller should re-associate.
+    """
+    result, _origins, _secondary = aggregate_and_split_by_event_id(
+        clusters, picks, pick_count_threshold, pick_match_tolerance,
+        split_clusters_local=split_clusters_local,
+    )
+    return result
+
+
+def aggregate_and_split_by_event_id(
+    clusters: List[List[Phase]],
+    picks: List[Phase],
+    pick_count_threshold: int = 3,
+    pick_match_tolerance: Optional[float] = None,
+    split_clusters_local: bool = False,
+) -> Tuple[List[List[Phase]], List[int], List[int]]:
+    """aggregate_pick_to_cluster_with_common_event_id, with the bookkeeping a
+    local split needs.
+
+    With split_clusters_local, a cluster holding several event_ids of one
+    agency is split (_split_cluster_by_event_id): the dominant event keeps
+    the place and the prelocation of the input cluster; the remainder is
+    checked again, and split again while it still conflicts. Every piece then
+    goes through the usual aggregation, as the input cluster would have.
+
+    Returns ``(clusters, origins, secondary)``:
+      - origins[k]: index in the input ``clusters`` of the cluster output k
+        comes from, so the caller keeps its prelocations aligned;
+      - secondary: indices of the output pieces that are not the dominant
+        event of their input cluster (all pieces cut from a remainder); they
+        have no prelocation of their own and the caller re-associates them.
+    Without a split, origins is range(len(clusters)) and secondary is empty.
     """
     tol_label = (
         f"tolerance={pick_match_tolerance:.2f}"
@@ -2131,7 +2176,8 @@ def aggregate_pick_to_cluster_with_common_event_id(
         f"{len(clusters)} clusters"
     )
     # Owner cluster of each event_id (see docstring), from the clusters as PyOcto
-    # left them: aggregation below must not change who the owner is.
+    # left them: aggregation below must not change who the owner is. Indices
+    # are input indices; every piece of a split input cluster keeps its index.
     owner_of_event_id: Dict[str, int] = {}
     owner_rank: Dict[str, tuple] = {}
     for idx, cl in enumerate(clusters):
@@ -2142,18 +2188,19 @@ def aggregate_pick_to_cluster_with_common_event_id(
                 owner_rank[eid] = rank
 
     result: List[List[Phase]] = []
-    remainder_indices: List[int] = []
-    for cluster_idx, cluster in enumerate(clusters):
-        # Work on a pending queue so a local split can re-check its remainder
-        # with the same logic (one pass of a while loop below).
-        pending = [(cluster_idx, cluster, False)]
+    origins: List[int] = []
+    secondary: List[int] = []
+    for cluster_idx, input_cluster in enumerate(clusters):
+        # Pieces still to check for this input cluster: (picks, is_secondary).
+        # Without a split there is exactly one piece, the input cluster itself.
+        pending: List[Tuple[List[Phase], bool]] = [(input_cluster, False)]
         while pending:
-            cluster_idx, cluster, is_remainder = pending.pop(0)
-            tag = f"[{tol_label}, output_cluster#{cluster_idx}]"
+            cluster, is_secondary = pending.pop(0)
             # Note: cluster_idx here indexes `clusters` (PyOcto's output, aggregated
             # picks already merged in) — a different indexing than the input_cluster#i
             # used in dbclust2pyocto()'s "events found" log (PyOcto's input, before
             # splitting/merging). Do not assume the two indices refer to the same cluster.
+            tag = f"[{tol_label}, output_cluster#{cluster_idx}{'+' if is_secondary else ''}]"
             # Count the occurrences of event_id in the cluster
             event_id_counts = Counter([p.event_id for p in cluster if p.event_id])
             if event_id_counts:
@@ -2209,21 +2256,14 @@ def aggregate_pick_to_cluster_with_common_event_id(
                         f"will be rejected for the whole window."
                     )
                     raise MultipleEventIDsWithSameAgencyError(duplicate_agency_event_ids)
-                # Local resolution (prototype): split this cluster. The dominant
-                # event_id (strongest conflict member) keeps its picks; the rest
-                # (the other conflicting event_ids plus the non-conflicting ones)
-                # becomes a new cluster re-checked by the same logic below.
+                # Local split: each piece holds fewer conflicting event_ids than
+                # this one, so the loop ends. The dominant piece inherits the
+                # secondary flag (a dominant cut from a remainder is secondary).
                 conflicting = set().union(*duplicate_agency_event_ids.values())
-                dominant, remainder = _split_cluster_by_event_id(
-                    cluster, conflicting, tol_label, tag
-                )
-                result.append(dominant)
+                dominant, remainder = _split_cluster_by_event_id(cluster, conflicting, tag)
+                pending.insert(0, (dominant, is_secondary))
                 if remainder:
-                    # The remainder is pushed back on the queue: it is re-checked
-                    # by the same loop (it may split again). It only becomes a
-                    # final remainder (and is recorded in remainder_indices) if it
-                    # is emitted as-is below, i.e. it no longer conflicts.
-                    pending.append((len(result) - 1, remainder, True))
+                    pending.insert(1, (remainder, True))
                 continue
             elif event_id_agency:
                 logger.info(
@@ -2238,44 +2278,43 @@ def aggregate_pick_to_cluster_with_common_event_id(
                 for eid, count in event_id_counts.items()
                 if count > pick_count_threshold and owner_of_event_id.get(eid) == cluster_idx
             }
-            if not owned_event_ids:
-                result.append(cluster)
-                if is_remainder:
-                    remainder_indices.append(len(result) - 1)
-                continue
+            if owned_event_ids:
+                # Partition picks into those added to cluster and those remaining.
+                # Exclude picks already in the cluster up front so extend() below
+                # cannot introduce duplicates (picks_to_add is drawn from the full
+                # `picks` pool, which includes picks already assigned to clusters).
+                existing_ids = set(id(p) for p in cluster)
+                picks_to_add = [
+                    p
+                    for p in picks
+                    if p.event_id in owned_event_ids and id(p) not in existing_ids
+                ]
+                cluster.extend(picks_to_add)
+                added = set(id(p) for p in picks_to_add)
+                picks = [p for p in picks if id(p) not in added]
+                # Move, do not copy: drop the aggregated picks from every other
+                # live cluster — the input clusters, the pieces already emitted
+                # and the pieces still pending (a split piece is a new list,
+                # absent from `clusters`).
+                n_moved = 0
+                seen = {id(cluster)}
+                others = list(clusters) + result + [c for c, _ in pending]
+                for other in others:
+                    if id(other) in seen:
+                        continue
+                    seen.add(id(other))
+                    kept = [p for p in other if id(p) not in added]
+                    n_moved += len(other) - len(kept)
+                    other[:] = kept
+                if n_moved:
+                    logger.info(f"{tag} {n_moved} aggregated pick(s) moved from other cluster(s).")
 
-            # Partition picks into those added to cluster and those remaining.
-            # Exclude picks already in the cluster up front so extend() below
-            # cannot introduce duplicates (picks_to_add is drawn from the full
-            # `picks` pool, which includes picks already assigned to clusters).
-            existing_ids = set(id(p) for p in cluster)
-            picks_to_add = [
-                p
-                for p in picks
-                if p.event_id in owned_event_ids and id(p) not in existing_ids
-            ]
-            cluster.extend(picks_to_add)
-            added = set(id(p) for p in picks_to_add)
-            picks = [p for p in picks if id(p) not in added]
-            # Move, do not copy: drop the aggregated picks from any other
-            # cluster. Only the original (pre-split) clusters can hold them:
-            # the pending remainders are not in `clusters` yet.
-            n_moved = 0
-            for other_idx, other in enumerate(clusters):
-                if other_idx == cluster_idx:
-                    continue
-                kept = [p for p in other if id(p) not in added]
-                n_moved += len(other) - len(kept)
-                other[:] = kept
-            if n_moved:
-                logger.info(f"{tag} {n_moved} aggregated pick(s) moved from other cluster(s).")
             result.append(cluster)
-            if is_remainder:
-                remainder_indices.append(len(result) - 1)
+            origins.append(cluster_idx)
+            if is_secondary:
+                secondary.append(len(result) - 1)
 
-    if split_clusters_local:
-        return result, remainder_indices
-    return result
+    return result, origins, secondary
 
 
 def _filter_by_min_ps_ratio(

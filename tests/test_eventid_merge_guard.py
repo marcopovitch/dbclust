@@ -20,6 +20,8 @@ from dbclust.dbclust2pyocto import (
     MOVEOUT_UNDETERMINED,
     EventIdMergeGuard,
     MultipleEventIDsWithSameAgencyError,
+    _merge_split_pieces,
+    aggregate_and_split_by_event_id,
     aggregate_pick_to_cluster_with_common_event_id,
     cluster_merge,
     clusters_moveout_fraction,
@@ -275,47 +277,43 @@ def test_local_split_raises_by_default():
     raise AssertionError("no exception raised without split_clusters_local")
 
 
+def _no_pick_twice(clusters):
+    ids = [id(p) for c in clusters for p in c]
+    return len(ids) == len(set(ids))
+
+
+def _eids(cluster):
+    return {p.event_id for p in cluster if p.event_id}
+
+
 def test_local_split_keeps_dominant_and_rechecks_remainder():
     clusters, pool = _conflict_case()
-    out, remainder_idx = aggregate_pick_to_cluster_with_common_event_id(
+    out, origins, secondary = aggregate_and_split_by_event_id(
         clusters, pool, pick_count_threshold=3, split_clusters_local=True
     )
-    # GEOBS_B is stronger (6 > 4): it owns the dominant cluster; GEOBS_A goes
-    # to the remainder, which still carries PNET + noise and must not conflict.
-    dominant = [c for c in out if any(p.event_id == "GEOBS_B" for p in c)]
-    assert len(dominant) == 1
-    assert all(p.event_id == "GEOBS_B" for p in dominant[0])
-    remainder = [c for c in out if any(p.event_id == "GEOBS_A" for p in c)]
-    assert len(remainder) == 1
-    rem_ids = [p.event_id for p in remainder[0]]
-    assert "GEOBS_A" in rem_ids and "PNET" in rem_ids
-    # the remainder cluster is the one recorded for re-association
-    assert out[remainder_idx[0]] is remainder[0]
-    # no pick in two clusters
-    ids = [id(p) for c in out for p in c]
-    assert len(ids) == len(set(ids))
+    # GEOBS_B is stronger (6 > 4): it is the dominant piece, first, not
+    # secondary. GEOBS_A, PNET and the noise share no station with B (no time
+    # reference), so they stay in the secondary remainder.
+    assert [_eids(c) for c in out] == [{"GEOBS_B"}, {"GEOBS_A", "PNET"}]
+    assert origins == [0, 0]
+    assert secondary == [1]
+    assert _no_pick_twice(out)
 
 
 def test_local_split_chain_of_conflicts():
-    """Three GEOBS events in one cluster: each split must leave a remainder
-    that is itself checked (GEOBS_B + GEOBS_C still conflict after A leaves)."""
+    """Three GEOBS events in one cluster: B (6) dominant, then the remainder
+    A + C splits again (C 5 > A 4). Only B keeps the input prelocation: the
+    pieces cut from a remainder are secondary."""
     a = _event(4, 44.0, 1.0, T0, event_id="GEOBS_A", agency="GEOBS")
     b = _event(6, 44.1, 1.1, T0 + 1.5, event_id="GEOBS_B", agency="GEOBS", start=50)
     c = _event(5, 44.2, 1.2, T0 + 3.0, event_id="GEOBS_C", agency="GEOBS", start=100)
-    out, remainder_idx = aggregate_pick_to_cluster_with_common_event_id(
+    out, origins, secondary = aggregate_and_split_by_event_id(
         [a + b + c], a + b + c, pick_count_threshold=3, split_clusters_local=True
     )
-    assert sum(1 for cl in out if any(p.event_id == "GEOBS_B" for p in cl)) == 1
-    assert sum(1 for cl in out if any(p.event_id == "GEOBS_C" for p in cl)) == 1
-    assert sum(1 for cl in out if any(p.event_id == "GEOBS_A" for p in cl)) == 1
-    # Only the FINAL remainder (the cluster a split left that no longer
-    # conflicts, here GEOBS_A) is recorded for re-association. The intermediate
-    # remainder (GEOBS_C dominant) splits again and is emitted without the
-    # marker. Every recorded index points at a cluster.
-    assert remainder_idx == [2]
-    assert all(p.event_id == "GEOBS_A" for p in out[2])
-    ids = [id(p) for cl in out for p in cl]
-    assert len(ids) == len(set(ids))
+    assert [_eids(cl) for cl in out] == [{"GEOBS_B"}, {"GEOBS_C"}, {"GEOBS_A"}]
+    assert origins == [0, 0, 0]
+    assert secondary == [1, 2]
+    assert _no_pick_twice(out)
 
 
 def test_local_split_below_threshold_does_not_split():
@@ -324,11 +322,132 @@ def test_local_split_below_threshold_does_not_split():
     a = _event(5, 44.0, 1.0, T0, event_id="GEOBS_A", agency="GEOBS")
     b = _event(2, 44.1, 1.1, T0 + 1.5, event_id="GEOBS_A", agency="GEOBS", start=50)
     clusters = [a + b]
-    out, remainder_idx = aggregate_pick_to_cluster_with_common_event_id(
+    out, origins, secondary = aggregate_and_split_by_event_id(
         clusters, a + b, pick_count_threshold=3, split_clusters_local=True
     )
     assert len(out) == 1 and len(out[0]) == 7
-    assert remainder_idx == []
+    assert origins == [0] and secondary == []
+
+
+def test_local_split_keeps_the_clusters_after_it_aligned():
+    """Review 2026-12-08: a split adds a cluster; the cluster after it (an
+    unrelated event) must keep ITS prelocation and must not be dropped."""
+    a = _event(4, 44.0, 1.0, T0, event_id="GEOBS_A", agency="GEOBS")
+    b = _event(6, 44.1, 1.1, T0 + 1.5, event_id="GEOBS_B", agency="GEOBS", start=50)
+    other = _event(5, 45.0, 2.0, T0 + 60, event_id="OTHER", agency="RENASS", start=100)
+    out, origins, secondary = aggregate_and_split_by_event_id(
+        [a + b, other], a + b + other, pick_count_threshold=3, split_clusters_local=True
+    )
+    assert [_eids(c) for c in out] == [{"GEOBS_B"}, {"GEOBS_A"}, {"OTHER"}]
+    assert origins == [0, 0, 1] and secondary == [1]
+
+    calls = []
+
+    def reassociate(pieces):
+        calls.append(pieces)
+        return [list(pieces[0])], ["preloc_A"]
+
+    clusters, prelocs = _merge_split_pieces(
+        out, ["preloc0", "preloc1"], origins, secondary, reassociate
+    )
+    assert [_eids(c) for c in clusters] == [{"GEOBS_B"}, {"OTHER"}, {"GEOBS_A"}]
+    assert prelocs == ["preloc0", "preloc1", "preloc_A"]
+    assert calls == [[out[1]]]
+
+
+def test_merge_split_pieces_drops_a_piece_pyocto_rejects():
+    clusters, prelocs = _merge_split_pieces(
+        [["b"], ["a"]], ["p0"], [0, 0], [1], lambda pieces: ([], [])
+    )
+    assert clusters == [["b"]] and prelocs == ["p0"]
+
+
+def _multiplet(n_sta, t0, event_id, agency="GEOBS"):
+    """n_sta P picks of one event, on stations S0.. (shared by every
+    multiplet built with this helper: same place, origin t0)."""
+    return _event(n_sta, 44.0, 1.0, t0, event_id=event_id, agency=agency)
+
+
+def test_split_sends_automatic_picks_to_the_event_they_fit():
+    """Two GEOBS multiplets 1.2 s apart on the same 6 stations, plus one
+    automatic pick per station near each event: each automatic pick follows
+    the event whose catalogue pick at that station is nearest in time."""
+    b = _multiplet(6, T0, "GEOBS_B")
+    a = _multiplet(5, T0 + 1.2, "GEOBS_A")
+    auto_b = [FakePhase(p.station, "P", float(p.time) + 0.05, 0, 0) for p in b]
+    auto_a = [FakePhase(p.station, "P", float(p.time) - 0.04, 0, 0) for p in a]
+    lone = FakePhase("FAR", "P", T0 + 0.5, 0, 0)  # station with no catalogue pick
+    pool = b + a + auto_b + auto_a + [lone]
+    out, origins, secondary = aggregate_and_split_by_event_id(
+        [list(pool)], pool, pick_count_threshold=3, split_clusters_local=True
+    )
+    dominant, remainder = out
+    assert {id(p) for p in dominant} == {id(p) for p in b + auto_b}
+    assert {id(p) for p in remainder} == {id(p) for p in a + auto_a + [lone]}
+    assert secondary == [1]
+
+
+def test_split_moves_an_other_agency_event_as_a_whole():
+    """A RENASS event_id (another agency, no conflict) on the stations of the
+    dominant GEOBS event goes with it, all its picks together."""
+    b = _multiplet(6, T0, "GEOBS_B")
+    a = _multiplet(5, T0 + 1.2, "GEOBS_A")
+    renass_b = [FakePhase(p.station, "P", float(p.time) + 0.02, 0, 0, "RENASS_B", "RENASS")
+                for p in b[:4]]
+    pool = b + a + renass_b
+    out, _, _ = aggregate_and_split_by_event_id(
+        [list(pool)], pool, pick_count_threshold=3, split_clusters_local=True
+    )
+    assert _eids(out[0]) == {"GEOBS_B", "RENASS_B"}
+    assert _eids(out[1]) == {"GEOBS_A"}
+
+
+def test_split_dominant_still_aggregates_its_own_picks():
+    """Review 2026-12-08: the dominant piece goes through the usual
+    aggregation, so it pulls the picks of its event_id held by another
+    cluster (moved, not copied)."""
+    b = _multiplet(6, T0, "GEOBS_B")
+    a = _multiplet(5, T0 + 1.2, "GEOBS_A")
+    b_extra = _event(2, 44.0, 1.0, T0, event_id="GEOBS_B", agency="GEOBS", start=300)
+    unrelated = _event(5, 46.0, 3.0, T0 + 80, event_id="X", agency="RENASS", start=400)
+    pool = b + a + b_extra + unrelated
+    out, origins, _ = aggregate_and_split_by_event_id(
+        [b + a, b_extra + unrelated], pool, pick_count_threshold=3,
+        split_clusters_local=True,
+    )
+    dominant = out[0]
+    assert {id(p) for p in b_extra} <= {id(p) for p in dominant}
+    assert _eids(out[2]) == {"X"} and len(out[2]) == 5  # B picks moved out
+    assert origins == [0, 0, 1]
+    assert _no_pick_twice(out)
+
+
+def test_split_piece_gives_up_picks_aggregated_elsewhere():
+    """Review 2026-12-08: a split piece is a new list; when another cluster
+    owns an event_id that also has picks in that piece, those picks are moved
+    out of the piece (no pick in two clusters)."""
+    b = _multiplet(6, T0, "GEOBS_B")
+    a = _multiplet(5, T0 + 1.2, "GEOBS_A")
+    x_in_piece = _event(2, 46.0, 3.0, T0 + 80, event_id="X", agency="RENASS", start=500)
+    x_owner = _event(5, 46.0, 3.0, T0 + 80, event_id="X", agency="RENASS", start=400)
+    pool = b + a + x_in_piece + x_owner
+    out, _, _ = aggregate_and_split_by_event_id(
+        [b + a + x_in_piece, x_owner], pool, pick_count_threshold=3,
+        split_clusters_local=True,
+    )
+    owner = [c for c in out if any(p in x_owner for p in c)][0]
+    assert {id(p) for p in x_in_piece} <= {id(p) for p in owner}
+    assert _no_pick_twice(out)
+
+
+def test_aggregate_without_split_is_unchanged():
+    """split_clusters_local=False: same clusters, same order, no bookkeeping
+    surprise (origins identity, nothing secondary)."""
+    b = _event(6, 44.0, 1.0, T0, event_id="B", agency="GEOBS")
+    x = _event(5, 46.0, 3.0, T0 + 80, event_id="X", agency="RENASS", start=400)
+    out, origins, secondary = aggregate_and_split_by_event_id([b, x], b + x, 3)
+    assert out == [b, x] and origins == [0, 1] and secondary == []
+    assert aggregate_pick_to_cluster_with_common_event_id([b, x], b + x, 3) == [b, x]
 
 
 # --- config validation ------------------------------------------------------
