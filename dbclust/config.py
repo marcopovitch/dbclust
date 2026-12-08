@@ -1429,10 +1429,14 @@ class PyoctoConfig:
     # assumes success is monotonic toward low tolerances) or "descending"
     # (try each lower tolerance in turn, keep the first without conflict).
     tolerance_search: str = "binary"
-    # Prototype: resolve a same-agency event_id conflict inside one cluster by
-    # splitting it locally (dominant event_id kept, the rest re-checked), instead
-    # of rejecting the tolerance attempt for the whole window. Default False.
-    split_clusters_local: bool = False
+    # Resolve a same-agency event_id conflict inside one cluster by splitting
+    # it locally (one event per event_id of that agency, the other picks
+    # follow the event they fit), instead of rejecting the tolerance attempt
+    # for the whole window. Bench 2026-12-08: no conflict on 2014-07-09 and
+    # OF 2024-05-07 (catalogues identical); close_in_time 163 -> 167 events,
+    # CPU / 2.3; Rittershoffen 2013 swarm 846 -> 944 events, CPU / 3.9.
+    # False restores the window-wide rejection and tolerance search.
+    split_clusters_local: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.associate_threads, int) or self.associate_threads < 1:

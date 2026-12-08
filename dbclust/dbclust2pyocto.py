@@ -200,7 +200,7 @@ def adjust_associator_tolerance(
                 log_level=log_level,
                 associate_threads=getattr(cfg.pyocto, "associate_threads", 1),
                 reinject_orphan_picks=getattr(cfg.pyocto, "reinject_orphan_picks", False),
-                split_clusters_local=getattr(cfg.pyocto, "split_clusters_local", False),
+                split_clusters_local=getattr(cfg.pyocto, "split_clusters_local", True),
             )
             if result_myclust is None:
                 # No PyOcto event (and no delegation): not a conflict, and
@@ -806,7 +806,7 @@ def dbclust2pyocto(
     log_level=logging.INFO,
     associate_threads: int = 1,
     reinject_orphan_picks: bool = False,
-    split_clusters_local: bool = False,
+    split_clusters_local: bool = True,
 ) -> Optional[Clusterize]:
     """
     Processes clusters using the pyocto library to check, split, and filter them.
@@ -834,7 +834,7 @@ def dbclust2pyocto(
             rejecting the tolerance attempt for the whole window. The dominant
             event keeps the cluster's prelocation; the other pieces are
             re-associated with PyOcto (see _merge_split_pieces).
-            Defaults to False (raise MultipleEventIDsWithSameAgencyError).
+            Defaults to True; False raises MultipleEventIDsWithSameAgencyError.
 
     Returns:
         Clusterize: A new Clusterize object with processed clusters.
