@@ -31,7 +31,7 @@ dependencies = [
     "plotly",
     "plotext",
     "prettytable",
-    "pyocto>=0.1.9",
+    "pyocto>=0.2.2",
     "pyproj",
     "pyyaml",
     "ray[default]",
