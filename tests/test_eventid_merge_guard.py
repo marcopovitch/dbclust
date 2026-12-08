@@ -257,12 +257,13 @@ def test_owner_rule_independent_of_cluster_order():
 # --- local cluster split on same-agency conflict (split_clusters_local) -----
 
 def _conflict_case():
-    """One cluster holding two GEOBS events (4 and 6 picks, both above the
-    threshold of 3) plus one unrelated PHASENET event (5 picks) and 2 noise
-    picks with no event_id. The default path must raise; the local split must
-    keep the strongest GEOBS event and re-check the remainder."""
+    """One cluster holding two GEOBS multiplets on the same stations (4 and
+    6 picks, both above the threshold of 3) plus one unrelated PHASENET event
+    (5 picks) and 2 noise picks with no event_id. The default path must raise;
+    the local split must keep the strongest GEOBS event and re-check the
+    remainder."""
     geo_a = _event(4, 44.0, 1.0, T0, event_id="GEOBS_A", agency="GEOBS")
-    geo_b = _event(6, 44.1, 1.1, T0 + 1.5, event_id="GEOBS_B", agency="GEOBS", start=50)
+    geo_b = _event(6, 44.1, 1.1, T0 + 1.5, event_id="GEOBS_B", agency="GEOBS")
     other = _event(5, 44.2, 1.2, T0 + 3.0, event_id="PNET", agency="PHASENET", start=100)
     noise = _event(2, 44.3, 1.3, T0 + 4.5, start=200)
     return [geo_a + geo_b + other + noise], geo_a + geo_b + other + noise
@@ -292,9 +293,10 @@ def test_local_split_keeps_dominant_and_rechecks_remainder():
         clusters, pool, pick_count_threshold=3, split_clusters_local=True
     )
     # GEOBS_B is stronger (6 > 4): it is the dominant piece, first, not
-    # secondary. GEOBS_A, PNET and the noise share no station with B (no time
-    # reference), so they stay in the secondary remainder.
-    assert [_eids(c) for c in out] == [{"GEOBS_B"}, {"GEOBS_A", "PNET"}]
+    # secondary. PNET and the noise have no GEOBS pick at their stations (no
+    # time reference): they stay with the dominant, where PyOcto put them.
+    assert [_eids(c) for c in out] == [{"GEOBS_B", "PNET"}, {"GEOBS_A"}]
+    assert len(out[0]) == 6 + 5 + 2
     assert origins == [0, 0]
     assert secondary == [1]
     assert _no_pick_twice(out)
@@ -305,8 +307,8 @@ def test_local_split_chain_of_conflicts():
     A + C splits again (C 5 > A 4). Only B keeps the input prelocation: the
     pieces cut from a remainder are secondary."""
     a = _event(4, 44.0, 1.0, T0, event_id="GEOBS_A", agency="GEOBS")
-    b = _event(6, 44.1, 1.1, T0 + 1.5, event_id="GEOBS_B", agency="GEOBS", start=50)
-    c = _event(5, 44.2, 1.2, T0 + 3.0, event_id="GEOBS_C", agency="GEOBS", start=100)
+    b = _event(6, 44.1, 1.1, T0 + 1.5, event_id="GEOBS_B", agency="GEOBS")
+    c = _event(5, 44.2, 1.2, T0 + 3.0, event_id="GEOBS_C", agency="GEOBS")
     out, origins, secondary = aggregate_and_split_by_event_id(
         [a + b + c], a + b + c, pick_count_threshold=3, split_clusters_local=True
     )
@@ -333,7 +335,7 @@ def test_local_split_keeps_the_clusters_after_it_aligned():
     """Review 2026-12-08: a split adds a cluster; the cluster after it (an
     unrelated event) must keep ITS prelocation and must not be dropped."""
     a = _event(4, 44.0, 1.0, T0, event_id="GEOBS_A", agency="GEOBS")
-    b = _event(6, 44.1, 1.1, T0 + 1.5, event_id="GEOBS_B", agency="GEOBS", start=50)
+    b = _event(6, 44.1, 1.1, T0 + 1.5, event_id="GEOBS_B", agency="GEOBS")
     other = _event(5, 45.0, 2.0, T0 + 60, event_id="OTHER", agency="RENASS", start=100)
     out, origins, secondary = aggregate_and_split_by_event_id(
         [a + b, other], a + b + other, pick_count_threshold=3, split_clusters_local=True
@@ -371,7 +373,8 @@ def _multiplet(n_sta, t0, event_id, agency="GEOBS"):
 def test_split_sends_automatic_picks_to_the_event_they_fit():
     """Two GEOBS multiplets 1.2 s apart on the same 6 stations, plus one
     automatic pick per station near each event: each automatic pick follows
-    the event whose catalogue pick at that station is nearest in time."""
+    the event whose catalogue pick at that station is nearest in time. A pick
+    at a station with no catalogue pick stays with the dominant."""
     b = _multiplet(6, T0, "GEOBS_B")
     a = _multiplet(5, T0 + 1.2, "GEOBS_A")
     auto_b = [FakePhase(p.station, "P", float(p.time) + 0.05, 0, 0) for p in b]
@@ -382,8 +385,8 @@ def test_split_sends_automatic_picks_to_the_event_they_fit():
         [list(pool)], pool, pick_count_threshold=3, split_clusters_local=True
     )
     dominant, remainder = out
-    assert {id(p) for p in dominant} == {id(p) for p in b + auto_b}
-    assert {id(p) for p in remainder} == {id(p) for p in a + auto_a + [lone]}
+    assert {id(p) for p in dominant} == {id(p) for p in b + auto_b + [lone]}
+    assert {id(p) for p in remainder} == {id(p) for p in a + auto_a}
     assert secondary == [1]
 
 
@@ -400,6 +403,22 @@ def test_split_moves_an_other_agency_event_as_a_whole():
     )
     assert _eids(out[0]) == {"GEOBS_B", "RENASS_B"}
     assert _eids(out[1]) == {"GEOBS_A"}
+
+
+def test_split_pairs_the_other_agency_conflict_by_pick_times():
+    """close_in_time 2021-07-03 01:49: ICGC and IGN both list two events of
+    a doublet. The dominant ICGC event takes the IGN event_id whose picks
+    match its own; the other IGN event_id follows the second ICGC event."""
+    b = _multiplet(6, T0, "ICGC_B", "ICGC")
+    a = _multiplet(5, T0 + 2.0, "ICGC_A", "ICGC")
+    ign_b = [FakePhase(p.station, "P", float(p.time) + 0.3, 0, 0, "IGN_B", "IGN") for p in b[:4]]
+    ign_a = [FakePhase(p.station, "P", float(p.time) - 0.3, 0, 0, "IGN_A", "IGN") for p in a[:4]]
+    pool = b + a + ign_b + ign_a
+    out, _, secondary = aggregate_and_split_by_event_id(
+        [list(pool)], pool, pick_count_threshold=3, split_clusters_local=True
+    )
+    assert [_eids(c) for c in out] == [{"ICGC_B", "IGN_B"}, {"ICGC_A", "IGN_A"}]
+    assert secondary == [1]
 
 
 def test_split_dominant_still_aggregates_its_own_picks():

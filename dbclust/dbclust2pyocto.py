@@ -1226,38 +1226,29 @@ def dbclust2pyocto(
     def _reassociate_pieces(pieces: List[List[Phase]]) -> Tuple[List[List[Phase]], List[dict]]:
         """Run secondary split pieces through PyOcto again (see
         _merge_split_pieces): the same _prepare/_associate/_postprocess steps
-        as a first-pass cluster (P-S coherence and min_ps_ratio filters,
-        leftovers re-clustered once, their sub-clusters associated without
-        further re-clustering). Returns the events found and their prelocs."""
+        as a second-pass cluster (P-S coherence and min_ps_ratio filters, the
+        picks PyOcto leaves out are dropped, not re-clustered: on the
+        close_in_time bench they only made D/E events). Returns the events
+        found and their prelocs."""
         nonlocal pyocto_clusters, pyocto_preloc
         saved = (pyocto_clusters, pyocto_preloc)
         # _postprocess appends the events it finds to these two lists
         pyocto_clusters, pyocto_preloc = [], []
         try:
-            queue = list(pieces)
-            n_pieces = len(queue)
-            k = 0
-            while k < len(queue):
-                piece = queue[k]
-                # below n_first_pass_clusters: leftovers re-clustered once;
-                # at or above: a sub-cluster, never re-clustered again
-                i = 0 if k < n_pieces else n_first_pass_clusters
-                k += 1
-                job = _prepare(i, piece)
+            for k, piece in enumerate(pieces, 1):
+                # index >= n_first_pass_clusters: never re-clustered
+                job = _prepare(n_first_pass_clusters, piece)
                 if job is None:
                     continue
                 events, assignments = _associate(job)
                 n_before = len(pyocto_clusters)
-                subs = _postprocess(i, piece, job, events, assignments)
-                if k <= n_pieces:
-                    eids = sorted({p.event_id.split("/")[-1] for p in piece if p.event_id})
-                    found = len(pyocto_clusters) - n_before
-                    (logger.info if found else logger.warning)(
-                        f"[split piece {k}/{n_pieces}] re-associated: {found} event(s) "
-                        f"from {len(piece)} picks (event_ids {eids}), "
-                        f"{sum(len(s) for s in subs)} leftover pick(s) re-clustered"
-                    )
-                    queue.extend(subs)
+                _postprocess(n_first_pass_clusters, piece, job, events, assignments)
+                eids = sorted({p.event_id.split("/")[-1] for p in piece if p.event_id})
+                found = len(pyocto_clusters) - n_before
+                (logger.info if found else logger.warning)(
+                    f"[split piece {k}/{len(pieces)}] re-associated: {found} event(s) "
+                    f"from {len(piece)} picks (event_ids {eids})"
+                )
             return pyocto_clusters, pyocto_preloc
         finally:
             pyocto_clusters, pyocto_preloc = saved
@@ -2025,29 +2016,33 @@ def _station_phase(p: Phase) -> tuple:
 
 def _split_cluster_by_event_id(
     cluster: List[Phase],
-    conflicting_event_ids: set,
+    conflicts: Dict[str, set],
     tag: str,
 ) -> Tuple[List[Phase], List[Phase]]:
     """Split a conflicting cluster into (dominant, remainder).
 
-    The dominant event_id is the conflicting one with the most picks (tie:
-    earliest first pick). Its picks form the dominant part, the picks of the
-    other conflicting event_ids the remainder (which may still conflict: the
-    caller splits it again).
+    ``conflicts`` maps each agency to its event_ids in conflict. The dominant
+    event_id is the conflicting one with the most picks (tie: earliest first
+    pick). The event_ids of its agency are the references: that agency says
+    they are distinct events. The dominant keeps its own picks, the other
+    references go to the remainder (which may still conflict: the caller
+    splits it again).
 
-    The other picks (no event_id, or an event_id of another agency) follow the
-    conflicting event they fit best. The conflicts seen on the Rittershoffen
-    2013 swarm are multiplets: same place, 0.15-6.5 s apart, the shift between
-    two events constant over their shared stations. So a pick goes to the
-    conflicting event whose own pick at the same station and phase is closest
-    in time; a pick whose station has no such reference stays in the
-    remainder, which the caller re-associates with PyOcto (picks that do not
-    fit are left out there). The picks of one other-agency event_id move
-    together, by majority of their nearest events.
+    Every other pick (no event_id, or an event_id of another agency, in
+    conflict or not) follows the reference event it fits best. The conflicts
+    seen on the Rittershoffen 2013 swarm are multiplets: same place,
+    0.15-6.5 s apart, the shift between two events constant over their shared
+    stations. So a pick goes to the reference event whose own pick at the
+    same station and phase is closest in time; the picks of one other-agency
+    event_id move together, by majority of their nearest events. A pick (or
+    event_id) with no reference at its stations stays with the dominant,
+    where PyOcto put it: sent to the remainder, such picks (far stations
+    accepted at a large tolerance) made D/E events on the close_in_time bench.
 
     Returns ``(dominant, remainder)``; the remainder may be empty.
     """
-    counts = Counter(p.event_id for p in cluster if p.event_id in conflicting_event_ids)
+    conflicting = set().union(*conflicts.values())
+    counts = Counter(p.event_id for p in cluster if p.event_id in conflicting)
     if not counts:
         raise ValueError(f"{tag} split with no conflicting event_id")
 
@@ -2056,11 +2051,12 @@ def _split_cluster_by_event_id(
         return (counts[eid], -first)
 
     best_eid = max(counts, key=rank)
+    ref_ids = next(ids for ids in conflicts.values() if best_eid in ids)
 
-    # reference time of each conflicting event at each station/phase
+    # reference time of each reference event at each station/phase
     ref: Dict[tuple, Dict[str, float]] = defaultdict(dict)
     for p in cluster:
-        if p.event_id in conflicting_event_ids:
+        if p.event_id in ref_ids:
             key = _station_phase(p)
             t = float(p.time)
             if p.event_id not in ref[key] or t < ref[key][p.event_id]:
@@ -2072,18 +2068,18 @@ def _split_cluster_by_event_id(
             return None
         return min(refs, key=lambda eid: abs(float(p.time) - refs[eid]))
 
-    others = [p for p in cluster if p.event_id not in conflicting_event_ids]
     to_dominant = set()
     groups: Dict[Optional[str], List[Phase]] = defaultdict(list)
-    for p in others:
-        groups[p.event_id].append(p)
+    for p in cluster:
+        if p.event_id not in ref_ids:
+            groups[p.event_id].append(p)
     for eid, group in groups.items():
         if eid is None or eid == "":
-            to_dominant.update(id(p) for p in group if nearest(p) == best_eid)
+            to_dominant.update(id(p) for p in group if nearest(p) in (best_eid, None))
             continue
         votes = Counter(nearest(p) for p in group)
         votes.pop(None, None)
-        if votes and votes.most_common(1)[0][0] == best_eid:
+        if not votes or votes.most_common(1)[0][0] == best_eid:
             to_dominant.update(id(p) for p in group)
 
     dominant = [p for p in cluster if p.event_id == best_eid or id(p) in to_dominant]
@@ -2259,8 +2255,9 @@ def aggregate_and_split_by_event_id(
                 # Local split: each piece holds fewer conflicting event_ids than
                 # this one, so the loop ends. The dominant piece inherits the
                 # secondary flag (a dominant cut from a remainder is secondary).
-                conflicting = set().union(*duplicate_agency_event_ids.values())
-                dominant, remainder = _split_cluster_by_event_id(cluster, conflicting, tag)
+                dominant, remainder = _split_cluster_by_event_id(
+                    cluster, duplicate_agency_event_ids, tag
+                )
                 pending.insert(0, (dominant, is_secondary))
                 if remainder:
                     pending.insert(1, (remainder, True))
