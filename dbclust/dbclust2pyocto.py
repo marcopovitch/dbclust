@@ -628,6 +628,14 @@ def _orphan_picks(all_picks_list, clusters) -> List[Phase]:
     Fed to reserve consolidation (ReservePickConfig.include_orphan_picks):
     active picks PyOcto put in no event, which may still complete an event
     it found with too few picks.
+
+    Picks dropped by filter_incoherent_ps_pairs are deliberately kept here:
+    that filter only says the pair does not fit *that* PyOcto origin, while
+    the reserve re-checks each pick against an NLL location (0.5 s P / 1 s S,
+    S-P check, single candidate). Measured 2026-12-09: close_in_time 6 such
+    re-additions, 4 of them (GU.SATI, CH.EMBD P+S) moved from the wrong event
+    to the closer 23:48:43 one, none back into the dropping event; 2014-07-09
+    and Rittershoffen 2013: 0. Excluding them would lose those cases.
     """
 
     def _key(p):
