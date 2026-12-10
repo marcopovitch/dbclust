@@ -107,6 +107,71 @@ def _is_weighted(arrival) -> bool:
     )
 
 
+# NLLoc writes the observed time back to the .hyp with 0.1 ms resolution:
+# an arrival and its original pick are the same pointing within 1 ms.
+NLL_PICK_MATCH_TOLERANCE_S = 1e-3
+
+
+def read_nll_hyp(nll_output_path: str, picks: Optional[List[Pick]]) -> Catalog:
+    """Read a NonLinLoc .hyp file and attach each arrival to its original pick.
+
+    obspy's read_nlloc_hyp(picks=...) attaches an arrival to the *first*
+    original pick with the same station and phase, whatever its time. When
+    the .obs holds two picks of one phase on one station (e.g. origins of
+    two agencies merged with pick times beyond the merge tolerance), both
+    arrivals then point to the same pick, with the second arrival's weight
+    and residual, and the other pick drops out of the event. The repo's
+    obspy patch (patch/obspy) adds a time condition, but it lives in
+    site-packages and is lost on any reinstall.
+
+    The file is therefore read without picks (obspy then builds one pick per
+    arrival from the .hyp line and attaches nothing) and the attachment is
+    done here with the patched rule, so that the result is the same as the
+    patched obspy whatever obspy is installed:
+      - same station code (NLLoc has no network) and same phase_hint,
+      - |original time - .hyp time| < NLL_PICK_MATCH_TOLERANCE_S,
+      - first matching original pick in list order,
+      - no match: the pick built from the .hyp line is kept.
+    """
+    original_picks = picks or []
+    cat = read_events(nll_output_path, format="NLLOC_HYP")
+    n_unmatched = 0
+    for event in cat:
+        hyp_picks = {p.resource_id.id: p for p in event.picks}
+        new_picks = []
+        for origin in event.origins:
+            for arrival in origin.arrivals:
+                hyp_pick = hyp_picks[arrival.pick_id.id]
+                station = hyp_pick.waveform_id.station_code
+                phase = hyp_pick.phase_hint
+                match = next(
+                    (
+                        p
+                        for p in original_picks
+                        if p.waveform_id.station_code == station
+                        and p.phase_hint == phase
+                        and abs(p.time - hyp_pick.time) < NLL_PICK_MATCH_TOLERANCE_S
+                    ),
+                    None,
+                )
+                if match is None:
+                    if original_picks:
+                        n_unmatched += 1
+                    match = hyp_pick
+                new_picks.append(match)
+                arrival.pick_id = match.resource_id
+        event.picks = new_picks
+        # As read_nlloc_hyp does last, now over the attached picks too.
+        event.scope_resource_ids()
+    if n_unmatched:
+        logger.warning(
+            f"{nll_output_path}: {n_unmatched} arrival(s) without an original pick "
+            f"(same station/phase within {NLL_PICK_MATCH_TOLERANCE_S} s); "
+            f"keeping the pick built from the .hyp line"
+        )
+    return cat
+
+
 def _arrival_label(arrival, picks_by_id: dict) -> str:
     """'STA.phase' label of an arrival, for logs."""
     pk = picks_by_id.get(arrival.pick_id)
@@ -1356,7 +1421,7 @@ class NllLoc(object):
             return None
 
         try:
-            return read_events(nll_output_path, picks=picks)
+            return read_nll_hyp(nll_output_path, picks)
         except Exception as exc:
             logger.warning(f"Localization failed: unable to read NLL output ({exc})")
             return None
