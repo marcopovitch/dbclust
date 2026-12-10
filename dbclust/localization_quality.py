@@ -25,17 +25,29 @@ def geodesic_distance_km(lat1, lon1, lat2, lon2) -> Optional[float]:
     and turned every average over them into inf (audit 2026-12-10, finding 2).
     """
     coords = (lat1, lon1, lat2, lon2)
-    try:
-        lat1, lon1, lat2, lon2 = (float(c) for c in coords)
-        if not all(np.isfinite((lat1, lon1, lat2, lon2))):
-            raise ValueError("non-finite coordinate")
-        return geodesic((lat1, lon1), (lat2, lon2)).kilometers
-    except (TypeError, ValueError) as e:
+
+    def _invalid(reason) -> None:
         logger.warning(
             f"No distance between ({coords[0]}, {coords[1]}) and "
-            f"({coords[2]}, {coords[3]}): {e}"
+            f"({coords[2]}, {coords[3]}): {reason}"
         )
         return None
+
+    # Validate the coordinates...
+    try:
+        values = [float(c) for c in coords]
+    except (TypeError, ValueError) as e:
+        return _invalid(e)
+    if not all(np.isfinite(values)):
+        return _invalid("non-finite coordinate")
+
+    # ... then compute. geopy raises ValueError for a latitude out of
+    # [-90, 90]; any other geopy error is a real bug and propagates.
+    lat1, lon1, lat2, lon2 = values
+    try:
+        return geodesic((lat1, lon1), (lat2, lon2)).kilometers
+    except ValueError as e:
+        return _invalid(e)
 
 
 def classify_event(
