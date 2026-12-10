@@ -75,7 +75,7 @@ from dbclust.noise_score import NOISE_SCORE_TABLES_SQL
 from dbclust.gt5 import compute_gt5_score
 from dbclust.localization_error import get_erh_erz
 from dbclust.localization_quality import classify_Michele_mod2
-from dbclust.localization_quality import haversine_distance
+from dbclust.localization_quality import geodesic_distance_km
 
 # =============================================================================
 # CONSTANTS & CONFIGURATION
@@ -1579,7 +1579,7 @@ def insert_origin(conn: sqlite3.Connection, origin: Origin, event: Event) -> boo
     # distance in km between the horizontal coordinates of the maximum
     # likelihood and the expectation coordinates
     if expectation_latitude is not None and expectation_longitude is not None:
-        dloch = haversine_distance(
+        dloch = geodesic_distance_km(
             ml_latitude,
             ml_longitude,
             expectation_latitude,
@@ -4250,12 +4250,15 @@ def add_compute_localization_quality(conn: sqlite3.Connection) -> None:
         if None in row:
             continue
 
-        dloch = haversine_distance(
+        dloch = geodesic_distance_km(
             origin_latitude,
             origin_longitude,
             expectation_latitude,
             expectation_longitude,
         )
+        if dloch is None:
+            # Invalid coordinates (warned): no quality, as for a missing value
+            continue
 
         dz = abs(origin_depth - expectation_depth) / 1000.0
 

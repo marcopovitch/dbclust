@@ -16,22 +16,26 @@ from dbclust.localization_error import get_erh_erz
 logger = logging.getLogger("dbclust")
 
 
-def haversine_distance(lat1, lon1, lat2, lon2):
-    """
-    Calculates the distance in km between two points using the Haversine formula.
+def geodesic_distance_km(lat1, lon1, lat2, lon2) -> Optional[float]:
+    """Geodesic (WGS-84 ellipsoid) distance in km between two points.
 
-    Args:
-        lat1, lon1: Latitude and longitude of the first point.
-        lat2, lon2: Latitude and longitude of the second point.
-
-    Returns:
-        Distance in kilometers.
+    None, with a warning naming the coordinates, when a coordinate is missing,
+    not finite or out of range. This used to be haversine_distance, which
+    returned inf on any error: inf was then stored in the dloc quality columns
+    and turned every average over them into inf (audit 2026-12-10, finding 2).
     """
+    coords = (lat1, lon1, lat2, lon2)
     try:
+        lat1, lon1, lat2, lon2 = (float(c) for c in coords)
+        if not all(np.isfinite((lat1, lon1, lat2, lon2))):
+            raise ValueError("non-finite coordinate")
         return geodesic((lat1, lon1), (lat2, lon2)).kilometers
-    except Exception as e:
-        logger.error(f"Error calculating distance: {str(e)}")
-        return float("inf")
+    except (TypeError, ValueError) as e:
+        logger.warning(
+            f"No distance between ({coords[0]}, {coords[1]}) and "
+            f"({coords[2]}, {coords[3]}): {e}"
+        )
+        return None
 
 
 def classify_event(
@@ -185,7 +189,9 @@ def nll_ml_expectation_offset(origin) -> Optional[Tuple[float, float]]:
             origin.depth / 1000.0,
         )
 
-    dloch = haversine_distance(ml_lat, ml_lon, expect_lat, expect_lon)
+    dloch = geodesic_distance_km(ml_lat, ml_lon, expect_lat, expect_lon)
+    if dloch is None:
+        return None
     return dloch, ml_depth - expect_depth
 
 
