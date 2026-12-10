@@ -354,8 +354,12 @@ if __name__ == "__main__":
         and dmin is not None
     ):
         try:
+            # classify() takes the depth positive down, as the pipeline
+            # does (localization_quality.py); event_depth is negated for
+            # display (review 2026-12-08, M7).
             hypo71_quality, qs, qd = classify(
-                rms, erh, erz, used_station_count, azimuthal_gap, dmin, event_depth
+                rms, erh, erz, used_station_count, azimuthal_gap, dmin,
+                o.depth / 1000.0 if o.depth else 0,
             )
             hypo71_text = get_classification_text(hypo71_quality)
         except Exception as e:

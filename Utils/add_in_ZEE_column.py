@@ -45,6 +45,9 @@ if __name__ == "__main__":
     gdf_polygon = gpd.read_file(args.polygon)
 
     joined = gpd.sjoin(gdf_points, gdf_polygon, how="left", predicate="within")
+    # A point inside several overlapping polygons gets one row per polygon,
+    # which broke the column assignment below (review 2026-12-08, L5).
+    joined = joined[~joined.index.duplicated(keep="first")]
 
     # The "index_right" column contains the indices of the polygon in which each point is located
     # If the point is inside the polygon, the value of "index_right" is the index of the polygon; otherwise, NaN

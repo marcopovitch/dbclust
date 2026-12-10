@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 import argparse
 import glob
+import json
 import logging
 import os
 import sys
@@ -32,7 +33,7 @@ Usage:
     Run the script with the following command-line arguments:
         -i, --input: Input QuakeML file (required)
         -o, --output: Output CSV file (required)
-        -p, --probability: Set probability (default: 1)
+        -p, --probability: Set probability (default: the pick's own, else 1)
         -e, --evaluation: Override pick evaluation mode (automatic|manual)
         -m, --method: Override pick method_id (AIC|PHASENET|...)
         -a, --agency: Agency name
@@ -47,10 +48,23 @@ Example:
 """
 
 
+
+def _pick_probability(pick, default: float = 1.0) -> float:
+    """The pick's probability, stored by DBClust/PhaseNet as a JSON comment
+    {"probability": {"name": ..., "value": ...}}; default when absent
+    (review 2026-12-08, L7: it was always replaced by the CLI value)."""
+    for c in pick.comments:
+        try:
+            info = json.loads(c.text)
+            return float(info["probability"]["value"])
+        except (json.JSONDecodeError, TypeError, KeyError, ValueError):
+            continue
+    return default
+
 def export_picks_to_dbclust_format(
     event: Event,
     origin: Origin,
-    probability: float = 1,
+    probability: float = None,
     evaluation: str = None,
     method: str = None,
     agency: str = None,
@@ -85,7 +99,9 @@ def export_picks_to_dbclust_format(
                 "channel": ".".join(pick.waveform_id.get_seed_string().split(".")[2:4]),
                 "phase_type": arrival.phase,
                 "phase_time": pick.time,
-                "phase_score": probability,
+                "phase_score": (
+                    probability if probability is not None else _pick_probability(pick)
+                ),
                 "phase_evaluation": pick.evaluation_mode,
                 "phase_method": pick.method_id,
                 # "eventid": event.resource_id.id.split("/")[-1],
@@ -136,9 +152,9 @@ def main():
     parser.add_argument(
         "-p",
         "--probability",
-        default=1,
+        default=None,
         dest="probability",
-        help="set probability",
+        help="set probability (default: the pick's own probability comment, else 1)",
         type=float,
     )
     parser.add_argument(

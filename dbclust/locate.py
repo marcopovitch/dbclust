@@ -323,7 +323,11 @@ def build_locator(
         nll_times_path=nll_time_path,
         nll_template=args.nll_template,
         nll_default_template=args.nll_template,
-        nll_min_phase=args.min_phase or kwargs.get("nll_min_phase", 4),
+        nll_min_phase=(
+            args.min_phase
+            if args.min_phase is not None
+            else kwargs.get("nll_min_phase", 4)
+        ),
         loc_method=args.loc_method or kwargs.get("loc_method", "EDT_OT_WT_ML"),
         tmpdir=tmp_dir,
         double_pass=double_pass,

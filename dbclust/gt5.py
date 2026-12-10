@@ -298,6 +298,12 @@ def compute_gt5_score(conn: sqlite3.Connection) -> None:
         cursor.execute("ALTER TABLE origins ADD COLUMN num_stations_10km INTEGER")
     if "num_stations_150km" not in columns:
         cursor.execute("ALTER TABLE origins ADD COLUMN num_stations_150km INTEGER")
+    # Also written by the UPDATE below; absent from older databases
+    # (review 2026-12-08, M13).
+    if "azimuthal_gap" not in columns:
+        cursor.execute("ALTER TABLE origins ADD COLUMN azimuthal_gap FLOAT")
+    if "secondary_azimuthal_gap" not in columns:
+        cursor.execute("ALTER TABLE origins ADD COLUMN secondary_azimuthal_gap FLOAT")
 
     # Get all preferred origins
     cursor.execute("SELECT id, event_id FROM origins WHERE preferred = 1")

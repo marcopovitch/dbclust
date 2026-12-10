@@ -32,7 +32,7 @@ class Point(object):
 
 
 def compute_pseudo_dist(p1, p2, vmean):
-    distance, az, baz = gps2dist_azimuth(p1.lat, p2.lon, p2.lat, p2.lon)
+    distance, az, baz = gps2dist_azimuth(p1.lat, p1.lon, p2.lat, p2.lon)
     # distance in meters, convert it to km
     distance = distance / 1000.0
     dd = distance / vmean

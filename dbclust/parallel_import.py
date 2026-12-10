@@ -5,6 +5,7 @@ Imports QuakeML files in parallel into separate temporary databases,
 then merges them into a single final database.
 """
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -391,8 +392,12 @@ def import_file_to_temp_db(args_tuple):
     
     try:
         # Create unique temporary database for this file
+        # The stem alone made two homonymous inputs from different
+        # directories share one temp DB, written concurrently (review
+        # 2026-12-08, M12): add a hash of the resolved path.
         base_name = Path(input_file).stem
-        temp_db_path = os.path.join(temp_dir, f"{base_name}.db")
+        path_hash = hashlib.md5(str(Path(input_file).resolve()).encode()).hexdigest()[:8]
+        temp_db_path = os.path.join(temp_dir, f"{base_name}_{path_hash}.db")
         
         logger.info(f"Processing {input_file} -> {temp_db_path}")
         

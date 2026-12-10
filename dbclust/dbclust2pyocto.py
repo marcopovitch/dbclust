@@ -1069,8 +1069,8 @@ def dbclust2pyocto(
         )
         logger.info(
             f"Cluster#{i} search volume: {lat_span_km:.0f}km x {lon_span_km:.0f}km x "
-            f"{z_span_km:.0f}km, {len(stations)} stations, min_node_size="
-            f"{associator_cfg.min_node_size}km -> effective {effective_min_node_size:.1f}km "
+            f"{z_span_km:.0f}km, {len(stations)} stations, min_node_size_location="
+            f"{associator_cfg.min_node_size_location}km -> effective {effective_min_node_size:.1f}km "
             f"=> approx {approx_leaf_cells:.2e} leaf cells at effective resolution "
             f"(queue_memory_protection_dfs_size=500000 default)"
         )

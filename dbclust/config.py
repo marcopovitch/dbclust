@@ -1336,7 +1336,6 @@ class Associator:
     max_pick_overlap: float
     min_pick_fraction: float
     zlim: List[float]
-    min_node_size: float
     min_node_size_location: float
     pick_match_tolerance: float
     n_picks: int
@@ -1379,6 +1378,19 @@ class Associator:
     # Fix it when time_slicing is shorter than a cluster, to not oversubscribe
     # the cores (associate_threads, Parsl workers).
     n_threads: Optional[int] = None
+    # Not used: PyOcto's node size is derived per cluster from the search
+    # volume, floored by min_node_size_location and capped at 30 km
+    # (dbclust2pyocto.py). Still accepted so that existing configs load;
+    # a value only logs a warning (review 2026-12-08, M6).
+    min_node_size: Optional[float] = None
+
+    def __post_init__(self):
+        if self.min_node_size is not None:
+            logger.warning(
+                f"associator.min_node_size={self.min_node_size} is ignored: the "
+                f"node size is derived per cluster (floor min_node_size_location="
+                f"{self.min_node_size_location} km, cap 30 km). Remove the key."
+            )
 
 
 @dataclass
