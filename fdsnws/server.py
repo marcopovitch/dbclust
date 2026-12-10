@@ -9,7 +9,6 @@ import sqlite3
 import sys
 from contextlib import closing
 from datetime import datetime
-from datetime import timezone
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
@@ -29,6 +28,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from dbclust.constants import KM_PER_DEGREE
+from dbclust.datetime_utils import iso_to_sqlite  # noqa: F401 (re-exported)
 from dbclust.inject_spatialite import create_safe_connection, load_spatialite
 
 from fdsnws.export_csv import generate_csv_response
@@ -45,22 +45,6 @@ class NormalizeSlashesMiddleware(BaseHTTPMiddleware):
         if normalized_path != url_path:
             request.scope["path"] = normalized_path
         return await call_next(request)
-
-
-def iso_to_sqlite(dtstr):
-    # Handles ISO 8601 formats with or without 'Z'
-    dt = datetime.fromisoformat(dtstr.replace("Z", "+00:00"))
-    # Convert to UTC before formatting: a naive datetime.strftime() call
-    # keeps the wall-clock time as-is and silently drops the timezone
-    # offset, so "12:00:00+02:00" would otherwise become "12:00:00" in the
-    # stored/compared value instead of the correct "10:00:00" UTC.
-    if dt.tzinfo is not None:
-        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
-    # Same text as the stored values (sqlite3's datetime adapter, i.e.
-    # isoformat(" ")): the fraction is omitted when it is zero. A forced
-    # ".000000" made "... 10:00:00" (an event stored at a whole second)
-    # compare lower than starttime "... 10:00:00.000000" and excluded it.
-    return dt.isoformat(sep=" ")
 
 
 def sqlite_to_iso_utc(value):
@@ -418,7 +402,7 @@ def create_app(
         #conn = get_db_connection()
         conn = create_safe_connection(f"file:{db_path}?mode=ro", uri=True)
         try:
-            load_spatialite(conn)
+            spatialite_ok = load_spatialite(conn)
             where = ["1=1"]
             params = []
             # Time constraints
@@ -474,16 +458,37 @@ def create_app(
             # in degrees: east-west distances were overestimated by
             # 1/cos(latitude) (x1.41 at 45 N), an ellipse instead of a circle.
             # Ellipsoidal distance in metres, compared to degrees * m/degree.
-            if latitude is not None and longitude is not None and maxradius is not None:
-                m_per_degree = KM_PER_DEGREE * 1000.0
+            # A radius without its centre used to be ignored silently and
+            # the whole catalogue returned (review 2026-12-08, M8).
+            radius_given = minradius is not None or maxradius is not None
+            if radius_given and (latitude is None or longitude is None):
+                raise HTTPException(
+                    status_code=400,
+                    detail="minradius/maxradius require latitude and longitude",
+                )
+            if radius_given and not spatialite_ok:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Radius search unavailable: SpatiaLite could not be loaded",
+                )
+            m_per_degree = KM_PER_DEGREE * 1000.0
+            point_wkt = f"POINT({longitude} {latitude})"
+            if maxradius is not None:
                 where.append("ST_Distance(geometry, ST_GeomFromText(?, 4326), 1) <= ?")
-                point_wkt = f"POINT({longitude} {latitude})"
                 params.extend([point_wkt, maxradius * m_per_degree])
-                if minradius and minradius > 0:
-                    where.append("ST_Distance(geometry, ST_GeomFromText(?, 4326), 1) >= ?")
-                    params.extend([point_wkt, minradius * m_per_degree])
+            if minradius is not None and minradius > 0:
+                where.append("ST_Distance(geometry, ST_GeomFromText(?, 4326), 1) >= ?")
+                params.extend([point_wkt, minradius * m_per_degree])
 
-            sql = f"SELECT * FROM event_coordinates WHERE {' AND '.join(where)}"
+            # Every column but the geometry BLOB, which no output format uses
+            # (review 2026-12-08, H4: it weighed on every row in memory).
+            view_columns = [
+                row[1] for row in conn.execute("PRAGMA table_info(event_coordinates)")
+            ]
+            select_cols = ", ".join(
+                f'"{c}"' for c in view_columns if c != "geometry"
+            ) or "*"
+            sql = f"SELECT {select_cols} FROM event_coordinates WHERE {' AND '.join(where)}"
             if orderby == "time-asc":
                 sql += " ORDER BY time ASC"
             elif orderby == "magnitude":
@@ -537,7 +542,7 @@ def create_app(
             # keeps the stored value it already parses).
             to_iso = format.lower() != "html"
             for row in results:
-                del row["geometry"]
+                row.pop("geometry", None)
                 if to_iso and "time" in row:
                     row["time"] = sqlite_to_iso_utc(row["time"])
 
@@ -550,7 +555,9 @@ def create_app(
             elif format.lower() == "csv":
                 return generate_csv_response(results)
             elif format.lower() == "text":
-                return generate_text_response(results, catalog=app.state.db_name)
+                return generate_text_response(
+                    results, catalog=catalog or app.state.db_name
+                )
             elif format.lower() == "geojson":
                 return generate_geojson_response(results)
             elif format.lower() == "quakeml" or format.lower() == "xml":
