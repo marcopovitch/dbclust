@@ -137,6 +137,10 @@ def test_preloc_empty_merge_no_exception(tmp_path):
     origin, picks_list = make_preloc_origin(str(vel), str(picks), str(sta), {"agency_id": "XX"})
     assert origin.creation_info.agency_id == "XX"
     assert origin.arrivals[0].creation_info.agency_id == "XX"
+    d = origin.arrivals[0].distance
+    assert origin.quality.minimum_distance == d
+    assert origin.quality.maximum_distance == d
+    assert origin.quality.median_distance == d
     assert len(picks_list) == 1
 
 

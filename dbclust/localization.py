@@ -4767,9 +4767,11 @@ def make_preloc_origin(
         # - pick manual|automatic
 
     distances = [a.distance for a in preloc_origin.arrivals]
-    preloc_origin.minimum_distance = min(distances)
-    preloc_origin.maximum_distance = max(distances)
-    preloc_origin.median_distance = np.median(distances)
+    # OriginQuality holds these: set on Origin they were non-schema
+    # attributes (obspy warnings), never written to QuakeML.
+    preloc_origin.quality.minimum_distance = min(distances)
+    preloc_origin.quality.maximum_distance = max(distances)
+    preloc_origin.quality.median_distance = float(np.median(distances))
     azimuths = [a.azimuth for a in preloc_origin.arrivals]
     preloc_origin.quality.azimuthal_gap = compute_gap(azimuths)
 
