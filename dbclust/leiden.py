@@ -295,12 +295,35 @@ def _compute_stabilities(
     is in [0, 1].  Uses original (non-boosted) weights so that P-S
     same-station edges do not inflate the score.
     """
+    # One pass over the edges instead of two np.isin per community (review
+    # 2026-12-08, P2). Communities are disjoint. Each community's internal
+    # weights are summed as the same contiguous sequence (same order) as
+    # the former boolean mask, so the result is bit-identical.
+    n_nodes = 1 + max(
+        [int(rows.max()) if len(rows) else -1, int(cols.max()) if len(cols) else -1]
+        + [int(np.max(m)) for m in valid_communities if len(m)]
+    )
+    comm_of_node = np.full(max(n_nodes, 0), -1, dtype=np.int64)
+    for ci, members in enumerate(valid_communities):
+        comm_of_node[members] = ci
+    if len(rows):
+        comm_r = comm_of_node[rows]
+        internal = (comm_r >= 0) & (comm_r == comm_of_node[cols])
+        edge_comm = comm_r[internal]
+        edge_w = weights_no_boost[internal]
+        order = np.argsort(edge_comm, kind="stable")
+        edge_comm = edge_comm[order]
+        edge_w = edge_w[order]
+        bounds = np.searchsorted(edge_comm, np.arange(len(valid_communities) + 1))
+    else:
+        edge_w = np.zeros(0)
+        bounds = np.zeros(len(valid_communities) + 1, dtype=np.int64)
+
     stabilities = []
-    for members in valid_communities:
+    for ci, members in enumerate(valid_communities):
         n_m = len(members)
-        in_comm = np.isin(rows, members) & np.isin(cols, members)
         max_possible = n_m * (n_m - 1) // 2
-        w_internal = float(np.sum(weights_no_boost[in_comm]))
+        w_internal = float(np.sum(edge_w[bounds[ci]:bounds[ci + 1]]))
         # A one-pick community (min_cluster_size=1) has no pair: unknown
         # stability, never 1.0 (it would pass the P+S stability override).
         stabilities.append(

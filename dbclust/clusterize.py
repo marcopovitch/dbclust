@@ -1155,6 +1155,17 @@ class Clusterize(object):
         Returns updated (clusters, noise).
         """
         phase_to_idx = {id(p): i for i, p in enumerate(phases)}
+        # P picks of the clusters per station, in (cluster, position) order:
+        # the first candidate passing the guards is the one the former
+        # clusters x picks scan found (review 2026-12-08, P1). Absorbed S
+        # picks are appended to clusters but never become candidates.
+        p_by_station = {}
+        for cluster in clusters:
+            for p_pick in cluster:
+                if p_pick.is_p():
+                    p_by_station.setdefault(
+                        (p_pick.network, p_pick.station), []
+                    ).append((cluster, p_pick))
         recovered = 0
         remaining_noise = []
         for s_pick in noise:
@@ -1163,26 +1174,18 @@ class Clusterize(object):
                 continue
             i_s = phase_to_idx.get(id(s_pick))
             absorbed = False
-            for cluster in clusters:
-                for p_pick in cluster:
-                    if not (
-                        p_pick.is_p()
-                        and p_pick.network == s_pick.network
-                        and p_pick.station == s_pick.station
-                    ):
-                        continue
+            if i_s is not None:
+                for cluster, p_pick in p_by_station.get(
+                    (s_pick.network, s_pick.station), ()
+                ):
                     if s_pick.time <= p_pick.time:
                         continue
                     i_p = phase_to_idx.get(id(p_pick))
-                    if i_s is None or i_p is None:
-                        continue
-                    if pseudo_tt[i_p, i_s] > max_search_dist:
+                    if i_p is None or pseudo_tt[i_p, i_s] > max_search_dist:
                         continue
                     cluster.append(s_pick)
                     recovered += 1
                     absorbed = True
-                    break
-                if absorbed:
                     break
             if not absorbed:
                 remaining_noise.append(s_pick)
