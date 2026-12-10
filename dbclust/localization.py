@@ -4017,6 +4017,20 @@ class NllLoc(object):
         )
 
         if mad <= 0:
+            # Degenerate MAD (half the weights or more are equal): the MAD
+            # rule cannot flag anything, but the absolute threshold still
+            # applies, as it does when MAD > 0 (review 2026-12-08, M2).
+            # Only when the median is above it, so that the flagged
+            # arrivals are a minority: a majority of null weights is not
+            # a set of outliers.
+            abs_threshold = self.time_weight_outlier_absolute_threshold
+            if abs_threshold is not None and median_tw >= abs_threshold:
+                outlier_arrivals = [a for a in arrival_list if a.time_weight < abs_threshold]
+                if outlier_arrivals:
+                    logger.info(
+                        f"MAD filter (MAD=0, absolute_threshold={abs_threshold:.3f}): "
+                        f"{len(outlier_arrivals)} outlier(s) flagged"
+                    )
             return outlier_arrivals
 
         mad_threshold = median_tw - self.time_weight_outlier_mad_factor * mad
