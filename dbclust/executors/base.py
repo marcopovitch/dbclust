@@ -304,7 +304,7 @@ class ExecutorBase(ABC):
         # alive at any time; new ones are submitted as old ones complete.
         n_submit = len(indexed_partitions)
         n_workers = self.cfg.parallel.local.n_workers or 1
-        oversubscription = getattr(self.cfg.parallel, "oversubscription_factor", 1) or 1
+        oversubscription = self.cfg.parallel.local.oversubscription_factor or 1
         max_inflight = n_workers * oversubscription
         logger.info(
             f"Submitting {n_submit} tasks (sliding window, max_inflight={max_inflight})..."

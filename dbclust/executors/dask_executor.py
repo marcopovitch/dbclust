@@ -123,7 +123,7 @@ class DaskExecutor(ExecutorBase):
             logger.warning(f"Could not raise fd limit: {e}")
 
         configured_workers = self.cfg.parallel.local.n_workers or os.cpu_count() or 1
-        oversubscription = getattr(self.cfg.parallel, "oversubscription_factor", 1) or 1
+        oversubscription = self.cfg.parallel.local.oversubscription_factor or 1
 
         # Tasks are I/O-bound (NLLoc subprocess).  Use one process per logical
         # "slot" so they truly run in parallel without GIL interference.
