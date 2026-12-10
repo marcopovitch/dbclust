@@ -3377,40 +3377,8 @@ class NllLoc(object):
         # lost events on 2014-07-09, measured 2026-12-04.)
 
         # Deduplicate arrivals that point to the same station with the same phase
-        # before relabeling. This prevents conflicts when two arrivals (e.g., from
-        # different channels HHZ/BHZ) both want to be relabeled to the same phase.
-        # Sort by time_weight descending so the highest-weight arrival is kept.
-        seen_arrival_keys = {}
-        deduplicated_arrivals = []
-        picks_to_remove_from_dedup = []
-        for a in sorted(orig.arrivals, key=lambda x: x.time_weight or 0, reverse=True):
-            p = get_pick_from_arrival(event, a)
-            if p is None:
-                continue
-            # Key: (network, station, phase) - keep highest-weight arrival for each
-            arrival_key = (
-                p.waveform_id.network_code,
-                p.waveform_id.station_code,
-                str(a.phase),
-            )
-            if arrival_key in seen_arrival_keys:
-                logger.debug(
-                    f"Pre-relabel dedup: removing duplicate arrival for {arrival_key}"
-                )
-                picks_to_remove_from_dedup.append(p)
-                continue
-            seen_arrival_keys[arrival_key] = a
-            deduplicated_arrivals.append(a)
-
-        if len(deduplicated_arrivals) != len(orig.arrivals):
-            logger.info(
-                f"cleanup_picks_and_relabel_picks: deduplicated {len(orig.arrivals) - len(deduplicated_arrivals)} "
-                f"arrivals with same station/phase before relabeling"
-            )
-            orig.arrivals = deduplicated_arrivals
-            for p in picks_to_remove_from_dedup:
-                if p in event.picks:
-                    event.picks.remove(p)
+        # before relabeling (see dedup_same_station_phase_arrivals).
+        dedup_same_station_phase_arrivals(event, orig)
 
         # Remove generic phase (S or P) when more specific phases of the same family
         # are present on the same station.
@@ -4160,6 +4128,72 @@ class NllLoc(object):
             )
 
         return outlier_arrivals
+
+
+def _dedup_sort_key(arrival: Arrival):
+    """Best first: highest time_weight, then smallest |time_residual|.
+
+    Ties on weight (typically two null pass-1 weights: NLLoc used neither)
+    used to keep the first arrival in .obs order, i.e. whatever order the
+    picks were imported or merged in. The residual still tells which pointing
+    fits the location (review 2026-12-10). A missing residual sorts last;
+    full ties keep the .obs order (stable sort)."""
+    w = arrival.time_weight or 0
+    r = arrival.time_residual
+    return (-w, abs(r) if r is not None else float("inf"))
+
+
+def dedup_same_station_phase_arrivals(event: Event, orig: Origin) -> int:
+    """Keep one arrival per (network, station, phase) in ``orig``.
+
+    Several arrivals of one phase on one station (e.g. HHZ/BHZ channels, or
+    origins of two agencies merged with pick times beyond the merge
+    tolerance) would conflict at relabeling. The best arrival is kept (see
+    _dedup_sort_key); the others are removed with their pick. Returns the
+    number of arrivals removed.
+    """
+    seen_arrival_keys = {}
+    deduplicated_arrivals = []
+    picks_to_remove_from_dedup = []
+    n_tie_by_residual = 0
+    for a in sorted(orig.arrivals, key=_dedup_sort_key):
+        p = get_pick_from_arrival(event, a)
+        if p is None:
+            continue
+        # Key: (network, station, phase) - keep the best arrival for each
+        arrival_key = (
+            p.waveform_id.network_code,
+            p.waveform_id.station_code,
+            str(a.phase),
+        )
+        if arrival_key in seen_arrival_keys:
+            kept = seen_arrival_keys[arrival_key]
+            if (kept.time_weight or 0) == (a.time_weight or 0) and _dedup_sort_key(
+                kept
+            ) != _dedup_sort_key(a):
+                n_tie_by_residual += 1
+            logger.debug(
+                f"Pre-relabel dedup: removing duplicate arrival for {arrival_key} "
+                f"(w={a.time_weight}, r={a.time_residual}; kept w={kept.time_weight}, "
+                f"r={kept.time_residual})"
+            )
+            picks_to_remove_from_dedup.append(p)
+            continue
+        seen_arrival_keys[arrival_key] = a
+        deduplicated_arrivals.append(a)
+
+    n_removed = len(orig.arrivals) - len(deduplicated_arrivals)
+    if n_removed:
+        logger.info(
+            f"cleanup_picks_and_relabel_picks: deduplicated {n_removed} "
+            f"arrivals with same station/phase before relabeling "
+            f"({n_tie_by_residual} weight tie(s) decided by residual)"
+        )
+        orig.arrivals = deduplicated_arrivals
+        for p in picks_to_remove_from_dedup:
+            if p in event.picks:
+                event.picks.remove(p)
+    return n_removed
 
 
 def get_pick_from_arrival(event: Event, arrival: Arrival) -> Pick:
