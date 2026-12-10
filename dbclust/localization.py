@@ -3527,6 +3527,7 @@ class NllLoc(object):
             # catches clock-drift issues: NLLoc down-weights all phases from the affected station
             if (
                 self.min_time_weight is not None
+                and arrival.time_weight is not None
                 and arrival.time_weight < self.min_time_weight
             ):
                 logger.info(
@@ -3542,6 +3543,7 @@ class NllLoc(object):
             # remove pick with distance > dist_km_cutoff
             if (
                 self.dist_km_cutoff is not None
+                and arrival.distance is not None
                 and arrival.distance > self.dist_km_cutoff / KM_PER_DEGREE
             ):
                 logger.info(
@@ -4649,10 +4651,12 @@ def make_preloc_origin(
     preloc_origin.evaluation_status = "preliminary"
     preloc_origin.method_id = ResourceIdentifier("PyOcto")
     preloc_origin.earth_model_id = ResourceIdentifier("haslach")
+    # Origin has no agency_id attribute in the obspy schema: it lives in
+    # creation_info (review 2026-12-08, L9).
     if quakeml_settings and "agency_id" in quakeml_settings:
-        preloc_origin.agency_id = quakeml_settings["agency_id"]
+        agency_id = quakeml_settings["agency_id"]
     else:
-        preloc_origin.agency_id = "MyAgencyId"
+        agency_id = "MyAgencyId"
 
     preloc_origin.time = preloc_time
     preloc_origin.latitude = preloc_lat
@@ -4668,7 +4672,7 @@ def make_preloc_origin(
 
     preloc_origin.creation_info = CreationInfo(
         creation_time=UTCDateTime.now(),
-        agency_id=preloc_origin.agency_id,
+        agency_id=agency_id,
         author=author,
         version="0",
     )
@@ -4679,6 +4683,16 @@ def make_preloc_origin(
     coord_df.drop_duplicates(inplace=True)
     coord_df.rename(columns={"id": "station"}, inplace=True)
     df = pd.merge(picks_df, coord_df, on="station", how="inner")
+    # No sidecar pick matched a station: the NaN RMS (refused by obspy) and
+    # min() of no distance raised, and the exception discarded the whole
+    # event (review 2026-12-08, M5). Without a preloc origin, the event is
+    # located as when PyOcto wrote none.
+    if df.empty:
+        logger.warning(
+            f"Preloc: no PyOcto pick of {picks_file} matched a station of "
+            f"{sta_file}; no preloc origin"
+        )
+        return None, None
 
     preloc_origin.quality = OriginQuality()
 
@@ -4701,7 +4715,7 @@ def make_preloc_origin(
     picks_list = []
     for r, row in df.iterrows():
         pick = Pick()
-        pick.creation_info = CreationInfo(agency_id=preloc_origin.agency_id)
+        pick.creation_info = CreationInfo(agency_id=agency_id)
         # pick.evaluation_mode = "automatic"
         # pick.method_id = p.method
         parts = row["station"].split(".")
@@ -4732,7 +4746,7 @@ def make_preloc_origin(
         # approx : convert to degres as distance is in meter
         arrival.distance = kilometer2degrees(arrival.distance / 1000.0)
         arrival.pick_id = pick.resource_id
-        arrival.creation_info = CreationInfo(agencyID=preloc_origin.agency_id)
+        arrival.creation_info = CreationInfo(agency_id=agency_id)
         preloc_origin.arrivals.append(arrival)
 
         # Fixme, add:
