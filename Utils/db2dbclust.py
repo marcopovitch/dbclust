@@ -37,6 +37,7 @@ from typing import Any, Dict, List
 import pandas as pd
 from tqdm import tqdm
 
+from dbclust.datetime_utils import iso_to_sqlite
 from dbclust.inject_spatialite import create_safe_connection, load_spatialite
 
 from dbclust.ldg import filter_LDG_P_S
@@ -110,10 +111,10 @@ def export_picks_from_database(
     # Add time filters based on origin time
     if from_time:
         query += " AND o.time >= ?"
-        params.append(from_time)
+        params.append(iso_to_sqlite(from_time))
     if to_time:
         query += " AND o.time < ?"
-        params.append(to_time)
+        params.append(iso_to_sqlite(to_time))
 
     # Filter disabled picks unless explicitly requested
     if not keep_disabled_picks:

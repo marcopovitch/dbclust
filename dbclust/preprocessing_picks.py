@@ -73,6 +73,14 @@ def deduplicate_picks_by_time(
     # station changes or when the gap to the previous pick exceeds eps.
     # Chaining consecutive gaps <= eps gives exactly DBSCAN's connected
     # components. One pick is kept per group (see _select_one_pick_per_time_group).
+    # A NaT phase_time would become 0 ns in the int64 cast below, join the
+    # time group of a nearby valid pick and possibly win it (arbitrary
+    # phase_score), dropping the real pick (review 2026-12-08, H1).
+    bad_time = df["phase_time"].isna()
+    if bad_time.any():
+        logger.warning(f"Dropping {int(bad_time.sum())} pick(s) with unparseable phase_time")
+        df = df[~bad_time]
+
     parts = []
     for phase, eps in (("P", P_delta_time), ("S", S_delta_time)):
         phase_df = df[df["phase_type"].str.contains(phase)]
