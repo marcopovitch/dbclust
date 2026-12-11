@@ -24,7 +24,8 @@ This script processes seismic event data from a QuakeML file and exports the pic
 
 Functions:
     filter_LDG_P_S():
-        Filters out P and S phase picks for LDG agency if Pn, Pg, Sn, or Sg phases are present for the same station.
+        Keeps Pn, Pg, Sn and Sg for LDG agency, plus a generic P (S) only when
+        no Pn/Pg (Sn/Sg) is present for the same event and station.
 
     export_picks_to_phasenet_format():
         Exports picks from an event to a list of dictionaries in DBClust format.
