@@ -1526,9 +1526,26 @@ class PyoctoConfig:
             }
         )
 
-        # create travel time grid. Several worker processes may build their
-        # config (hence this grid) while others are already reading it: write
-        # to a per-process temp file and rename it into place atomically.
+        # The grid is deterministic from the model, and every worker process
+        # rebuilds the config. Skip regenerating it when a complete file from
+        # an earlier build already exists: otherwise all workers rewrite this
+        # shared file at startup and race the PyOcto reader on the cluster FS
+        # ("Cannot open velocity model file" / "nx and nz must be positive").
+        # The launcher builds the config before the workers start, so the file
+        # is normally already present and correct here. Its size is fixed by
+        # VelocityModel1D.create_model: a 16-byte "iid" header (nx, nz, delta)
+        # followed by two float64 nx*nz grids.
+        nx = int(vmodel.max_horizontal_dist_km / vmodel.grid_spacing_km) + 1
+        nz = int(vmodel.max_vertical_dist_km / vmodel.grid_spacing_km) + 1
+        try:
+            if os.path.getsize(filename) == 16 + 2 * nx * nz * 8:
+                return profil_model
+        except OSError:
+            pass  # missing: fall through and build it
+
+        # Cold or mismatching file: write to a per-process temp file and rename
+        # it into place atomically, so a concurrent reader sees either the old
+        # complete file or the new complete one, never a partial write.
         tmp_filename = f"{filename}.{os.getpid()}.tmp"
         VelocityModel1D.create_model(
             profil_model,
