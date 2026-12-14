@@ -1421,10 +1421,18 @@ class NllLoc(object):
             return None
 
         try:
-            return read_nll_hyp(nll_output_path, picks)
+            cat = read_nll_hyp(nll_output_path, picks)
         except Exception as exc:
             logger.warning(f"Localization failed: unable to read NLL output ({exc})")
             return None
+        if not cat.events:
+            # Empty or truncated .hyp (no NLLOC line): obspy returns an empty
+            # catalog. Same outcome as a missing file, instead of an IndexError
+            # on cat.events[0] reported as an unexpected error.
+            logger.warning(f"Localization failed: no event in NLL output {nll_output_path}")
+            logger.warning(f"NLL stdout:\n{stdout_text}")
+            return None
+        return cat
 
     @staticmethod
     def _origin_pass0_failed(origin: Origin) -> bool:
