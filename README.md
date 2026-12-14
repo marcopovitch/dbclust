@@ -41,13 +41,14 @@ The script will:
 
 **Manual Installation** (if the script doesn't work):
 ```bash
-# Clone NonLinLoc
+# Clone NonLinLoc (DBCLUST = path of this repository)
+DBCLUST=$PWD
 git clone --depth=1 https://github.com/ut-beg-texnet/NonLinLoc $HOME/github/nll
 cd $HOME/github/nll/src
 
-# Apply patch (if available)
-cp patch/nll/NLLocLib.patch .
-patch -p0 < NLLocLib.patch
+# Apply the patch (required: without it, station elevation is not corrected
+# with per-station grids)
+patch -p0 < "$DBCLUST/patch/nll/NLLocLib.patch"
 
 # Build
 cmake .
