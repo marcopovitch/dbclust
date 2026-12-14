@@ -12,13 +12,13 @@ filesystem checks pass, then loads each sample and asserts success.
 """
 import os
 import re
-import shutil
 import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from dbclust.config import DBClustConfig
+from dbclust.nll_binary import NLL_PATCH_VERSION
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SAMPLES_DIR = os.path.join(REPO_ROOT, "samples")
@@ -53,14 +53,30 @@ def build_fake_tree(root: str) -> None:
         open(os.path.join(root, name), "w").close()
 
 
+def write_fake_nll(root: str, patch_version=NLL_PATCH_VERSION):
+    """Fake NLLoc/scat2latlon whose ``-v`` prints the dbclust patch line
+    (patch_version None: no line, as stock NLLoc). Returns their paths."""
+    bin_dir = os.path.join(root, "fake_nll_bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    marker = "" if patch_version is None else f'echo "dbclust-patch: {patch_version} (fake)"\n'
+    paths = []
+    for name in ("NLLoc", "scat2latlon"):
+        path = os.path.join(bin_dir, name)
+        with open(path, "w") as f:
+            f.write(f'#!/bin/sh\necho "{name} (NonLinLoc vfake)"\n{marker}')
+        os.chmod(path, 0o755)
+        paths.append(path)
+    return tuple(paths)
+
+
 def rewrite_sample(sample_path: str, root: str, dest_path: str) -> None:
     with open(sample_path) as f:
         text = f.read()
 
-    true_bin = shutil.which("true") or "/usr/bin/true"
+    nlloc, scat2latlon = write_fake_nll(root)
     text = text.replace("/datadir", root)
-    text = text.replace("/opt/nll/bin/NLLoc", true_bin)
-    text = text.replace("/opt/nll/bin/scat2latlon", true_bin)
+    text = text.replace("/opt/nll/bin/NLLoc", nlloc)
+    text = text.replace("/opt/nll/bin/scat2latlon", scat2latlon)
     text = re.sub(r"/nll/times", root, text)
     text = re.sub(r"/nll/nll_template", root, text)
 

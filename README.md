@@ -61,6 +61,12 @@ ln -s $HOME/github/nll/src/bin $HOME/github/nll/bin
 - **`pi_end_of_input`** — sets the end-of-input flag when the last observation block is reached, so NLLoc does not loop back on the final event at end of file.
 - **`elevcorr-v1` (station elevation)** — the time grids are computed for a receiver at `z = 0`, so the station altitude lives in the per-station `.hdr` (line 2) and is corrected afterwards by NLLoc. This hunk enables the `LOCELEVCORR` correction for **per-station** grids too (the stock guard only applied it to `DEFAULT` grids) and syncs `station.depth = station.z`, which is otherwise not done for per-station arrivals.
 
+- **`dbclust-patch` marker** — `NLLoc -v` prints a second line, `dbclust-patch: N (...)`.
+
+**Which NLLoc dbclust uses** — an unpatched NLLoc runs without any error but gives other locations, so dbclust runs `NLLoc -v` when it loads the config and refuses a binary without the `dbclust-patch` line, or built from an older patch (`N` lower than `NLL_PATCH_VERSION` in `dbclust/nll_binary.py`; bump both with every change of the patch, then rebuild everywhere). Set `nll.require_patch: false` to accept stock NLLoc on purpose (warning only); `nll-locate` has `--allow-unpatched-nll`. The binary and patch in use are logged: `NLLoc: <path> [NLLoc (NonLinLoc v7.1.07 ...), dbclust-patch 2]`.
+
+`nll.nlloc_bin` and `nll.scat2latlon_bin` are optional; leave them out to keep configs portable across machines. Without `nlloc_bin`, dbclust takes the first `NLLoc` found in `$DBCLUST_NLL_BIN_DIR`, the `PATH` (the Docker image puts `/opt/nll/bin` there), then `~/github/nll/bin` (`nll_install.sh`). Without `scat2latlon_bin`, scat2latlon is taken next to NLLoc, so both come from one build.
+
 After installation, ensure the NonLinLoc binaries are in your PATH:
 ```bash
 export PATH=$HOME/github/nll/bin:$PATH

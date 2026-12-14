@@ -23,3 +23,15 @@
              arrival[nobs].elev_corr = CalcSimpleElevCorr(arrival, nobs, ElevCorrVelP, ElevCorrVelS);
          }
  
+--- NLLoc1.c.orig
++++ NLLoc1.c
+@@ -203,6 +203,9 @@
+     if (fn_control_main != NULL && (strncmp(fn_control_main, "-v", 2) == 0 || strncmp(fn_control_main, "--version", 9) == 0)) {
+         message_flag = 99;
+         DispProgInfo();
++        // PATCH dbclust: marker read by dbclust (nll_binary.py) to refuse an
++        // unpatched or outdated build. Bump with every change of this patch.
++        printf("dbclust-patch: 2 (end-of-input, elevcorr-v1)\n");
+         return_value = EXIT_NORMAL;
+         goto cleanup_return;
+     }

@@ -22,11 +22,13 @@ if [ ! -d "$NLL_PATH" ]; then
 else
     echo "NonLinLoc directory already exists, updating..."
     cd "$NLL_PATH"
-    # A previous run left the patch applied: revert it so that git pull does
-    # not stop on a modified NLLocLib.c and the patch can be applied again.
-    if patch -p0 -R --dry-run -f -s -d src < "$PATCH_PATH" >/dev/null 2>&1; then
-        echo "Reverting the NLLocLib patch of a previous run..."
-        patch -p0 -R -f -s -d src < "$PATCH_PATH"
+    # A previous run left a patch applied, possibly an older version of it
+    # that "patch -R" with the current file cannot revert. This directory is
+    # managed by this script: restore the upstream sources so that git pull
+    # does not stop on modified files and the patch applies cleanly.
+    if ! git diff --quiet; then
+        echo "Restoring upstream sources (previous patch)..."
+        git checkout -- .
     fi
     git pull --depth=1
 fi

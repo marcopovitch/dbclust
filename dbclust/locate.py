@@ -25,6 +25,7 @@ except ImportError:  # pragma: no cover - optional dependency at runtime only
 
 from dbclust.core import nllloc_kwargs_from_config
 from dbclust.localization import LocalizationError, NllLoc
+from dbclust.nll_binary import check_nll_patch, find_nlloc
 
 LOGGER = logging.getLogger("dbclust.locate")
 REQUIRED_COLUMNS = {
@@ -58,7 +59,13 @@ def parse_arguments() -> argparse.Namespace:
         "--nll-bin",
         dest="nll_bin",
         default=None,
-        help="Path to the NonLinLoc binary",
+        help="Path to NLLoc (default: config, NLL_BIN, DBCLUST_NLL_BIN_DIR, PATH, "
+        "~/github/nll/bin)",
+    )
+    parser.add_argument(
+        "--allow-unpatched-nll",
+        action="store_true",
+        help="Accept an NLLoc without the dbclust patch (NLLoc -v), with a warning",
     )
     parser.add_argument(
         "--scat2latlon-bin",
@@ -296,14 +303,19 @@ def build_locator(
         os.getenv("SCAT2LATLON_BIN"),
     )
 
-    if not nll_bin:
-        raise ValueError("NonLinLoc binary path must be provided via --nll-bin, config, or NLL_BIN")
+    # Unset: same search as the dbclust config (DBCLUST_NLL_BIN_DIR, PATH,
+    # ~/github/nll/bin); the dbclust patch is required as in the pipeline.
+    nll_bin = find_nlloc(nll_bin)
+    require_patch = not args.allow_unpatched_nll and (cfg.nll.require_patch if cfg else True)
+    check_nll_patch(nll_bin, require_patch=require_patch)
     if not nll_time_path:
         raise ValueError(
             "NonLinLoc time path must be provided via --nll-time-path, config, or NLL_TIME_PATH"
         )
     if not scat2latlon_bin:
-        scat2latlon_bin = nll_bin  # only used if scatter output is requested
+        # only used if scatter output is requested
+        next_to_nlloc = os.path.join(os.path.dirname(nll_bin), "scat2latlon")
+        scat2latlon_bin = next_to_nlloc if os.path.isfile(next_to_nlloc) else nll_bin
 
     tmp_dir = args.tmp_dir or kwargs.get("tmpdir")
     tmp_dir = tmp_dir or tempfile.gettempdir()
