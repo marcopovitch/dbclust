@@ -55,6 +55,11 @@ make
 ln -s $HOME/github/nll/src/bin $HOME/github/nll/bin
 ```
 
+**NonLinLoc patches** — `patch/nll/NLLocLib.patch` (applied by `nll_install.sh`, or manually as above) holds two independent corrections to `src/NLLocLib.c`:
+
+- **`pi_end_of_input`** — sets the end-of-input flag when the last observation block is reached, so NLLoc does not loop back on the final event at end of file.
+- **`elevcorr-v1` (station elevation)** — the time grids are computed for a receiver at `z = 0`, so the station altitude lives in the per-station `.hdr` (line 2) and is corrected afterwards by NLLoc. This hunk enables the `LOCELEVCORR` correction for **per-station** grids too (the stock guard only applied it to `DEFAULT` grids) and syncs `station.depth = station.z`, which is otherwise not done for per-station arrivals.
+
 After installation, ensure the NonLinLoc binaries are in your PATH:
 ```bash
 export PATH=$HOME/github/nll/bin:$PATH
