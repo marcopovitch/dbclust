@@ -79,13 +79,15 @@ def deduplicate_cross_partition_events(
         FROM picks
         WHERE source_event_id IS NOT NULL OR evaluation_mode = 'automatic'
     """)
-    rows = cursor.fetchall()
 
     from collections import defaultdict
     ev_catalog_ids: dict = defaultdict(set)   # event_id → set of source_event_ids (manual)
     ev_auto_picks: dict = defaultdict(set)    # event_id → set of (station, phase[0], time)
 
-    for ev, src, mode, sta, phase, ptime in rows:
+    # Iterate the cursor: fetchall() held every row as well as the indexes
+    # built from them (13 M picks on Alceste 2010-2023: ~6 GiB peak instead
+    # of ~1.8 GiB, audit 2026-12-12, #11).
+    for ev, src, mode, sta, phase, ptime in cursor:
         if mode == 'manual' and src:
             ev_catalog_ids[ev].add(src)
         elif mode == 'automatic':
@@ -269,17 +271,9 @@ def detect_suspicious_duplicates(
     """
     import math
 
-    cursor = conn.cursor()
-
-    # Load all picks into memory grouped by event_id (fast via index on event_id)
-    cursor.execute("""
-        SELECT event_id, station_name, SUBSTR(phase_hint,1,1), pick_time, evaluation_mode
-        FROM picks
-    """)
     from collections import defaultdict
-    ev_picks: dict = defaultdict(list)  # event_id → [(station, phase, time, mode)]
-    for ev, sta, phase, ptime, mode in cursor.fetchall():
-        ev_picks[ev].append((sta, phase or '', ptime, mode))
+
+    cursor = conn.cursor()
 
     # Load preferred origins (small table)
     cursor.execute("""
@@ -325,6 +319,24 @@ def detect_suspicious_duplicates(
     if not origin_pairs:
         logger.info("Suspicious duplicate detection: no close origin pairs found.")
         return []
+
+    # Picks of the candidate events only (index on event_id). Loading the
+    # whole picks table cost ~5 GiB on 13 M picks (audit 2026-12-12, #11).
+    candidates = sorted({ev for pair in origin_pairs for ev in pair[:2]})
+    ev_picks: dict = defaultdict(list)  # event_id → [(station, phase, time, mode)]
+    chunk_size = 500
+    for i in range(0, len(candidates), chunk_size):
+        chunk = candidates[i:i + chunk_size]
+        cursor.execute(
+            f"""
+            SELECT event_id, station_name, SUBSTR(phase_hint,1,1), pick_time, evaluation_mode
+            FROM picks WHERE event_id IN ({",".join("?" * len(chunk))})
+            ORDER BY rowid
+            """,
+            chunk,
+        )
+        for ev, sta, phase, ptime, mode in cursor:
+            ev_picks[ev].append((sta, phase or '', ptime, mode))
 
     # Step 2: for each candidate pair, count stations with auto/manual conflict in memory
     suspicious = []
