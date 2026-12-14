@@ -134,7 +134,8 @@ def sqlite_to_iso_utc(value):
     if not isinstance(value, str) or not value:
         return value
     value = value.replace(" ", "T")
-    if value.endswith("Z") or "+" in value[10:]:
+    # A "-HH:MM" offset got a "Z" appended too (audit 2026-12-12, #20).
+    if value.endswith("Z") or re.search(r"[+-]\d\d:?\d\d$", value[10:]):
         return value
     return value + "Z"
 

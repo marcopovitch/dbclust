@@ -27,6 +27,16 @@ def validate_sql_identifier(name: str) -> str:
     return name
 
 
+def sql_string_literal(value: str) -> str:
+    """Quote a string for SQL, doubling its single quotes.
+
+    DuckDB views take no bound parameters, so file paths are written into the
+    SQL: an apostrophe in a path ended the literal (Parser Error, audit
+    2026-12-12, #20).
+    """
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 def duckdb_init(filenames: List[str], file_type: str):
     """
     Initialize a DuckDB connection with a view depending on the file type (parquet or CSV).
@@ -62,11 +72,7 @@ def duckdb_init_parquet(parquet_filenames: List[str], threads: int = 1):
 
     config = {"threads": threads}
 
-    files_str = ""
-    for f in parquet_filenames:
-        files_str += f"'{f}', "
-
-    files_str = "[" + files_str[:-2] + "]"
+    files_str = "[" + ", ".join(sql_string_literal(f) for f in parquet_filenames) + "]"
     rqt = f"""
         CREATE VIEW PICKS AS SELECT *
         FROM read_parquet({files_str});
@@ -103,7 +109,9 @@ def duckdb_init_csv(csv_filenames: list[str], threads: int = 1):
     config = {"threads": threads}
 
     # Generate a SQL query to combine CSV files using UNION ALL
-    file_queries = [f"SELECT * FROM read_csv_auto('{f}')" for f in csv_filenames]
+    file_queries = [
+        f"SELECT * FROM read_csv_auto({sql_string_literal(f)})" for f in csv_filenames
+    ]
     combined_query = " UNION ALL ".join(file_queries)
 
     # Final SQL query

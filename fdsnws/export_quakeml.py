@@ -61,7 +61,11 @@ def generate_quake_response(event_ids, db_path):
                 # For event_ids not found in this batch, yield a comment
                 missing_ids = set(chunk) - found_ids
                 for missing_id in missing_ids:
-                    yield f"    <!-- No QuakeML found for event_id: {missing_id} -->\n"
+                    # "--" is not allowed inside an XML comment, and base64
+                    # event ids contain it (935 on Alceste 2010-2023):
+                    # percent-encode every "-" (audit 2026-12-12, #20).
+                    safe_id = str(missing_id).replace("-", "%2D")
+                    yield f"    <!-- No QuakeML found for event_id: {safe_id} -->\n"
         finally:
             if conn:
                 conn.close()
