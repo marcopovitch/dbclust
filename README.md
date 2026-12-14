@@ -205,8 +205,8 @@ The main tool processes seismic picks to detect and locate events:
 # Basic usage
 dbclust -c config.yml
 
-# With specific velocity profile and log level
-dbclust -c config.yml -p "local_model" -l DEBUG
+# With a log level
+dbclust -c config.yml -l DEBUG
 
 # Example configuration file structure
 cat config.yml

@@ -487,7 +487,6 @@ class TimeConfig:
     # time.partition_duration. Part of the resume fingerprint.
     partition_duration: str = "1D"
     # Computed by get_time_partitions(), not read from YAML
-    nb_partitions: Optional[int] = None
     time_partitions: Optional[List] = None
 
     def get_time_partitions(self, pick_cfg: "PickConfig") -> List:
@@ -523,8 +522,6 @@ class TimeConfig:
         ).to_list()
 
         adjusted_time_divisions = [(s, s + duration) for s in time_divisions]
-        self.nb_partitions = len(time_divisions)
-
         return adjusted_time_divisions
 
 

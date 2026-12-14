@@ -185,7 +185,6 @@ def test_get_time_partitions_slices():
     h12 = pd.Timedelta("12h")
     # 27 h 01 min -> two full slices and a third one, aligned on the minute
     assert parts == [(t0 + i * h12, t0 + (i + 1) * h12) for i in range(3)]
-    assert time_cfg.nb_partitions == 3
 
 
 # --- migration script -----------------------------------------------------------

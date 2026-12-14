@@ -326,14 +326,6 @@ def main():
         required=True,
     )
     parser.add_argument(
-        "-p",
-        "--profile",
-        default=None,
-        dest="velocity_profile_name",
-        help="Velocity profile name to use.",
-        type=str,
-    )
-    parser.add_argument(
         "-l",
         "--loglevel",
         default="INFO",

@@ -497,8 +497,6 @@ class Clusterize(object):
         min_ps_ratio=None,
         force_keep_catalog_events=False,
         max_search_dist=0,  # same as hdbscan cluster_selection_epsilon: default is 0.
-        P_uncertainty=0.1,
-        S_uncertainty=0.2,
         min_com_phases=3,
         eventid_shared_min_picks_per_cluster=None,
         eventid_shared_min_distinct_ids=2,
@@ -572,8 +570,6 @@ class Clusterize(object):
         self.force_keep_catalog_events = force_keep_catalog_events
 
         # pick filtering parameters
-        self.P_uncertainty = P_uncertainty
-        self.S_uncertainty = S_uncertainty
         self.min_com_phases = min_com_phases
         self.eventid_shared_min_picks_per_cluster = eventid_shared_min_picks_per_cluster
         self.eventid_shared_min_distinct_ids = eventid_shared_min_distinct_ids
