@@ -1415,7 +1415,7 @@ def inject_event(
                 method_id = method_id.rsplit("/", 1)[-1]
             probability = get_pick_probability(pick)
 
-            conn.execute(
+            inserted = conn.execute(
                 """
                 INSERT OR IGNORE INTO picks (
                     id, event_id, station_name, location_code, channel_code,
@@ -1439,7 +1439,22 @@ def inject_event(
                     method_id,
                     get_reserve_pick_weight(pick),
                 ),
-            )
+            ).rowcount
+            if inserted == 0:
+                # DBClust pick ids embed their event id, so a kept row of
+                # another event only comes from external QuakeML reusing a
+                # pick id: this event's arrivals then point to that event's
+                # pick (audit 2026-12-12, #14). Same-event duplicates are
+                # harmless and logged by remove_duplicate_picks.
+                owner = conn.execute(
+                    "SELECT event_id FROM picks WHERE id = ?", (pick.resource_id.id,)
+                ).fetchone()
+                if owner and owner[0] != event.resource_id.id:
+                    logger.warning(
+                        f"Pick {pick.resource_id.id} of event {event.resource_id.id} "
+                        f"not inserted: the id already belongs to event {owner[0]}; "
+                        f"this event's arrivals will point to that pick"
+                    )
 
         # Insert arrivals for each origin
         logger.debug(f"Inserting arrivals for event {event.resource_id.id}.")
