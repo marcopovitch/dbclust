@@ -4730,9 +4730,22 @@ def make_preloc_origin(
         preloc_origin.quality.used_station_count
     )
 
-    preloc_origin.quality.standard_error = np.round(
-        np.sqrt((df["residual"] ** 2).mean()), 3
-    )
+    # PyOcto can write a NaN residual. obspy refuses a non-finite
+    # standard_error or time_residual (ValueError), and the exception
+    # discarded the whole event ("Unexpected localization error", audit
+    # 2026-12-12). A NaN residual is unknown: the RMS uses the finite ones,
+    # and is left unset when there is none.
+    residuals = pd.to_numeric(df["residual"], errors="coerce")
+    finite = residuals[np.isfinite(residuals)]
+    if len(finite) < len(residuals):
+        logger.warning(
+            f"Preloc: {len(residuals) - len(finite)}/{len(residuals)} PyOcto "
+            f"residual(s) of {picks_file} not finite; set as unknown"
+        )
+    if len(finite):
+        preloc_origin.quality.standard_error = float(
+            np.round(np.sqrt((finite**2).mean()), 3)
+        )
 
     picks_list = []
     for r, row in df.iterrows():
@@ -4758,7 +4771,8 @@ def make_preloc_origin(
         arrival = Arrival()
         arrival.phase = row["phase"]
         arrival.time_weight = 1
-        arrival.time_residual = row["residual"]
+        residual = residuals[r]
+        arrival.time_residual = float(residual) if np.isfinite(residual) else None
         arrival.distance, arrival.azimuth, _ = gps2dist_azimuth(
             preloc_lat,
             preloc_lon,
