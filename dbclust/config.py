@@ -179,7 +179,12 @@ class PickConfig:
                             f"{first_line}"
                         )
 
-        # set min, max time from data
+        # set min, max time from data, only when the config leaves one open.
+        # The query reads phase_time from every pick file: each Parsl worker
+        # rebuilds this config, and ~1400 workers scanning 22 datasets at once
+        # on BeeGFS held a run's start for many minutes (HPC, 2026-12-14).
+        if self.start is not None and self.end is not None:
+            return
 
         if self.type == "parquet":
             conn = duckdb_init_parquet(self.filenames)
