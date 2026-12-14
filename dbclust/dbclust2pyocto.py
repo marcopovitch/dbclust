@@ -1084,7 +1084,16 @@ def dbclust2pyocto(
             * (lon_span_km / effective_min_node_size)
             * (z_span_km / effective_min_node_size)
         )
-        logger.info(
+        # Routine (one line per cluster and per tolerance tried, ~5e4 cells by
+        # construction): debug, unless the cell count nears PyOcto's DFS
+        # fallback threshold or the node size hit its cap.
+        volume_log = (
+            logger.info
+            if approx_leaf_cells > 0.5 * 5.0e5
+            or effective_min_node_size >= min_node_size_cap
+            else logger.debug
+        )
+        volume_log(
             f"Cluster#{i} search volume: {lat_span_km:.0f}km x {lon_span_km:.0f}km x "
             f"{z_span_km:.0f}km, {len(stations)} stations, min_node_size_location="
             f"{associator_cfg.min_node_size_location}km -> effective {effective_min_node_size:.1f}km "

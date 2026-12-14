@@ -389,7 +389,7 @@ def leiden_cluster(
         Picks not assigned to any valid community (community size < min_cluster_size
         or isolated nodes).
     """
-    logger.info(
+    logger.debug(
         "leiden_cluster called: ps_boost_factor=%.1f, min_edge_weight=%.4f",
         ps_boost_factor, min_edge_weight,
     )
