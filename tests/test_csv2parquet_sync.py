@@ -493,3 +493,92 @@ def test_paths_with_an_apostrophe(tmp_path):
     finally:
         conn.close()
     assert n == 2
+
+
+# --- Empty CSVs (audit 2026-12-12, #7) --------------------------------------
+# A header-only CSV is legitimate but suspect: accepted and reported, its
+# previous rows removed, whatever the other files of its batch (before, it
+# crashed alone in a batch and passed silently next to other rows). A CSV
+# without even a header is a failed export: the run stops before writing.
+
+
+def _sync(csv_dir, output):
+    run_sync(
+        output=output,
+        directory=str(csv_dir),
+        explicit_inputs=None,
+        sync_mode=False,
+        dry_run=False,
+        verify=False,
+        batch_size=500,
+        max_workers=1,
+    )
+
+
+def _all_stations(output):
+    conn = duckdb.connect()
+    try:
+        rows = conn.execute(
+            "SELECT station_id FROM read_parquet(?) ORDER BY 1",
+            [os.path.join(output, "**", "*.parquet")],
+        ).fetchall()
+    finally:
+        conn.close()
+    return [r[0] for r in rows]
+
+
+@pytest.mark.parametrize("other_changed", [False, True], ids=["alone", "with_other_rows"])
+def test_header_only_csv_is_accepted_and_reported(tmp_path, capsys, other_changed):
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    make_csv(csv_dir / "a.csv", [default_row("2025-03-01T10:00:00", station="A1"),
+                                 default_row("2025-03-01T10:00:05", station="A2")])
+    make_csv(csv_dir / "b.csv", [default_row("2025-03-02T10:00:00", station="B1")])
+    output = str(tmp_path / "out.pq")
+    _sync(csv_dir, output)
+
+    make_csv(csv_dir / "a.csv", [])  # header only
+    if other_changed:
+        make_csv(csv_dir / "b.csv", [default_row("2025-03-02T10:00:00", station="B1"),
+                                     default_row("2025-03-02T10:00:04", station="B2")])
+    capsys.readouterr()
+    _sync(csv_dir, output)
+
+    out = capsys.readouterr().out
+    assert "WARNING: 1 CSV file(s) have a header but no row" in out
+    assert "a.csv (had 2 rows)" in out
+    expected = ["B1", "B2"] if other_changed else ["B1"]
+    assert _all_stations(output) == expected
+    manifest = Manifest.load(manifest_path(output))
+    assert manifest.csv_files[normalize_path(str(csv_dir / "a.csv"))]["partitions"] == {}
+
+
+def test_new_header_only_csv_alone(tmp_path, capsys):
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    make_csv(csv_dir / "a.csv", [])
+    output = str(tmp_path / "out.pq")
+    _sync(csv_dir, output)
+    assert "a.csv" in capsys.readouterr().out
+    assert os.path.exists(manifest_path(output))
+
+
+@pytest.mark.parametrize("content", ["", "\n  \n"], ids=["zero_bytes", "whitespace"])
+def test_csv_without_header_stops_before_writing(tmp_path, content):
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    make_csv(csv_dir / "a.csv", [default_row("2025-03-01T10:00:00", station="A1")])
+    make_csv(csv_dir / "b.csv", [default_row("2025-03-02T10:00:00", station="B1")])
+    output = str(tmp_path / "out.pq")
+    _sync(csv_dir, output)
+    with open(manifest_path(output), "rb") as fh:
+        manifest_before = fh.read()
+
+    (csv_dir / "a.csv").write_text(content)
+    make_csv(csv_dir / "b.csv", [default_row("2025-03-02T10:00:00", station="B2")])
+    with pytest.raises(RuntimeError, match="without even a header"):
+        _sync(csv_dir, output)
+
+    assert _all_stations(output) == ["A1", "B1"]
+    with open(manifest_path(output), "rb") as fh:
+        assert fh.read() == manifest_before

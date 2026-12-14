@@ -2,6 +2,18 @@
 """Incremental CSV -> Parquet sync: add/update/remove CSV sources into a single
 compact Parquet dataset (one file per (year, month) partition) without a full
 dataset rewrite on every run.
+
+A manifest (.csv2parquet-manifest.json in the output) records, per CSV, its
+size, mtime, SHA-256, a stable _csv_id (also written in every row) and its row
+count per partition. Each run converts only new/changed CSVs into a staging
+area, then rewrites only the affected months: previous content minus the rows
+of changed/deleted CSVs, plus the staged rows. The manifest is saved last.
+
+A header-only CSV is accepted and reported; a CSV without a header (0 bytes)
+stops the run before anything is written.
+
+For a one-shot conversion into a new dataset, csv2parquet is simpler. See the
+README, "csv2parquet and csv2parquet-sync".
 """
 import argparse
 import concurrent.futures
@@ -67,6 +79,15 @@ def sha256_of_file(path: str) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def is_blank_file(path: str) -> bool:
+    """True if the file holds nothing but whitespace (not even a CSV header)."""
+    with open(path, "rb") as f:
+        while chunk := f.read(HASH_CHUNK_SIZE):
+            if chunk.strip():
+                return False
+    return True
 
 
 def new_csv_id(path: str) -> str:
@@ -457,6 +478,16 @@ def run_sync(
         f"unchanged={len(unchanged)} deleted={len(deleted)}"
     )
 
+    # A CSV without even a header is a failed export: stop before writing
+    # anything (DuckDB would otherwise fail on it with an obscure error).
+    # A header-only CSV is legitimate, only reported below.
+    no_header = [c.path for c in new_or_changed if is_blank_file(c.path)]
+    if no_header:
+        raise RuntimeError(
+            f"{len(no_header)} CSV file(s) are empty, without even a header "
+            f"(failed export?); nothing was written:\n  " + "\n  ".join(no_header)
+        )
+
     if not new_or_changed and not deleted:
         if not dry_run:
             manifest.save(m_path)
@@ -548,17 +579,42 @@ def run_sync(
                     staging_files_by_partition.setdefault(partition_key, []).append(full_path)
                     affected_partitions.add(partition_key)
 
-        # validate: every new/changed CSV must have contributed at least one row
-        conn = duckdb.connect()
-        try:
-            for batch_dir in batch_dirs:
-                count = conn.execute(
-                    f"SELECT COUNT(*) FROM read_parquet({_sql_str(f'{batch_dir}/**/*.parquet')})"
-                ).fetchone()[0]
-                if count == 0:
-                    raise RuntimeError(f"Batch {batch_dir} produced zero rows, aborting run.")
-        finally:
-            conn.close()
+        # Per-CSV, per-partition row counts (for the manifest), computed in a
+        # single grouped pass over the staged files instead of one query per
+        # CSV (O(n) instead of O(n^2) over hundreds of thousands of files).
+        # Done before republishing, so that header-only CSVs are reported
+        # whatever the other files of their batch: a batch of header-only
+        # CSVs stages no file at all.
+        row_counts_by_csv_id: Dict[str, Dict[str, int]] = {}
+        staged_files = [f for files in staging_files_by_partition.values() for f in files]
+        if staged_files:
+            print(f"Computing per-CSV row counts from {len(batch_dirs)} staged batches...")
+            conn = duckdb.connect()
+            try:
+                staged_list = ", ".join(_sql_str(f) for f in staged_files)
+                rows = conn.execute(
+                    f"""
+                    SELECT _csv_id, printf('%04d-%02d', year, month) AS partition_key, COUNT(*) AS n
+                    FROM read_parquet([{staged_list}])
+                    GROUP BY _csv_id, year, month
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
+            for csv_id, partition_key, n in rows:
+                row_counts_by_csv_id.setdefault(csv_id, {})[partition_key] = n
+
+        # A header-only CSV is legitimate but suspect: its previous rows (if
+        # any) are removed like for any changed CSV, and it is reported.
+        header_only = [c for c in new_or_changed if c.csv_id not in row_counts_by_csv_id]
+        if header_only:
+            print(
+                f"WARNING: {len(header_only)} CSV file(s) have a header but no row "
+                f"(previous rows removed, if any):"
+            )
+            for c in header_only:
+                had = sum(p.get("row_count", 0) for p in (c.old_partitions or {}).values())
+                print(f"  {c.path}" + (f" (had {had} rows)" if had else ""))
 
         # republish every affected partition as a single file
         partition_stats: Dict[str, Tuple[int, Optional[str], Optional[str]]] = {}
@@ -570,26 +626,7 @@ def run_sync(
             )
 
         # only now update the manifest, after every partition published successfully.
-        # Compute every CSV's per-partition row count in a single grouped pass over
-        # the whole staging area instead of one query per CSV (O(n) instead of O(n^2)
-        # over hundreds of thousands of files).
-        row_counts_by_csv_id: Dict[str, Dict[str, int]] = {}
-        if batch_dirs:
-            print(f"Computing per-CSV row counts from {len(batch_dirs)} staged batches...")
-            conn = duckdb.connect()
-            try:
-                rows = conn.execute(
-                    f"""
-                    SELECT _csv_id, printf('%04d-%02d', year, month) AS partition_key, COUNT(*) AS n
-                    FROM read_parquet({_sql_str(f'{staging_root}/**/*.parquet')})
-                    GROUP BY _csv_id, year, month
-                    """
-                ).fetchall()
-            finally:
-                conn.close()
-            for csv_id, partition_key, n in rows:
-                row_counts_by_csv_id.setdefault(csv_id, {})[partition_key] = n
-            print("Updating manifest entries...")
+        print("Updating manifest entries...")
 
         now = datetime.now(timezone.utc).isoformat()
         for c in new_or_changed:
