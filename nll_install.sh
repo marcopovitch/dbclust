@@ -22,15 +22,17 @@ if [ ! -d "$NLL_PATH" ]; then
 else
     echo "NonLinLoc directory already exists, updating..."
     cd "$NLL_PATH"
-    # A previous run left a patch applied, possibly an older version of it
-    # that "patch -R" with the current file cannot revert. This directory is
-    # managed by this script: restore the upstream sources so that git pull
-    # does not stop on modified files and the patch applies cleanly.
+    # This directory is managed by this script: move it to the latest upstream
+    # commit, dropping a previous run's patch (possibly an older version that
+    # "patch -R" with the current file cannot revert) so the patch applies
+    # cleanly. "git pull --depth=1" cannot do it: the fetched commit's parent
+    # is missing from a shallow clone, so git sees divergent branches and stops
+    # (HPC, 2026-12-14). The untracked bin symlink is kept.
     if ! git diff --quiet; then
         echo "Restoring upstream sources (previous patch)..."
-        git checkout -- .
     fi
-    git pull --depth=1
+    git fetch --depth=1 origin HEAD
+    git reset --hard FETCH_HEAD
 fi
 
 # Navigate to src directory
