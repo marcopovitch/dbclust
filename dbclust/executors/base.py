@@ -18,6 +18,8 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from dbclust.config import DBClustConfig
 from dbclust.core import CSV_FIELDNAMES
+from dbclust.executors.input_signature import check_inputs_on_resume
+from dbclust.executors.input_signature import record_inputs
 
 logger = logging.getLogger("dbclust")
 
@@ -391,11 +393,21 @@ class ExecutorBase(ABC):
         current_fp = self._config_fingerprint()
         done, status = read_completed_checkpoint(self._completed_path, current_fp)
 
+        # Input files: recorded by a fresh run, checked by a resume. Once per
+        # run: parsl_hte calls this method several times, and after a reset
+        # the checkpoint already reads "ok".
+        first_call = not getattr(self, "_inputs_handled", False)
+        self._inputs_handled = True
+
         if status == "ok":
             self._completed_cache = done
             self._completed_fingerprint_written = True
+            if first_call:
+                check_inputs_on_resume(self._completed_path, self.cfg)
             return set(done)
 
+        if first_call:
+            record_inputs(self._completed_path, self.cfg)
         self._completed_cache = set()
         self._completed_fingerprint_written = False
         if status == "stale":

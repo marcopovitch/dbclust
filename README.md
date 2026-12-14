@@ -929,6 +929,32 @@ DBClust supports multiple parallel execution backends, configurable via the `par
 `sequential` runs every time partition one after the other in the main
 process (no checkpoint, no worker).
 
+### Resume and re-runs
+
+Each job (one time partition) writes its events to its own temporary DB;
+at the end they are merged into the final DB (`catalog.sqlite_db_*`). The
+parallel executors record completed jobs in a checkpoint,
+`<task_profiles>.completed.json`, together with a fingerprint of the
+result-affecting config (everything except output locations, logging and
+executor settings).
+
+- **Resume** (same fingerprint): only the missing jobs run, and their
+  results are merged into the existing final DB, which holds the jobs merged
+  before the interruption.
+- **Fresh run** (sequential executor, or checkpoint missing, from another
+  config or unreadable): every job runs. An existing final DB comes from an
+  earlier run: it is moved to `<db>.prev` (replacing an older one) and
+  rebuilt from this run only, so two configurations never mix in one
+  catalogue.
+- **Input files changed during an interruption**: the fingerprint does not
+  cover file contents. A fresh run records the size and modification time of
+  its inputs in `<task_profiles>.inputs.json`; a resume compares them and
+  logs a warning listing the files changed, added or removed, then resumes.
+  To start afresh instead, delete the checkpoint. Covered: `pick.filenames`
+  (for a dataset partitioned by `year=/month=`, only the months of the run),
+  `station.inventory_files`, `station.fallback`, `nll.template_path`. Not
+  covered: the NLL travel-time grids (`nll.time_path`).
+
 ### Configuration Example
 
 ```yaml
