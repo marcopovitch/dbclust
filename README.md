@@ -182,7 +182,8 @@ DBClust provides several command-line tools for different seismic data processin
 | Tool | Description | Command |
 |------|-------------|---------|
 | **fdsnws-server** | FDSN Web Service server for event access | `fdsnws-server -d events.db -p 8000` |
-| **csv2parquet** | Convert CSV files to Parquet format | `csv2parquet -i input.csv -o output.parquet` |
+| **csv2parquet** | Convert CSV pick files to a new Parquet dataset (one-shot) | `csv2parquet -i input.csv -o output.parquet` |
+| **csv2parquet-sync** | Keep a Parquet dataset up to date with a CSV directory (incremental) | `csv2parquet-sync -d csv_dir/ -o output.parquet` |
 | **add-event-types** | Enrich the catalog with per-agency event_type columns and a consensus | `add-event-types -c add_event_types.yml` |
 | **pick_stats_from_config** | Pick statistics (manual/auto counts, stations) from a YAML config | `python Utils/pick_stats_from_config.py -c config.yml` |
 | **nll-station-delays** | Compute NonLinLoc station corrections (LOCDELAY) from dbclust residuals | `nll-station-delays --db dbclust.db --template t.conf --output t-delay.conf` |
@@ -492,17 +493,62 @@ Access the service at:
 - Catalog: `http://localhost:8000/fdsnws/event/1/catalog`
 - Built-in browser: `http://localhost:8000`
 
-### csv2parquet - File Format Conversion
+### csv2parquet and csv2parquet-sync - CSV picks to Parquet
 
-Convert CSV pick files to Parquet format for better performance:
+Both tools turn CSV pick files into the Parquet dataset that dbclust reads
+(`pick.type: parquet`, `pick.filenames`): a directory partitioned by month
+(`year=YYYY/month=M/*.parquet`), with `phase_time` truncated to the
+millisecond. They differ in how the dataset is built:
+
+| Aspect | `csv2parquet` | `csv2parquet-sync` |
+| --- | --- | --- |
+| Builds | a **new** dataset, from all the CSVs at once | an existing dataset, **incrementally** |
+| Output already exists | refuses to start | updates it |
+| Memory of past runs | none | a manifest, `<output>/.csv2parquet-manifest.json` |
+| Cost of adding files | everything is converted again | only new or changed CSVs; only the months they touch are rewritten |
+| Row order in a month | sorted by `phase_time` | append order (dbclust sorts its queries itself) |
+| Typical use | a fixed catalogue converted once | a growing feed (new picker CSVs every day) |
+
+Input CSV (both tools): a header and 9 columns, `station_id, channel,
+phase_type, phase_time, phase_score, phase_evaluation, phase_method, event_id,
+agency`.
 
 ```bash
-# Basic conversion
-csv2parquet -i picks.csv -o picks.parquet
+# One-shot conversion (files or a whole directory)
+csv2parquet -i a.csv b.csv -o picks.parquet
+csv2parquet -d csv_dir/ -o picks.parquet -b 500      # 500 CSVs per DuckDB pass
 
-# With compression
-csv2parquet -i picks.csv -o picks.parquet --compression snappy
+# Incremental: run again whenever CSVs are added or re-exported
+csv2parquet-sync -d csv_dir/ -o picks.parquet
+csv2parquet-sync -d csv_dir/ -o picks.parquet --dry-run   # show what would change
+csv2parquet-sync -d csv_dir/ -o picks.parquet --sync      # mirror: also drop deleted CSVs
 ```
+
+How `csv2parquet-sync` decides what to do, per CSV of the input:
+
+- **new**: converted and added;
+- **changed** (different SHA-256): its previous rows are replaced by the
+  current content. A re-exported CSV therefore never leaves stale picks;
+- **unchanged** (same size and mtime, or same SHA-256): skipped. `--verify`
+  recomputes the SHA-256 even when size and mtime match;
+- **moved or renamed** (same content found under a new path): skipped, not re-imported;
+- **deleted**: its rows are removed only with `--sync` (with `-d`). Without
+  it, the dataset only grows.
+- **Empty CSVs**: a CSV with a header but no row is accepted and reported
+  (`WARNING … have a header but no row`, with the rows it had before). It is
+  legitimate but suspect, often a failed export. A CSV without even a header
+  (0 bytes) stops the run before anything is written.
+
+Every row carries an extra `_csv_id` column (the source CSV), which dbclust
+ignores. A sync output and a `csv2parquet` output can be listed together in
+`pick.filenames`. A run writes nothing until every CSV is converted, then
+replaces each month atomically and saves the manifest last. A lock file
+(`.csv2parquet.lock`) refuses a second concurrent run on the same output. After
+a crash, remove it by hand.
+
+Do not run `csv2parquet` on a `csv2parquet-sync` output, or the reverse:
+`csv2parquet` refuses an existing output, and `csv2parquet-sync` refuses a
+directory that holds Parquet data but no manifest.
 
 ### add-event-types - Multi-source Event Type Enrichment
 
