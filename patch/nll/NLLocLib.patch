@@ -1,5 +1,5 @@
 --- NLLocLib.c.orig	2025-06-02 15:36:50
-+++ NLLocLib.c	2025-06-02 15:37:25
++++ NLLocLib.c	2026-12-14 12:00:00
 @@ -1574,6 +1574,7 @@
                  ntry = 0; // 20160925 AJL - bug fix, to reset event fields as if new event
                  continue;
@@ -8,3 +8,30 @@
                  break;
              }
          }
+@@ -1987,7 +1988,13 @@
+         ApplyTimeDelays(arrival + nobs);
+         ;
+         // calculate elevation correction if needed
+-        if (ApplyElevCorrFlag && i_need_elev_corr) {
++        // PATCH elevcorr-v1: apply for per-station grids too (station.z != 0 from
++        // station .hdr); original guard i_need_elev_corr only covers DEFAULT grids.
++        // Grids are generated with receiver at z=0, so elevation is NOT in TT.
++        // station.z is set by OpenGrid3dFile; station.depth is only synced by
++        // ConvertASourceLoc(toLatLon) which is NOT called for per-station arrivals.
++        if (ApplyElevCorrFlag && (i_need_elev_corr || fabs(arrival[nobs].station.z) > 1.0e-4)) {
++            arrival[nobs].station.depth = arrival[nobs].station.z;
+             arrival[nobs].elev_corr = CalcSimpleElevCorr(arrival, nobs, ElevCorrVelP, ElevCorrVelS);
+         }
+ 
+--- NLLoc1.c.orig
++++ NLLoc1.c
+@@ -203,6 +203,9 @@
+     if (fn_control_main != NULL && (strncmp(fn_control_main, "-v", 2) == 0 || strncmp(fn_control_main, "--version", 9) == 0)) {
+         message_flag = 99;
+         DispProgInfo();
++        // PATCH dbclust: marker read by dbclust (nll_binary.py) to refuse an
++        // unpatched or outdated build. Bump with every change of this patch.
++        printf("dbclust-patch: 2 (end-of-input, elevcorr-v1)\n");
+         return_value = EXIT_NORMAL;
+         goto cleanup_return;
+     }

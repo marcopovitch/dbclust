@@ -80,7 +80,7 @@ def test_max_inflight_uses_local_oversubscription(tmp_path, monkeypatch):
     seen = {}
     monkeypatch.setattr(
         ex, "_process_results_windowed",
-        lambda parts, pmap, max_inflight: seen.setdefault("m", max_inflight) and [],
+        lambda parts, pmap, max_inflight, **kw: seen.setdefault("m", max_inflight) and [],
     )
     ex._run_initialized()
     assert seen["m"] == 2 * 3

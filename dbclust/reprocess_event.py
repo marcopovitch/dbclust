@@ -11,6 +11,10 @@ from dataclasses import asdict
 from datetime import datetime
 from datetime import timedelta
 from shutil import copyfile
+from typing import Dict
+from typing import List
+from typing import Optional
+from typing import Tuple
 import pandas as pd
 from obspy import read_events
 
@@ -62,6 +66,57 @@ def round_to_centisecond(dt: datetime) -> datetime:
     return dt.replace(microsecond=rounded_us)
 
 
+def output_location(
+    input_file: str,
+    event_time,
+    output_name: Optional[str],
+    output_format: str,
+    output_root: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    """Where a relocated event is written: (output_path, output_dir, basename).
+
+    output_name (-o) when given, else
+    [<output_root>/]<YYYY>/<MM>/<input basename>.<format>, YYYY/MM from the
+    relocated origin time (UTC); output_root (--output-dir) defaults to the
+    current directory. basename also names the .scat file.
+    """
+    if output_name:
+        basename = os.path.splitext(os.path.basename(output_name))[0]
+        return output_name, os.path.dirname(output_name), basename
+    basename = os.path.splitext(os.path.basename(input_file))[0]
+    output_dir = os.path.join(
+        output_root or "", str(event_time.year), f"{event_time.month:02d}"
+    )
+    output_path = os.path.join(output_dir, f"{basename}.{output_format.lower()}")
+    return output_path, output_dir, basename
+
+
+class DuplicateInputNames(ValueError):
+    """--dir inputs sharing a file name; .duplicates maps name -> paths."""
+
+    def __init__(self, duplicates: Dict[str, List[str]]):
+        self.duplicates = duplicates
+        lines = [f"  {name}: {', '.join(paths)}" for name, paths in sorted(duplicates.items())]
+        super().__init__(
+            f"{len(duplicates)} input file name(s) appear more than once under the "
+            f"directory. The output keeps only the file name (<YYYY>/<MM>/<name>), so "
+            f"one would overwrite the other. Nothing was relocated:\n" + "\n".join(lines)
+        )
+
+
+def duplicate_input_names(files: List[str]) -> Dict[str, List[str]]:
+    """Input files sharing a basename, case ignored: name -> sorted paths.
+
+    Case is ignored because macOS file systems are case-insensitive by
+    default: a/EV1.qml and b/ev1.qml would write the same output file.
+    Only names are compared, no file is read, so the check is instant.
+    """
+    by_name: Dict[str, List[str]] = {}
+    for f in files:
+        by_name.setdefault(os.path.basename(f).casefold(), []).append(f)
+    return {name: sorted(paths) for name, paths in by_name.items() if len(paths) > 1}
+
+
 def process_file(
     f: str,
     cfg: DBClustConfig,
@@ -79,7 +134,7 @@ def process_file(
         output_format (str): Output format for the event file.
 
     Returns:
-        str: Status message.
+        str: "OK", or an error message.
     """
     if not os.path.exists(f):
         err_msg = f"File {f} does not exist"
@@ -198,32 +253,15 @@ def process_file(
                 show_event(e, "****", header=True)
                 show_bulletin(e, zones=cfg.zones, plot=False)
 
-            # Create output directory based on year and month
-            event_time = e.preferred_origin().time
-            year = str(event_time.year)
-            month = str(event_time.month).zfill(
-                2
-            )  # Ensure month is 2 digits (e.g., "01" for January)
-
-            if args.output_name:
-                # Use the provided output name and directory
-                output_path = args.output_name
-                output_dir = os.path.dirname(output_path)
-                if output_dir:
-                    os.makedirs(output_dir, exist_ok=True)
-                basename = os.path.splitext(os.path.basename(output_path))[0]
-            else:
-                # Extract the basename from the input file (without path and extension)
-                input_basename = os.path.basename(f)
-                basename = os.path.splitext(input_basename)[0]
-
-                # Create directory structure
-                output_dir = os.path.join(year, month)
+            output_path, output_dir, basename = output_location(
+                f,
+                e.preferred_origin().time,
+                args.output_name,
+                output_format,
+                getattr(args, "output_dir", None),
+            )
+            if output_dir:
                 os.makedirs(output_dir, exist_ok=True)
-                logger.info(f"Created output directory: {output_dir}")
-                file_extension = output_format.lower()
-                output_filename = f"{basename}.{file_extension}"
-                output_path = os.path.join(output_dir, output_filename)
 
             # Write the catalog to file
             logger.info(f"Writing output to: {output_path}")
@@ -271,6 +309,10 @@ def process_directory(
     # files = glob.glob(f"{directory}/2021/11/*.qml")
     verbose = False
 
+    duplicates = duplicate_input_names(files)
+    if duplicates:
+        raise DuplicateInputNames(duplicates)
+
     results = []
 
     # Using ThreadPoolExecutor for parallel processing
@@ -288,7 +330,9 @@ def process_directory(
             except Exception as exc:
                 results.append({"file": f, "status": f"Generated exception: {exc}"})
 
-    return pd.DataFrame(results)
+    n_ok = sum(r["status"] == "OK" for r in results)
+    logger.info(f"Relocated {n_ok}/{len(results)} file(s), {len(results) - n_ok} failed")
+    return pd.DataFrame(results, columns=["file", "status"])
 
 
 def fetch_event_from_fdsn(event_id: str, fdsnws_url: str, output_file: str) -> None:
@@ -340,9 +384,9 @@ def setup_logging(loglevel: str) -> int:
     return numeric_level
 
 
-def parse_arguments() -> argparse.Namespace:
+def parse_arguments(argv=None) -> argparse.Namespace:
     """
-    Parse command line arguments.
+    Parse command line arguments (sys.argv[1:] when argv is None).
 
     Returns:
         argparse.Namespace: Parsed arguments.
@@ -459,7 +503,17 @@ def parse_arguments() -> argparse.Namespace:
         "--output",
         dest="output_name",
         default=None,
-        help="Output name for the event file",
+        help="Output file for the relocated event (--event / -e only)",
+        type=str,
+    )
+    output_group.add_argument(
+        "--output-dir",
+        dest="output_dir",
+        default=None,
+        metavar="DIR",
+        help="Root of the output tree DIR/<YYYY>/<MM>/<input name> (YYYY/MM from "
+        "the relocated origin time, UTC); with --dir, the status CSV is written "
+        "there too (default: current directory)",
         type=str,
     )
 
@@ -490,7 +544,17 @@ def parse_arguments() -> argparse.Namespace:
         type=str,
     )
 
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.dir and args.output_name:
+        # -o names one file: every event of the directory would overwrite it.
+        parser.error(
+            "-o/--output names a single file and cannot be used with --dir "
+            "(each event is written to <YYYY>/<MM>/<input name>; use "
+            "--output-dir to choose where)"
+        )
+    if args.output_name and args.output_dir:
+        parser.error("-o/--output and --output-dir are mutually exclusive")
+    return args
 
 
 def main():
@@ -567,22 +631,30 @@ def main():
         # Process based on input source
         if args.event:
             with MyTemporaryDirectory(dir=cfg.file.tmp_path, delete=True) as tmp_path:
-                process_file(
+                status = process_file(
                     args.event,
                     cfg,
                     args,
                     args.output_format,
                 )
+            if status != "OK":
+                sys.exit(1)
         elif args.dir:
-            results_df = process_directory(
-                args.dir,
-                cfg,
-                args,
-                args.output_format,
-                args.max_workers,
-            )
+            try:
+                results_df = process_directory(
+                    args.dir,
+                    cfg,
+                    args,
+                    args.output_format,
+                    args.max_workers,
+                )
+            except DuplicateInputNames as e:
+                logger.error(str(e))
+                sys.exit(1)
             # Save results to CSV
-            csv_file = "reprocess_event_status.csv"
+            if args.output_dir:
+                os.makedirs(args.output_dir, exist_ok=True)
+            csv_file = os.path.join(args.output_dir or "", "reprocess_event_status.csv")
             results_df.to_csv(csv_file, index=False)
             logger.info(f"Results saved to {csv_file}")
         else:  # args.event_id
@@ -594,7 +666,7 @@ def main():
                     fetch_event_from_fdsn(
                         args.event_id, cfg.fdsnws_event.get_url(), filename
                     )
-                    process_file(
+                    status = process_file(
                         filename,
                         cfg,
                         args,
@@ -614,6 +686,8 @@ def main():
                     )
                     logger.error(traceback.format_exc())
                     sys.exit(1)
+            if status != "OK":
+                sys.exit(1)
 
     except Exception as e:
         logger.error(f"Unhandled error: {e}")

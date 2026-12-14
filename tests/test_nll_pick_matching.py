@@ -132,3 +132,25 @@ def test_unpatched_obspy_shows_the_bug(hyp_two_p):
         cat = read_events(hyp_two_p, picks=_original_picks())
     hm02 = [a for a in _attachment(cat) if a[0] == "HM02"]
     assert {(t, agency) for _, _, t, agency, _ in hm02} == {(21.33, "SED")}
+
+
+# --- empty or truncated .hyp (audit 2026-12-12, #5) ----------------------------
+
+
+@pytest.mark.parametrize("content", ["", "garbage\n"], ids=["empty", "no_NLLOC_line"])
+def test_empty_hyp_is_a_failed_localization(tmp_path, content):
+    from dbclust.localization import NllLoc
+
+    hyp = tmp_path / "last.hyp"
+    hyp.write_text(content)
+    # Was an empty Catalog, then IndexError on cat.events[0] in the caller.
+    assert NllLoc._load_nll_event(None, str(hyp), str(tmp_path), [], "stdout") is None
+
+
+def test_valid_hyp_still_read(tmp_path):
+    from dbclust.localization import NllLoc
+
+    hyp = tmp_path / "last.hyp"
+    hyp.write_text(HYP_SRC.read_text())
+    cat = NllLoc._load_nll_event(None, str(hyp), str(tmp_path), [], "stdout")
+    assert len(cat.events) == 1

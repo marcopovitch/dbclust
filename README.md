@@ -41,19 +41,40 @@ The script will:
 
 **Manual Installation** (if the script doesn't work):
 ```bash
-# Clone NonLinLoc
+# Clone NonLinLoc (DBCLUST = path of this repository)
+DBCLUST=$PWD
 git clone --depth=1 https://github.com/ut-beg-texnet/NonLinLoc $HOME/github/nll
 cd $HOME/github/nll/src
 
-# Apply patch (if available)
-cp patch/nll/NLLocLib.patch .
-patch -p0 < NLLocLib.patch
+# Apply the patch (required: without it, station elevation is not corrected
+# with per-station grids)
+patch -p0 < "$DBCLUST/patch/nll/NLLocLib.patch"
 
 # Build
 cmake .
 make
 ln -s $HOME/github/nll/src/bin $HOME/github/nll/bin
 ```
+
+**NonLinLoc patches** — `patch/nll/NLLocLib.patch` (applied by `nll_install.sh`, or manually as above) holds two independent corrections to `src/NLLocLib.c`:
+
+- **`pi_end_of_input`** — sets the end-of-input flag when the last observation block is reached, so NLLoc does not loop back on the final event at end of file.
+- **`elevcorr-v1` (station elevation)** — the time grids are computed for a receiver at `z = 0`, so the station altitude lives in the per-station `.hdr` (line 2) and is corrected afterwards by NLLoc. This hunk enables the `LOCELEVCORR` correction for **per-station** grids too (the stock guard only applied it to `DEFAULT` grids) and syncs `station.depth = station.z`, which is otherwise not done for per-station arrivals.
+
+- **`dbclust-patch` marker** — `NLLoc -v` prints a second line, `dbclust-patch: N (...)`.
+
+**Which NLLoc dbclust uses** — an unpatched NLLoc runs without any error but gives other locations, so dbclust runs `NLLoc -v` when it loads the config and refuses a binary without the `dbclust-patch` line, or built from an older patch (`N` lower than `NLL_PATCH_VERSION` in `dbclust/nll_binary.py`; bump both with every change of the patch, then rebuild everywhere). Set `nll.require_patch: false` to accept stock NLLoc on purpose (warning only); `nll-locate` has `--allow-unpatched-nll`. The binary and patch in use are logged: `NLLoc: <path> [NLLoc (NonLinLoc v7.1.07 ...), dbclust-patch 2]`.
+
+**In configs, always write the same three lines** (`samples/config.yml`):
+
+```yaml
+nll:
+  nlloc_bin: ~/github/nll/bin/NLLoc
+  scat2latlon_bin: ~/github/nll/bin/scat2latlon
+  require_patch: true   # false: accept a stock NLLoc, warning only
+```
+
+`~/github/nll` is where `nll_install.sh` builds, on the Mac, Linux and the HPC alike, and the Docker image links it to `/opt/nll`: one config is valid everywhere and names one build. Do not point `nlloc_bin` at another build. (Both keys are optional: without `nlloc_bin` dbclust takes the first `NLLoc` in `$DBCLUST_NLL_BIN_DIR`, the `PATH`, then `~/github/nll/bin`; without `scat2latlon_bin`, the one next to NLLoc.)
 
 After installation, ensure the NonLinLoc binaries are in your PATH:
 ```bash
@@ -175,14 +196,15 @@ DBClust provides several command-line tools for different seismic data processin
 | **dbclust** | Main seismic event detection and localization pipeline | `dbclust -c config.yml` |
 | **nll-locate** | Single event localization using NonLinLoc | `nll-locate -c config.yml picks.csv output.qml` |
 | **injectdb** | Import QuakeML files into SQLite database | `injectdb -d events.db input.xml` |
-| **relocate** | Relocate events from QuakeML files | `relocate -c config.yml input.qml output.qml` |
+| **relocate** | Relocate events from QuakeML files | `relocate -c config.yml --dir qml/ --output-dir reloc/` |
 
 ### Utility Tools
 
 | Tool | Description | Command |
 |------|-------------|---------|
 | **fdsnws-server** | FDSN Web Service server for event access | `fdsnws-server -d events.db -p 8000` |
-| **csv2parquet** | Convert CSV files to Parquet format | `csv2parquet -i input.csv -o output.parquet` |
+| **csv2parquet** | Convert CSV pick files to a new Parquet dataset (one-shot) | `csv2parquet -i input.csv -o output.parquet` |
+| **csv2parquet-sync** | Keep a Parquet dataset up to date with a CSV directory (incremental) | `csv2parquet-sync -d csv_dir/ -o output.parquet` |
 | **add-event-types** | Enrich the catalog with per-agency event_type columns and a consensus | `add-event-types -c add_event_types.yml` |
 | **pick_stats_from_config** | Pick statistics (manual/auto counts, stations) from a YAML config | `python Utils/pick_stats_from_config.py -c config.yml` |
 | **nll-station-delays** | Compute NonLinLoc station corrections (LOCDELAY) from dbclust residuals | `nll-station-delays --db dbclust.db --template t.conf --output t-delay.conf` |
@@ -204,8 +226,8 @@ The main tool processes seismic picks to detect and locate events:
 # Basic usage
 dbclust -c config.yml
 
-# With specific velocity profile and log level
-dbclust -c config.yml -p "local_model" -l DEBUG
+# With a log level
+dbclust -c config.yml -l DEBUG
 
 # Example configuration file structure
 cat config.yml
@@ -462,15 +484,31 @@ injectdb -d events.db --export-quakeml output_dir/
 
 ### relocate - Event Relocation
 
-Relocate events from existing QuakeML files:
+Relocate events from existing QuakeML files with NonLinLoc. The input is one
+file (`--event`), an event fetched from an FDSN web service (`-e`), or every
+`*.qml` under a directory, searched recursively (`--dir`, parallel threads).
 
 ```bash
-# Basic relocation
-relocate -c config.yml input.qml output.qml
+# One file, written where you choose
+relocate -c config.yml --event ev1.qml -o ev1_reloc.qml
 
-# With specific velocity profile
-relocate -c config.yml -p "custom_model" input.qml output.qml
+# A whole directory
+relocate -c config.yml --dir qml/ --output-dir reloc/ --max-workers 4
 ```
+
+Without `-o`, each event is written to `<output-dir>/<YYYY>/<MM>/<input
+name>.<format>`. YYYY/MM come from the **relocated** origin time (UTC), not
+from the input path. `--output-dir` defaults to the current directory. With
+`--dir`, the per-file status (`OK` or the error) goes to
+`<output-dir>/reprocess_event_status.csv`, and:
+
+- `-o` is refused: it names one file, and every event would overwrite it.
+- Input file names must be unique (case ignored, as macOS file systems are
+  case-insensitive): two `ev1.qml` in different subdirectories would write the
+  same output. The run stops before relocating anything and lists them. Only
+  names are compared, so the check is instant.
+
+`--event` and `-e` exit with code 1 when the relocation fails.
 
 ### fdsnws-server - FDSN Web Service
 
@@ -492,17 +530,62 @@ Access the service at:
 - Catalog: `http://localhost:8000/fdsnws/event/1/catalog`
 - Built-in browser: `http://localhost:8000`
 
-### csv2parquet - File Format Conversion
+### csv2parquet and csv2parquet-sync - CSV picks to Parquet
 
-Convert CSV pick files to Parquet format for better performance:
+Both tools turn CSV pick files into the Parquet dataset that dbclust reads
+(`pick.type: parquet`, `pick.filenames`): a directory partitioned by month
+(`year=YYYY/month=M/*.parquet`), with `phase_time` truncated to the
+millisecond. They differ in how the dataset is built:
+
+| Aspect | `csv2parquet` | `csv2parquet-sync` |
+| --- | --- | --- |
+| Builds | a **new** dataset, from all the CSVs at once | an existing dataset, **incrementally** |
+| Output already exists | refuses to start | updates it |
+| Memory of past runs | none | a manifest, `<output>/.csv2parquet-manifest.json` |
+| Cost of adding files | everything is converted again | only new or changed CSVs; only the months they touch are rewritten |
+| Row order in a month | sorted by `phase_time` | append order (dbclust sorts its queries itself) |
+| Typical use | a fixed catalogue converted once | a growing feed (new picker CSVs every day) |
+
+Input CSV (both tools): a header and 9 columns, `station_id, channel,
+phase_type, phase_time, phase_score, phase_evaluation, phase_method, event_id,
+agency`.
 
 ```bash
-# Basic conversion
-csv2parquet -i picks.csv -o picks.parquet
+# One-shot conversion (files or a whole directory)
+csv2parquet -i a.csv b.csv -o picks.parquet
+csv2parquet -d csv_dir/ -o picks.parquet -b 500      # 500 CSVs per DuckDB pass
 
-# With compression
-csv2parquet -i picks.csv -o picks.parquet --compression snappy
+# Incremental: run again whenever CSVs are added or re-exported
+csv2parquet-sync -d csv_dir/ -o picks.parquet
+csv2parquet-sync -d csv_dir/ -o picks.parquet --dry-run   # show what would change
+csv2parquet-sync -d csv_dir/ -o picks.parquet --sync      # mirror: also drop deleted CSVs
 ```
+
+How `csv2parquet-sync` decides what to do, per CSV of the input:
+
+- **new**: converted and added;
+- **changed** (different SHA-256): its previous rows are replaced by the
+  current content. A re-exported CSV therefore never leaves stale picks;
+- **unchanged** (same size and mtime, or same SHA-256): skipped. `--verify`
+  recomputes the SHA-256 even when size and mtime match;
+- **moved or renamed** (same content found under a new path): skipped, not re-imported;
+- **deleted**: its rows are removed only with `--sync` (with `-d`). Without
+  it, the dataset only grows.
+- **Empty CSVs**: a CSV with a header but no row is accepted and reported
+  (`WARNING … have a header but no row`, with the rows it had before). It is
+  legitimate but suspect, often a failed export. A CSV without even a header
+  (0 bytes) stops the run before anything is written.
+
+Every row carries an extra `_csv_id` column (the source CSV), which dbclust
+ignores. A sync output and a `csv2parquet` output can be listed together in
+`pick.filenames`. A run writes nothing until every CSV is converted, then
+replaces each month atomically and saves the manifest last. A lock file
+(`.csv2parquet.lock`) refuses a second concurrent run on the same output. After
+a crash, remove it by hand.
+
+Do not run `csv2parquet` on a `csv2parquet-sync` output, or the reverse:
+`csv2parquet` refuses an existing output, and `csv2parquet-sync` refuses a
+directory that holds Parquet data but no manifest.
 
 ### add-event-types - Multi-source Event Type Enrichment
 
@@ -866,6 +949,32 @@ DBClust supports multiple parallel execution backends, configurable via the `par
 
 `sequential` runs every time partition one after the other in the main
 process (no checkpoint, no worker).
+
+### Resume and re-runs
+
+Each job (one time partition) writes its events to its own temporary DB;
+at the end they are merged into the final DB (`catalog.sqlite_db_*`). The
+parallel executors record completed jobs in a checkpoint,
+`<task_profiles>.completed.json`, together with a fingerprint of the
+result-affecting config (everything except output locations, logging and
+executor settings).
+
+- **Resume** (same fingerprint): only the missing jobs run, and their
+  results are merged into the existing final DB, which holds the jobs merged
+  before the interruption.
+- **Fresh run** (sequential executor, or checkpoint missing, from another
+  config or unreadable): every job runs. An existing final DB comes from an
+  earlier run: it is moved to `<db>.prev` (replacing an older one) and
+  rebuilt from this run only, so two configurations never mix in one
+  catalogue.
+- **Input files changed during an interruption**: the fingerprint does not
+  cover file contents. A fresh run records the size and modification time of
+  its inputs in `<task_profiles>.inputs.json`; a resume compares them and
+  logs a warning listing the files changed, added or removed, then resumes.
+  To start afresh instead, delete the checkpoint. Covered: `pick.filenames`
+  (for a dataset partitioned by `year=/month=`, only the months of the run),
+  `station.inventory_files`, `station.fallback`, `nll.template_path`. Not
+  covered: the NLL travel-time grids (`nll.time_path`).
 
 ### Configuration Example
 

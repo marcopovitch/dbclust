@@ -1,4 +1,11 @@
 #!/usr/bin/env python
+"""One-shot CSV -> Parquet conversion: build a NEW monthly-partitioned pick
+dataset from all the input CSVs at once (refuses an existing output).
+
+To keep a dataset up to date as CSVs are added or re-exported, use
+csv2parquet_sync instead (incremental, manifest-based). See the README,
+"csv2parquet and csv2parquet-sync".
+"""
 import argparse
 import os
 import shutil
@@ -159,7 +166,11 @@ def main():
 
     # process the input files by batch
     tmp_parquet = ".".join([args.output, "tmp.parquet"])
-    os.makedirs(tmp_parquet, exist_ok=True)
+    # The merge reads every batch file in tmp_parquet: batches left by an
+    # interrupted conversion (other inputs or batch size) would be merged
+    # with this one's, duplicating or adding picks. Start from an empty dir.
+    shutil.rmtree(tmp_parquet, ignore_errors=True)
+    os.makedirs(tmp_parquet)
     batch_id = 0
     for i in tqdm.tqdm(range(0, len(args.input), args.batch_size)):
         convert_csv_to_parquet_duckdb(

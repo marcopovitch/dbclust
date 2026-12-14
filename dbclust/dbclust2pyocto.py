@@ -95,13 +95,30 @@ class MultipleEventIDsWithSameAgencyError(Exception):
 
 def _tolerance_candidates(original_tolerance, tolerance_steps, min_tolerance):
     """Build the descending list of tolerances tried by the linear decay,
-    highest (original_tolerance) first, down to min_tolerance."""
+    highest (original_tolerance) first, down to min_tolerance.
+
+    tolerance_steps maps a band's lower bound to its step: {1: 1, 0.5: 0.1,
+    0: 0.05} steps by 1 above 1 s, by 0.1 in (0.5, 1], by 0.05 in (0, 0.5].
+    A step never crosses its band's lower bound (1.5 -> 1.0, not 0.5, which
+    skipped the whole 0.1 band), and values are rounded to the hundredth at
+    every step (accumulated float error gave 0.5000000001 > 0.5, hence 0.4
+    instead of 0.45, and 0.0999 < 0.1 dropped the last candidate).
+
+    A tolerance configured below min_tolerance is tried alone: the search
+    never goes below min_tolerance nor above the configured value.
+    """
+    original = round(original_tolerance, 2)
+    if original < min_tolerance:
+        return [original]
+    bands = sorted(tolerance_steps.items(), reverse=True)  # (lower bound, step)
     candidates = []
-    tolerance = original_tolerance
+    tolerance = original
     while tolerance >= min_tolerance:
-        candidates.append(round(tolerance, 2))
-        step = next((s for t, s in tolerance_steps.items() if tolerance > t), 0.5)
-        tolerance -= step
+        candidates.append(tolerance)
+        lower, step = next(((t, s) for t, s in bands if tolerance > t), (0, 0.5))
+        tolerance = round(max(tolerance - step, lower), 2)
+        if tolerance == candidates[-1]:  # no band below: stop instead of looping
+            break
     return candidates
 
 

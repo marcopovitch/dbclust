@@ -22,7 +22,15 @@
 					<param name="minmagnitude" style="query" type="xsd:float"/>
 					<param name="maxmagnitude" style="query" type="xsd:float"/>
 					<param name="magnitudetype" style="query" type="xsd:string"/>
-					<param name="eventtype" style="query" type="xsd:string"/>
+					<param name="eventtype" style="query" type="xsd:string">
+						<doc title="definition">
+							Comma-separated list of event types; * and ? are
+							wildcards. The short names start, end, minlat,
+							maxlat, minlon, maxlon, lat, lon, minmag, maxmag and
+							magtype are accepted; any other unknown parameter
+							gives HTTP 400.
+						</doc>
+					</param>
 					<param name="eventid" style="query" type="xsd:string"/>
 					<param name="limit" style="query" type="xsd:int">
 						<doc title="definition">
@@ -54,14 +62,14 @@
 					</param>
 					<param name="contributor" style="query" type="xsd:string">
 						<doc title="definition">
-							Accepted but currently unused: event_coordinates
-							has no per-agency contributor column to filter on.
+							Not supported (HTTP 400): event_coordinates has no
+							per-agency contributor column to filter on.
 						</doc>
 					</param>
 					<param name="updatedafter" style="query" type="xsd:dateTime">
 						<doc title="definition">
-							Accepted but currently unused: event_coordinates
-							has no updated/creation-time column to filter on.
+							Not supported (HTTP 400): event_coordinates has no
+							updated/creation-time column to filter on.
 						</doc>
 					</param>
 					<param name="format" style="query" type="xsd:string" default="xml">

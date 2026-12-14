@@ -40,6 +40,8 @@ from shapely.geometry import Polygon
 
 from dbclust.db import duckdb_init
 from dbclust.db import duckdb_init_parquet
+from dbclust.nll_binary import check_nll_patch
+from dbclust.nll_binary import resolve_nll_binaries
 from dbclust.read_yml import read_config
 
 # default logger (uses hierarchical name for selective level control)
@@ -487,7 +489,6 @@ class TimeConfig:
     # time.partition_duration. Part of the resume fingerprint.
     partition_duration: str = "1D"
     # Computed by get_time_partitions(), not read from YAML
-    nb_partitions: Optional[int] = None
     time_partitions: Optional[List] = None
 
     def get_time_partitions(self, pick_cfg: "PickConfig") -> List:
@@ -523,8 +524,6 @@ class TimeConfig:
         ).to_list()
 
         adjusted_time_divisions = [(s, s + duration) for s in time_divisions]
-        self.nb_partitions = len(time_divisions)
-
         return adjusted_time_divisions
 
 
@@ -927,8 +926,6 @@ class NonLinLocConfig:
         ValueError: when default_velocity_profile is not defined
     """
 
-    nlloc_bin: str
-    scat2latlon_bin: str
     loc_method: str
     time_path: str
     template_path: str
@@ -954,6 +951,15 @@ class NonLinLocConfig:
     # the probability-weighted expectation (sub-cell precision, never quantized,
     # residuals/RMS recomputed on the scatter points).
     hypout: str = "SAVE_NLLOC_ALL"
+    # NonLinLoc binaries. Unset: $DBCLUST_NLL_BIN_DIR, then the PATH, then
+    # ~/github/nll/bin (nll_install.sh); scat2latlon defaults to the directory
+    # of NLLoc. See dbclust/nll_binary.py.
+    nlloc_bin: Optional[str] = None
+    scat2latlon_bin: Optional[str] = None
+    # Refuse an NLLoc without the dbclust patch (patch/nll/NLLocLib.patch,
+    # checked with "NLLoc -v"). false: accept it with a warning, for runs
+    # that deliberately use stock NLLoc.
+    require_patch: bool = True
 
     def __post_init__(self) -> None:
         if self.scatter_decim < 1:
@@ -964,11 +970,10 @@ class NonLinLocConfig:
                 "nll.hypout must be SAVE_NLLOC_ALL or SAVE_NLLOC_EXPECTATION, "
                 f"got {self.hypout!r}"
             )
-        if not os.path.exists(self.nlloc_bin):
-            raise FileNotFoundError(f"File {self.nlloc_bin} does not exist !")
-
-        if not os.path.exists(self.scat2latlon_bin):
-            raise FileNotFoundError(f"File {self.scat2latlon_bin} does not exist !")
+        self.nlloc_bin, self.scat2latlon_bin = resolve_nll_binaries(
+            self.nlloc_bin, self.scat2latlon_bin
+        )
+        check_nll_patch(self.nlloc_bin, require_patch=self.require_patch)
 
         if not os.path.isdir(self.time_path):
             raise NotADirectoryError(f"{self.time_path} is not a directory")

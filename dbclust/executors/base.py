@@ -18,6 +18,8 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from dbclust.config import DBClustConfig
 from dbclust.core import CSV_FIELDNAMES
+from dbclust.executors.input_signature import check_inputs_on_resume
+from dbclust.executors.input_signature import record_inputs
 
 logger = logging.getLogger("dbclust")
 
@@ -312,7 +314,7 @@ class ExecutorBase(ABC):
 
         # Process results with progress tracking (windowed submission)
         return self._process_results_windowed(
-            indexed_partitions, partition_map, max_inflight
+            indexed_partitions, partition_map, max_inflight, done_offset=len(done)
         )
 
     def _sort_longest_first(self, indexed_partitions: List[Tuple]) -> List[Tuple]:
@@ -391,11 +393,21 @@ class ExecutorBase(ABC):
         current_fp = self._config_fingerprint()
         done, status = read_completed_checkpoint(self._completed_path, current_fp)
 
+        # Input files: recorded by a fresh run, checked by a resume. Once per
+        # run: parsl_hte calls this method several times, and after a reset
+        # the checkpoint already reads "ok".
+        first_call = not getattr(self, "_inputs_handled", False)
+        self._inputs_handled = True
+
         if status == "ok":
             self._completed_cache = done
             self._completed_fingerprint_written = True
+            if first_call:
+                check_inputs_on_resume(self._completed_path, self.cfg)
             return set(done)
 
+        if first_call:
+            record_inputs(self._completed_path, self.cfg)
         self._completed_cache = set()
         self._completed_fingerprint_written = False
         if status == "stale":
@@ -471,11 +483,15 @@ class ExecutorBase(ABC):
         indexed_partitions: List[Tuple],
         partition_map: Dict[int, Tuple],
         max_inflight: int,
+        done_offset: int = 0,
     ) -> List[Any]:
         """Submit and collect tasks with a sliding window.
 
         Keeps at most *max_inflight* futures alive at any time so that the OS
         file-descriptor limit is never exhausted even with 10k+ total tasks.
+        done_offset: tasks completed by an earlier run (resume), so that the
+        progress reads [191/200] and not [1/10], as parsl_hte already did
+        (audit 2026-12-12, #19).
         """
         from collections import deque
 
@@ -515,6 +531,7 @@ class ExecutorBase(ABC):
                 run_completed=completed_count,
                 run_total=total_tasks,
                 processing_start=processing_start,
+                done_offset=done_offset,
             )
 
         return results

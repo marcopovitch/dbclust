@@ -145,6 +145,13 @@ def run_processing(cfg: DBClustConfig) -> Tuple[list, bool]:
     return run_parallel(cfg), False
 
 
+def _checkpoint_path(cfg: DBClustConfig) -> str:
+    profiles_path = cfg.file.task_profiles_path or os.path.join(
+        cfg.catalog.qml_path, "task_profiles.csv"
+    )
+    return profiles_path.replace(".csv", ".completed.json")
+
+
 def _load_completed_indices(cfg: DBClustConfig) -> set:
     """Load the set of successfully completed job indices from the checkpoint file.
 
@@ -152,16 +159,59 @@ def _load_completed_indices(cfg: DBClustConfig) -> set:
     unreadable or missing checkpoint yields an empty set, so that no temp DB
     from an unknown or incompatible run gets merged.
     """
-    profiles_path = cfg.file.task_profiles_path or os.path.join(
-        cfg.catalog.qml_path, "task_profiles.csv"
-    )
-    checkpoint_path = profiles_path.replace(".csv", ".completed.json")
+    checkpoint_path = _checkpoint_path(cfg)
     done, status = read_completed_checkpoint(checkpoint_path, config_fingerprint(cfg))
     if done is None:
         if status != "missing":
             logger.warning(f"Checkpoint {checkpoint_path} is {status}, no job considered completed.")
         return set()
     return done
+
+
+def prepare_final_db(cfg: DBClustConfig, sequential: bool) -> bool:
+    """Set the final DB of an earlier run aside before a fresh run.
+
+    finalize_sqlite merges into the final DB with INSERT OR IGNORE. That is
+    what a resume needs: the temp DBs of the jobs merged by the interrupted
+    run are deleted, the final DB is their only copy. A fresh run must not
+    merge into it: the earlier run's events would stay, and an event found
+    again with the same origin time (hence the same event_id) would keep its
+    old version.
+
+    Fresh run = sequential (no checkpoint, every partition is re-run) or a
+    checkpoint missing, stale (result-affecting config changed) or invalid.
+    The final DB (and its -wal/-shm) is then renamed to <db>.prev, replacing
+    an older .prev. Decided here, before the executor resets the checkpoint:
+    a fresh run that crashes before its merge must not be resumed into the
+    earlier catalogue.
+
+    Returns:
+        True if a final DB was set aside.
+    """
+    final_db = cfg.catalog.sqlite_db_fullpath
+    if not cfg.catalog.enable_sqlite or not final_db or not os.path.exists(final_db):
+        return False
+    if not sequential:
+        _, status = read_completed_checkpoint(_checkpoint_path(cfg), config_fingerprint(cfg))
+        if status == "ok":
+            logger.info(f"Resuming: merging into the existing {final_db}.")
+            return False
+        reason = f"checkpoint {status}"
+    else:
+        reason = "sequential run"
+    prev = final_db + ".prev"
+    for suffix in ("", "-wal", "-shm"):
+        if os.path.exists(prev + suffix):
+            os.remove(prev + suffix)
+    for suffix in ("", "-wal", "-shm"):
+        if os.path.exists(final_db + suffix):
+            os.replace(final_db + suffix, prev + suffix)
+    logger.warning(
+        f"Fresh run ({reason}): the existing catalogue {final_db} comes from an "
+        f"earlier run and was moved to {prev}; this run rebuilds it from its "
+        f"own results only."
+    )
+    return True
 
 
 def finalize_sqlite(cfg: DBClustConfig, completed_job_indices=None) -> bool:
@@ -276,14 +326,6 @@ def main():
         required=True,
     )
     parser.add_argument(
-        "-p",
-        "--profile",
-        default=None,
-        dest="velocity_profile_name",
-        help="Velocity profile name to use.",
-        type=str,
-    )
-    parser.add_argument(
         "-l",
         "--loglevel",
         default="INFO",
@@ -331,6 +373,9 @@ def main():
     )
     cfg.log_level = numeric_level
     cfg.show()
+
+    # A fresh run (not a resume) must not merge into an earlier run's catalogue.
+    prepare_final_db(cfg, sequential=cfg.parallel.executor == "sequential")
 
     # Run processing
     results, sequential = run_processing(cfg)

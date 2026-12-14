@@ -177,6 +177,28 @@ def run_window(run_id: str, config_path: Path) -> int:
     return subprocess.run(cmd).returncode
 
 
+def find_run_db(run_dir: Path, expected_name: str) -> tuple[Path | None, str]:
+    """Return (db_path, "") for the run's SQLite DB, or (None, reason).
+
+    The DB name comes from the template (catalog.sqlite_db_filename), so it
+    is looked up in run_dir/db rather than assumed: the only *.db there, or
+    expected_name when several exist. No DB (e.g. a run that found no event,
+    or a template writing elsewhere) is an error, never a silent skip.
+    """
+    db_dir = run_dir / "db"
+    dbs = sorted(db_dir.glob("*.db"))
+    if len(dbs) == 1:
+        return dbs[0], ""
+    if not dbs:
+        return None, (f"no SQLite DB in {db_dir} (no event found, or the "
+                      f"template's sqlite_db_path points elsewhere)")
+    expected = db_dir / expected_name
+    if expected in dbs:
+        return expected, ""
+    names = ", ".join(p.name for p in dbs)
+    return None, f"several DBs in {db_dir} and none named {expected_name}: {names}"
+
+
 def export_csv(db_path: Path, csv_path: Path) -> int:
     cmd = [INJECTDB_BIN, "-d", str(db_path), "-c", str(csv_path)]
     print(f"  $ {' '.join(shlex.quote(c) for c in cmd)}", flush=True)
@@ -358,7 +380,6 @@ def main() -> int:
     for i, (rid, start, end) in enumerate(windows, 1):
         run_id = f"{prefix}_{sanitize(rid)}" if prefix else sanitize(rid)
         run_dir = dest_dir / run_id
-        db_path = run_dir / "db" / f"alceste-{run_id}.db"
         csv_path = run_dir / "db" / f"alceste-{run_id}.csv"
         log_path = run_dir / "execution_logs" / "dbclust_task_0.log"
 
@@ -378,14 +399,22 @@ def main() -> int:
                     continue
                 config_path = generate_config(template, run_id, start, end, dest_dir)
                 print(f"  config: {config_path}")
+                # The CSV validated below must come from this run: drop an
+                # earlier one first, so that a run without export ends in
+                # "output CSV missing" instead of validating stale results.
+                csv_path.unlink(missing_ok=True)
                 rc = run_window(run_id, config_path)
                 if rc != 0:
                     print(f"  ERROR: dbclust exit code {rc}", file=sys.stderr)
                     overall = False
                     continue
-            if not args.no_export and db_path.exists():
-                if csv_path.exists():
-                    csv_path.unlink()
+            if not args.no_export:
+                db_path, why = find_run_db(run_dir, f"alceste-{run_id}.db")
+                if db_path is None:
+                    print(f"  ERROR: {why}", file=sys.stderr)
+                    overall = False
+                    continue
+                csv_path.unlink(missing_ok=True)
                 rc = export_csv(db_path, csv_path)
                 if rc != 0:
                     print(f"  ERROR: injectdb exit code {rc}", file=sys.stderr)
