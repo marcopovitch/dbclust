@@ -200,6 +200,38 @@ def test_tolerance_candidates_single_step():
     assert candidates == [1.0, 0.5]
 
 
+# Steps used by core.py (audit 2026-12-12, #3).
+CORE_STEPS = {1: 1, 0.5: 0.1, 0: 0.05}
+FINE = [0.9, 0.8, 0.7, 0.6, 0.5, 0.45, 0.4, 0.35, 0.3, 0.25, 0.2, 0.15, 0.1]
+
+
+def test_tolerance_candidates_step_stops_at_band_bound():
+    # 1.5 - 1 = 0.5 skipped the whole 0.1 band; the step stops at 1.0.
+    assert _tolerance_candidates(1.5, CORE_STEPS, 0.1) == [1.5, 1.0] + FINE
+    assert _tolerance_candidates(2.5, CORE_STEPS, 0.1) == [2.5, 1.5, 1.0] + FINE
+    assert _tolerance_candidates(1.2, CORE_STEPS, 0.1) == [1.2, 1.0] + FINE
+    assert _tolerance_candidates(0.75, CORE_STEPS, 0.1) == [0.75, 0.65, 0.55, 0.5] + FINE[5:]
+
+
+def test_tolerance_candidates_no_float_drift():
+    # Accumulated float error gave 0.5000000001 (> 0.5: 0.4 instead of 0.45)
+    # and 0.0999 (< 0.1: last candidate dropped).
+    assert _tolerance_candidates(5, CORE_STEPS, 0.1) == [5, 4, 3, 2, 1.0] + FINE
+
+
+def test_tolerance_candidates_band_order_does_not_matter():
+    assert _tolerance_candidates(1.5, {0: 0.05, 0.5: 0.1, 1: 1}, 0.1) == [1.5, 1.0] + FINE
+
+
+def test_tolerance_below_min_is_tried_alone():
+    # Was an empty list, then IndexError on candidates[0].
+    assert _tolerance_candidates(0.05, CORE_STEPS, 0.1) == [0.05]
+
+
+def test_tolerance_candidates_terminate_with_zero_min():
+    assert _tolerance_candidates(0.1, CORE_STEPS, 0) == [0.1, 0.05, 0]
+
+
 if __name__ == "__main__":
     tests = [obj for name, obj in list(globals().items()) if name.startswith("test_")]
     failures = []
