@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import inspect
 import io
 import json
 import logging
@@ -45,6 +46,85 @@ class NormalizeSlashesMiddleware(BaseHTTPMiddleware):
         if normalized_path != url_path:
             request.scope["path"] = normalized_path
         return await call_next(request)
+
+
+# FDSN event short parameter names (specification 1.2, section 3.3).
+# FastAPI ignores a query parameter it does not declare: minlat=48 was
+# dropped and the whole catalogue returned (audit 2026-12-12, #16).
+FDSN_EVENT_ALIASES = {
+    "start": "starttime",
+    "end": "endtime",
+    "minlat": "minlatitude",
+    "maxlat": "maxlatitude",
+    "minlon": "minlongitude",
+    "maxlon": "maxlongitude",
+    "lat": "latitude",
+    "lon": "longitude",
+    "minmag": "minmagnitude",
+    "maxmag": "maxmagnitude",
+    "magtype": "magnitudetype",
+}
+_FLOAT_ALIAS_TARGETS = {
+    "minlatitude", "maxlatitude", "minlongitude", "maxlongitude",
+    "latitude", "longitude", "minmagnitude", "maxmagnitude",
+}
+
+
+def resolve_query_aliases(query_items, known_params):
+    """Check the URL's parameter names and resolve the FDSN short names.
+
+    query_items: (name, value) pairs as sent. known_params: the long names
+    the route declares. Raises HTTPException 400 on an unknown name, or on a
+    short name given together with its long name. Returns {long name: value}
+    for the short names used, floats converted.
+    """
+    names = {name for name, _ in query_items}
+    unknown = sorted(n for n in names if n not in known_params and n not in FDSN_EVENT_ALIASES)
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"Unknown parameter(s): {', '.join(unknown)}")
+    resolved = {}
+    for name, value in query_items:
+        target = FDSN_EVENT_ALIASES.get(name)
+        if target is None:
+            continue
+        if target in names:
+            raise HTTPException(
+                status_code=400, detail=f"Parameters {name} and {target} are the same: give one"
+            )
+        if target in _FLOAT_ALIAS_TARGETS:
+            try:
+                value = float(value)
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"Invalid {name}: {value!r}")
+        resolved[target] = value
+    return resolved
+
+
+def event_type_condition(eventtype):
+    """SQL condition and parameters for an FDSN eventtype value.
+
+    A comma-separated list matches any of its types; FDSN wildcards * and ?
+    use LIKE. The whole value used to be compared as one type: a list never
+    matched (audit 2026-12-12, #16).
+    """
+    clauses, params = [], []
+    for item in eventtype.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "*" in item or "?" in item:
+            pattern = (
+                item.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                .replace("*", "%").replace("?", "_")
+            )
+            clauses.append("event_type LIKE ? ESCAPE '\\'")
+            params.append(pattern)
+        else:
+            clauses.append("event_type = ?")
+            params.append(item)
+    if not clauses:
+        raise HTTPException(status_code=400, detail=f"Invalid eventtype: {eventtype!r}")
+    return "(" + " OR ".join(clauses) + ")", params
 
 
 def sqlite_to_iso_utc(value):
@@ -391,8 +471,36 @@ def create_app(
         includeallmagnitudes: Optional[bool] = Query(False),
         includearrivals: Optional[bool] = Query(False),
         includepicks: Optional[bool] = Query(False),
+        # No-ops like the four above (QuakeML is returned as stored), but
+        # declared so that the WADL's names are not "Unknown parameter".
+        includefocalmechanism: Optional[bool] = Query(False),
+        includeallfocalmechanisms: Optional[bool] = Query(False),
+        includestationmts: Optional[bool] = Query(False),
+        includecomments: Optional[bool] = Query(False),
+        formatted: Optional[bool] = Query(False),
         nodata: int = Query(204),
     ):
+        if request is not None:
+            known = set(inspect.signature(query_events).parameters) - {"request"}
+            aliased = resolve_query_aliases(list(request.query_params.multi_items()), known)
+            starttime = aliased.get("starttime", starttime)
+            endtime = aliased.get("endtime", endtime)
+            minlatitude = aliased.get("minlatitude", minlatitude)
+            maxlatitude = aliased.get("maxlatitude", maxlatitude)
+            minlongitude = aliased.get("minlongitude", minlongitude)
+            maxlongitude = aliased.get("maxlongitude", maxlongitude)
+            latitude = aliased.get("latitude", latitude)
+            longitude = aliased.get("longitude", longitude)
+            minmagnitude = aliased.get("minmagnitude", minmagnitude)
+            maxmagnitude = aliased.get("maxmagnitude", maxmagnitude)
+            magnitudetype = aliased.get("magnitudetype", magnitudetype)
+        # Filters the database cannot apply: answering the unfiltered
+        # catalogue would be a silent superset (audit 2026-12-12, #16).
+        for name, value in (("contributor", contributor), ("updatedafter", updatedafter)):
+            if value is not None:
+                raise HTTPException(
+                    status_code=400, detail=f"Parameter {name} is not supported by this service"
+                )
         if nodata not in (204, 404):
             raise HTTPException(status_code=400, detail="nodata must be 204 or 404")
         if debug:
@@ -446,8 +554,9 @@ def create_app(
                 where.append("magnitude_type = ?")
                 params.append(magnitudetype)
             if eventtype:
-                where.append("event_type = ?")
-                params.append(eventtype)
+                condition, condition_params = event_type_condition(eventtype)
+                where.append(condition)
+                params.extend(condition_params)
             if eventid:
                 where.append("event_id = ?")
                 params.append(eventid)
