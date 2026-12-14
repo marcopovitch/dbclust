@@ -38,8 +38,12 @@ RUN cd /opt/nll/src && \
     cmake . && \
     make && \
     ln -s /opt/nll/src/bin /opt/nll/bin && \
-    rm /tmp/NLLocLib.patch
+    rm /tmp/NLLocLib.patch && \
+    /opt/nll/bin/NLLoc -v | grep -q "dbclust-patch:" && \
+    mkdir -p "$HOME/github" && ln -s /opt/nll "$HOME/github/nll"
 
+# Configs name the binaries ~/github/nll/bin/NLLoc on every machine (the
+# nll_install.sh location): the link above makes that path valid here too.
 ENV PATH="/opt/nll/bin:${PATH}"
 
 # Set workdir

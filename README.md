@@ -65,7 +65,16 @@ ln -s $HOME/github/nll/src/bin $HOME/github/nll/bin
 
 **Which NLLoc dbclust uses** — an unpatched NLLoc runs without any error but gives other locations, so dbclust runs `NLLoc -v` when it loads the config and refuses a binary without the `dbclust-patch` line, or built from an older patch (`N` lower than `NLL_PATCH_VERSION` in `dbclust/nll_binary.py`; bump both with every change of the patch, then rebuild everywhere). Set `nll.require_patch: false` to accept stock NLLoc on purpose (warning only); `nll-locate` has `--allow-unpatched-nll`. The binary and patch in use are logged: `NLLoc: <path> [NLLoc (NonLinLoc v7.1.07 ...), dbclust-patch 2]`.
 
-`nll.nlloc_bin` and `nll.scat2latlon_bin` are optional; leave them out to keep configs portable across machines. Without `nlloc_bin`, dbclust takes the first `NLLoc` found in `$DBCLUST_NLL_BIN_DIR`, the `PATH` (the Docker image puts `/opt/nll/bin` there), then `~/github/nll/bin` (`nll_install.sh`). Without `scat2latlon_bin`, scat2latlon is taken next to NLLoc, so both come from one build.
+**In configs, always write the same three lines** (`samples/config.yml`):
+
+```yaml
+nll:
+  nlloc_bin: ~/github/nll/bin/NLLoc
+  scat2latlon_bin: ~/github/nll/bin/scat2latlon
+  require_patch: true   # false: accept a stock NLLoc, warning only
+```
+
+`~/github/nll` is where `nll_install.sh` builds, on the Mac, Linux and the HPC alike, and the Docker image links it to `/opt/nll`: one config is valid everywhere and names one build. Do not point `nlloc_bin` at another build. (Both keys are optional: without `nlloc_bin` dbclust takes the first `NLLoc` in `$DBCLUST_NLL_BIN_DIR`, the `PATH`, then `~/github/nll/bin`; without `scat2latlon_bin`, the one next to NLLoc.)
 
 After installation, ensure the NonLinLoc binaries are in your PATH:
 ```bash

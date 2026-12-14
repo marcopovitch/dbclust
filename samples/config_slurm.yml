@@ -74,8 +74,15 @@ cluster:
   # clustering_time_window: null
 
 nll:
-  nlloc_bin: /opt/nll/bin/NLLoc
-  scat2latlon_bin: /opt/nll/bin/scat2latlon
+  # NonLinLoc binaries: the build of nll_install.sh (dbclust repository), at
+  # the same place on every machine (Mac, Linux, HPC; the Docker image links
+  # ~/github/nll to /opt/nll). dbclust checks that NLLoc carries the dbclust
+  # patch ("NLLoc -v" shows "dbclust-patch: N") and stops otherwise.
+  nlloc_bin: ~/github/nll/bin/NLLoc
+  scat2latlon_bin: ~/github/nll/bin/scat2latlon
+  # false: accept a stock NLLoc with a warning only, for runs that
+  # deliberately use it. Keep true otherwise.
+  require_patch: true
   time_path: /nll/times
   template_path: /nll/nll_template
   default_velocity_profile: haslach-0.2

@@ -75,8 +75,8 @@ def rewrite_sample(sample_path: str, root: str, dest_path: str) -> None:
 
     nlloc, scat2latlon = write_fake_nll(root)
     text = text.replace("/datadir", root)
-    text = text.replace("/opt/nll/bin/NLLoc", nlloc)
-    text = text.replace("/opt/nll/bin/scat2latlon", scat2latlon)
+    text = text.replace("~/github/nll/bin/NLLoc", nlloc)
+    text = text.replace("~/github/nll/bin/scat2latlon", scat2latlon)
     text = re.sub(r"/nll/times", root, text)
     text = re.sub(r"/nll/nll_template", root, text)
 
