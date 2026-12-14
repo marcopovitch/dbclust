@@ -175,7 +175,7 @@ DBClust provides several command-line tools for different seismic data processin
 | **dbclust** | Main seismic event detection and localization pipeline | `dbclust -c config.yml` |
 | **nll-locate** | Single event localization using NonLinLoc | `nll-locate -c config.yml picks.csv output.qml` |
 | **injectdb** | Import QuakeML files into SQLite database | `injectdb -d events.db input.xml` |
-| **relocate** | Relocate events from QuakeML files | `relocate -c config.yml input.qml output.qml` |
+| **relocate** | Relocate events from QuakeML files | `relocate -c config.yml --dir qml/ --output-dir reloc/` |
 
 ### Utility Tools
 
@@ -463,15 +463,31 @@ injectdb -d events.db --export-quakeml output_dir/
 
 ### relocate - Event Relocation
 
-Relocate events from existing QuakeML files:
+Relocate events from existing QuakeML files with NonLinLoc. The input is one
+file (`--event`), an event fetched from an FDSN web service (`-e`), or every
+`*.qml` under a directory, searched recursively (`--dir`, parallel threads).
 
 ```bash
-# Basic relocation
-relocate -c config.yml input.qml output.qml
+# One file, written where you choose
+relocate -c config.yml --event ev1.qml -o ev1_reloc.qml
 
-# With specific velocity profile
-relocate -c config.yml -p "custom_model" input.qml output.qml
+# A whole directory
+relocate -c config.yml --dir qml/ --output-dir reloc/ --max-workers 4
 ```
+
+Without `-o`, each event is written to `<output-dir>/<YYYY>/<MM>/<input
+name>.<format>`. YYYY/MM come from the **relocated** origin time (UTC), not
+from the input path. `--output-dir` defaults to the current directory. With
+`--dir`, the per-file status (`OK` or the error) goes to
+`<output-dir>/reprocess_event_status.csv`, and:
+
+- `-o` is refused: it names one file, and every event would overwrite it.
+- Input file names must be unique (case ignored, as macOS file systems are
+  case-insensitive): two `ev1.qml` in different subdirectories would write the
+  same output. The run stops before relocating anything and lists them. Only
+  names are compared, so the check is instant.
+
+`--event` and `-e` exit with code 1 when the relocation fails.
 
 ### fdsnws-server - FDSN Web Service
 
