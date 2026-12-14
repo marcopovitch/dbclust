@@ -104,7 +104,7 @@ def rename_waveform_id(df: pd.DataFrame, rename_config: RenameConfig) -> pd.Data
 
     # Apply "before" transformations
     if rename_config and rename_config.before:
-        logger.info("Applying 'before' transformations...")
+        logger.debug("Applying 'before' transformations...")
         apply_regex_and_update(df, rename_config.before)
 
     # Apply transformations for each time window
@@ -142,7 +142,7 @@ def rename_waveform_id(df: pd.DataFrame, rename_config: RenameConfig) -> pd.Data
                 if end_time:
                     rows_to_update &= df["phase_time"].dt.tz_localize(None) <= end_time
 
-            logger.info(
+            logger.debug(
                 f"Applying regex transformations for time window: {time_window_str}"
             )
             apply_regex_and_update(

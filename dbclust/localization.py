@@ -75,6 +75,10 @@ warnings.filterwarnings("ignore", category=UserWarning, module="obspy")
 # default logger (uses hierarchical name for selective level control)
 logger = logging.getLogger("dbclust.localization")
 
+# Missing NLLoc grid files already reported by this process: NLLoc prints the
+# same warning for every event located near the station, so report each once.
+_missing_grid_warned: set = set()
+
 
 # Define the preferred phase order
 phase_order = ["Pg", "Sg", "Pn", "Sn", "P", "S"]
@@ -1021,7 +1025,8 @@ class NllLoc(object):
                 nearest = min(
                     (float(ph.time) - float(t_pred) for ph in candidates), key=abs
                 )
-                logger.info(
+                # 0 candidates is the routine case; >= 2 is an ambiguity.
+                (logger.info if in_window else logger.debug)(
                     f"Reserve consolidation: {station_code} {phase} skipped "
                     f"({len(in_window)} candidate(s) in the tolerance window, need exactly 1; "
                     f"predicted {t_pred}, nearest candidate {nearest:+.2f}s, tol {tol}s)."
@@ -1281,7 +1286,7 @@ class NllLoc(object):
         if not self.zones:
             return zone, nll_template, model_id
 
-        logger.info(f"Detecting zone for lat: {lat}, lon: {lon}")
+        logger.debug(f"Detecting zone for lat: {lat}, lon: {lon}")
 
         # Zone detection
         if self.force_zone_name:
@@ -1776,7 +1781,10 @@ class NllLoc(object):
         # check from stdout if there is any missing station grid file
         for line in result.stdout.splitlines():
             if "WARNING: cannot open grid buffer file" in line:
-                logger.warning(line.replace("WARNING: ", "", 1))
+                msg = line.replace("WARNING: ", "", 1)
+                if msg not in _missing_grid_warned:
+                    _missing_grid_warned.add(msg)
+                    logger.warning(msg + " (reported once per process)")
             elif "WARNING: too few observations to locate" in line:
                 logger.warning(line.replace("WARNING: ", "", 1))
                 return _abort_localization(Catalog())
@@ -2050,7 +2058,7 @@ class NllLoc(object):
 
         # try a relocation
         if self.double_pass and pass_count == 0:
-            logger.info("Starting double pass relocation.")
+            logger.debug("Starting double pass relocation.")
             cat2 = cat.copy()
             event2 = cat2.events[0]
             # event2 = deduplicate_picks(event2)
@@ -3999,7 +4007,7 @@ class NllLoc(object):
         if not self.enable_time_weight_outlier_filter:
             return outlier_arrivals
 
-        logger.info(f"MAD filter enabled: checking {len(origin.arrivals)} arrivals")
+        logger.debug(f"MAD filter enabled: checking {len(origin.arrivals)} arrivals")
 
         time_weights = []
         arrival_list = []

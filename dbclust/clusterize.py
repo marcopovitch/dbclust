@@ -1318,8 +1318,7 @@ class Clusterize(object):
         # time-windows) -> keep it at debug level regardless of leftover noise picks,
         # to avoid flooding the log. Only log at info when at least one cluster was found.
         log_fn = logger.debug if n_clusters_ == 0 else logger.info
-        log_fn("Number of clusters: %d" % n_clusters_)
-        log_fn("Number of noise points: %d" % n_noise_)
+        log_fn("HDBSCAN: %d cluster(s), %d noise point(s)", n_clusters_, n_noise_)
 
         # HDBSCAN cluster persistence, indexed by label. Not a probability and
         # not bounded to [0, 1] (values > 1.0 happen, see
@@ -1792,10 +1791,9 @@ class Clusterize(object):
                 [p.event_id.split("/")[-1] for p in cluster if p.event_id]
             )
 
-            logger.info(f"--- cluster {i}{self._context_tag} ---")
             logger.info(
-                f"Generating nllobs for cluster {i}{self._context_tag} ({len(stations_list)} stations / {len(cluster)} picks, "
-                f"stability={self._stability_at(i):.3f})"
+                f"--- cluster {i}{self._context_tag} --- nllobs: {len(stations_list)} stations / {len(cluster)} picks, "
+                f"stability={self._stability_at(i):.3f}"
                 + (f" [event_ids: {dict(event_id_counts)}]" if event_id_counts else "")
             )
 

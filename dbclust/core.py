@@ -999,12 +999,9 @@ def dbclust(
                 end += overlap_timedelta
                 short_window = False
 
-            logger.info("")
-            logger.info("=" * 72)
             logger.info(
                 f"============== job index:[{job_index}] Time window extraction with overlap {overlap_timedelta}: #{i}/{len(time_divisions)} picks from {begin} to {end}."
             )
-            logger.info("=" * 72)
 
             # Extract picks on this time period
             df_backward_overlap = None  # populated only for first window of non-first jobs
