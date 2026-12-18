@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Add event_type_<AGENCY> columns to an events CSV file.
 
+Deprecated: event_type is decided by dbclust-postproc (`postproc event-type decide`, a YAML strategy over the
+agencies' bulletins and spectrocnn v20) and written by `injectdb --set-event-type`.
+
 For each configured agency, the column event_type_<AGENCY> is populated when:
   1. The agency name appears in the agency_names list of a catalog row.
   2. One of the event_ids in the agencies_list of that catalog row matches
