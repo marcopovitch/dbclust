@@ -113,12 +113,48 @@ def test_rerun_is_idempotent(conn, tmp_path):
     (_row("a", "earthquake", spectrocnn_run_id="other"), "spectrocnn_run_id"),
     (_row("a", "earthquake", event_type_agencies_json="[1]"), "JSON object"),
     (_row("a", "earthquake", event_type_agencies_json="{"), "JSON object"),
+    # every agency value becomes a row of event_type_agencies: SQLite would store true as '1',
+    # and an empty or null value would stay in the JSON with no row in the table
+    (_row("a", "earthquake", agencies={"LDG": True}), "agency types not in QuakeML"),
+    (_row("a", "earthquake", agencies={"LDG": ""}), "agency types not in QuakeML"),
+    (_row("a", "earthquake", agencies={"LDG": None}), "agency types not in QuakeML"),
+    (_row("a", "earthquake", agencies={"LDG": "earthquak"}), "agency types not in QuakeML"),
+    (_row("a", "earthquake", agencies={"LDG": {"x": 1}}), "agency types not in QuakeML"),
 ])
 def test_refused_before_any_write(conn, tmp_path, row, message):
     before = _events(conn)
     with pytest.raises(ValueError, match=message):
         set_event_type(conn, _csv(tmp_path, [ROWS[1], row]), dry_run=False)
     assert _events(conn) == before
+
+
+def test_report_failure_rolls_back(conn, tmp_path):
+    before, ag = _events(conn), _agencies(conn)
+    with pytest.raises(OSError):
+        set_event_type(conn, _csv(tmp_path, ROWS), dry_run=False,
+                       report_csv=str(tmp_path / "missing_dir" / "changes.csv"))
+    assert _events(conn) == before and _agencies(conn) == ag
+
+
+def test_derived_counts_match_the_database(conn, tmp_path):
+    res = set_event_type(conn, _csv(tmp_path, ROWS), dry_run=False)
+    db = {(r[0] or "NULL"): r[1] for r in conn.execute("SELECT event_type, COUNT(*) FROM events GROUP BY 1")}
+    assert res["event_type_after"] == db
+    assert res["event_type_before"] == {"earthquake": 2, "NULL": 1, "quarry blast": 1}
+    assert res["events_not_listed"] == 1
+
+
+def test_cli_refuses_enrichment_with_set_event_type(monkeypatch, capsys, tmp_path):
+    from dbclust.inject_spatialite import parse_arguments
+
+    enrichment, decisions = tmp_path / "e.csv", tmp_path / "d.csv"
+    enrichment.write_text("x\n")
+    decisions.write_text("x\n")
+    monkeypatch.setattr("sys.argv", ["injectdb", "-d", str(tmp_path / "x.db"), "--add-event-type-enrichment",
+                                     str(enrichment), "--set-event-type", str(decisions)])
+    with pytest.raises(SystemExit):
+        parse_arguments()
+    assert "--add-event-type-enrichment and --set-event-type" in capsys.readouterr().err
 
 
 def test_duplicated_event_and_missing_column_refused(conn, tmp_path):

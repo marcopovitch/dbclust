@@ -4223,15 +4223,22 @@ def _decisions_errors(df: pd.DataFrame, cursor: sqlite3.Cursor) -> list[str]:
     bad = sorted(set(df["event_type_certainty"].dropna()) - set(EVENT_TYPE_CERTAINTIES))
     if bad:
         errors.append(f"event_type_certainty not in {EVENT_TYPE_CERTAINTIES}: {bad}")
-    n_bad_json = 0
+    n_bad_json, bad_agency_types = 0, set()
     for v in df["event_type_agencies_json"].dropna():
         try:
-            ok = isinstance(json.loads(v), dict)
+            agencies = json.loads(v)
         except ValueError:
-            ok = False
-        n_bad_json += not ok
+            agencies = None
+        if not isinstance(agencies, dict):
+            n_bad_json += 1
+            continue
+        # every agency value becomes a row of event_type_agencies: it must be a QuakeML event type
+        bad_agency_types.update(json.dumps(t) for t in agencies.values()
+                                if not isinstance(t, str) or t not in known_types)
     if n_bad_json:
         errors.append(f"{n_bad_json} event_type_agencies_json values are not a JSON object")
+    if bad_agency_types:
+        errors.append(f"event_type_agencies_json agency types not in QuakeML: {sorted(bad_agency_types)}")
     runs = {r[0] for r in cursor.execute("SELECT run_id FROM spectrocnn_runs")}
     bad = sorted(set(df["spectrocnn_run_id"].dropna()) - runs)
     if bad:
@@ -4252,7 +4259,8 @@ def set_event_type(
     events not listed are left alone. The table event_type_agencies of a listed event is rebuilt from its
     event_type_agencies_json ({agency: event_type}). Refused as a whole, before any write, if an event_id is
     duplicated or not in the database, or a value is invalid (event_type outside QuakeML's list, certainty not
-    known/suspected, JSON not an object, spectrocnn_run_id not imported).
+    known/suspected, JSON not an object or an agency type outside QuakeML's list, spectrocnn_run_id not imported).
+    The report CSV is written before the commit, so a report that cannot be written leaves the database unchanged.
     """
     df = pd.read_csv(decisions_csv, dtype=str, keep_default_na=False, na_values=[""])
     missing = [c for c in ("event_id", *SET_EVENT_TYPE_COLUMNS) if c not in df.columns]
@@ -4269,14 +4277,10 @@ def set_event_type(
     if errors:
         raise ValueError(f"{decisions_csv}: " + "; ".join(errors))
 
-    def counts() -> dict:
-        return {(r[0] or "NULL"): r[1]
-                for r in cursor.execute("SELECT event_type, COUNT(*) FROM events GROUP BY event_type")}
-
     agency_rows = []
     for e, j in zip(df["event_id"], df["event_type_agencies_json"]):
         if j is not None:
-            agency_rows.extend((e, a, t) for a, t in json.loads(j).items() if t)
+            agency_rows.extend((e, a, t) for a, t in json.loads(j).items())
     sets = ", ".join(f"{c} = d.{c}" for c in SET_EVENT_TYPE_COLUMNS)
     try:
         cursor.execute("BEGIN TRANSACTION")
@@ -4295,7 +4299,8 @@ def set_event_type(
         ).fetchone()
         if unknown[0]:
             raise ValueError(f"{decisions_csv}: {unknown[0]} event_id not in the database, e.g. {unknown[1]}")
-        before = counts()
+        before = {(r[0] or "NULL"): r[1]
+                  for r in cursor.execute("SELECT event_type, COUNT(*) FROM events GROUP BY event_type")}
         changes = pd.read_sql_query(
             """SELECT e.event_id, e.event_type AS old_event_type, d.event_type AS new_event_type,
                       e.event_type_source AS old_source, d.event_type_source AS new_source
@@ -4303,9 +4308,9 @@ def set_event_type(
                WHERE e.event_type IS NOT d.event_type""",
             conn,
         )
-        not_listed = cursor.execute(
-            "SELECT COUNT(*) FROM events WHERE event_id NOT IN (SELECT event_id FROM temp.event_type_decisions)"
-        ).fetchone()[0]
+        # Written before the commit: a report that cannot be written leaves the database unchanged.
+        if report_csv:
+            changes.to_csv(report_csv, index=False)
         cursor.execute(f"UPDATE events SET {sets} FROM temp.event_type_decisions d "
                        "WHERE events.event_id = d.event_id")
         cursor.execute(
@@ -4314,7 +4319,6 @@ def set_event_type(
         cursor.executemany(
             "INSERT INTO event_type_agencies (event_id, agency_name, event_type) VALUES (?, ?, ?)", agency_rows
         )
-        after = counts()
         cursor.execute("DROP TABLE temp.event_type_decisions")
         if dry_run:
             conn.rollback()
@@ -4331,8 +4335,13 @@ def set_event_type(
     crosstab = (changes.assign(old=changes["old_event_type"].fillna("NULL"),
                                new=changes["new_event_type"].fillna("NULL"))
                 .groupby(["old", "new"]).size().to_dict())
-    if report_csv:
-        changes.to_csv(report_csv, index=False)
+    # Every listed event_id exists and is unique (checked above): derive the counts instead of rescanning events.
+    not_listed = sum(before.values()) - len(df)
+    after = dict(before)
+    for (old, new), c in crosstab.items():
+        after[old] -= c
+        after[new] = after.get(new, 0) + c
+    after = {t: c for t, c in after.items() if c}
     result = {
         "dry_run": dry_run,
         "decisions": len(df),
@@ -5724,6 +5733,8 @@ def parse_arguments() -> argparse.Namespace:
         parser.error("--commit-event-type requires --apply-spectrocnn-event-type or --set-event-type")
     if args.apply_spectrocnn_event_type and args.set_event_type:
         parser.error("--apply-spectrocnn-event-type and --set-event-type both write event_type: choose one")
+    if args.add_event_type_enrichment and args.set_event_type:
+        parser.error("--add-event-type-enrichment and --set-event-type both write event_type: choose one")
     if args.event_type_report and not args.set_event_type:
         parser.error("--event-type-report requires --set-event-type")
     if (args.add_magnitude_run or args.set_preferred_magnitude) and not args.magnitude_run_id:
