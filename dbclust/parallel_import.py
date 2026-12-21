@@ -48,7 +48,8 @@ def deduplicate_cross_partition_events(
     Two events are duplicates if their manual picks share >= min_shared_catalog_ids
     distinct source_event_id values. The survivor is the event whose first pick is
     the earliest (i.e. the job that saw the most picks). The loser is deleted via
-    CASCADE.
+    CASCADE. An event is deleted only as the duplicate of an event that stays: in
+    a chain A-B-C where A and C share nothing, A and C are kept and B is deleted.
 
     When the span between the earliest and latest pick (across both events'
     picks) exceeds overlap_window_s, the survivor's localisation may be
@@ -171,25 +172,42 @@ def deduplicate_cross_partition_events(
     """, event_ids_involved)
     ev_pickspan = {row[0]: (row[1], row[2]) for row in cursor.fetchall()}
 
-    # Pure-Python loop: winner/loser selection + span check
-    losers = []
+    # Survivor selection. Ranking: earliest first pick, then more phases, then
+    # event_id (the old pairwise rule: on a full tie the smaller id won).
+    # Events are taken best first: one not already removed is kept, and its
+    # duplicates not yet decided are removed. So every removed event shares
+    # picks with an event that stays. Deciding each pair on its own deleted
+    # C in a chain A-B-C (A beats B, B beats C) although B was deleted too
+    # and A and C share nothing: C may be another earthquake that B bridged.
+    def rank(ev):
+        fp, _, nph = ev_info.get(ev, (None, None, 0))
+        return (fp or "", -(nph or 0), ev)
+
+    neighbours: dict = defaultdict(dict)   # event_id → {duplicate event_id: n_shared}
     for ev1, ev2, n_shared in pairs:
-        fp1, t1, nph1 = ev_info.get(ev1, (None, None, 0))
-        fp2, t2, nph2 = ev_info.get(ev2, (None, None, 0))
+        neighbours[ev1][ev2] = n_shared
+        neighbours[ev2][ev1] = n_shared
 
-        # Earliest first pick wins; on a tie, the event with more phases
-        # (with "<=" the tie-break was never reached: ev1 always won).
-        if (fp1 or "") < (fp2 or "") or (fp1 == fp2 and (nph1 or 0) >= (nph2 or 0)):
-            winner, loser = ev1, ev2
-            t_winner, nph_winner, fp_winner = t1, nph1, fp1
-            fp_loser, nph_loser = fp2, nph2
-        else:
-            winner, loser = ev2, ev1
-            t_winner, nph_winner, fp_winner = t2, nph2, fp2
-            fp_loser, nph_loser = fp1, nph1
+    kept: set = set()
+    decisions = []                         # (winner, loser, n_shared)
+    removed: set = set()
+    for ev in sorted(neighbours, key=rank):
+        if ev in removed:
+            continue
+        kept.add(ev)
+        for other in sorted(neighbours[ev], key=rank):
+            if other not in kept and other not in removed:
+                removed.add(other)
+                decisions.append((ev, other, neighbours[ev][other]))
 
-        min1, max1 = ev_pickspan.get(ev1, (None, None))
-        min2, max2 = ev_pickspan.get(ev2, (None, None))
+    # Report + span check of each (survivor, removed) pair
+    losers = []
+    for winner, loser, n_shared in decisions:
+        fp_winner, t_winner, nph_winner = ev_info.get(winner, (None, None, 0))
+        fp_loser, _, nph_loser = ev_info.get(loser, (None, None, 0))
+
+        min1, max1 = ev_pickspan.get(winner, (None, None))
+        min2, max2 = ev_pickspan.get(loser, (None, None))
         first_pick_union = min(filter(None, [min1, min2]), default=None)
         last_pick_union  = max(filter(None, [max1, max2]), default=None)
 

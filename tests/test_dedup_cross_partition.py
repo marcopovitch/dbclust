@@ -67,3 +67,61 @@ def test_dedup_deletes_children_of_removed_event():
         """
     ).fetchone()[0]
     assert orphans == 0
+
+
+def _add_event(conn, ev, origin_time, picks):
+    """picks: (source_event_id or None, mode, station, phase, time)."""
+    conn.execute("INSERT INTO events VALUES (?)", (ev,))
+    conn.execute("INSERT INTO origins VALUES (?, ?, ?, 10)", (f"o_{ev}", ev, origin_time))
+    for i, (src, mode, sta, phase, t) in enumerate(picks):
+        conn.execute("INSERT INTO picks VALUES (?, ?, ?, ?, ?, ?, ?)", (f"p_{ev}_{i}", ev, src, mode, sta, phase, t))
+
+
+def _auto(stations, second):
+    return [(None, "automatic", s, "P", f"2020-01-01T00:00:{second + i:02d}") for i, s in enumerate(stations)]
+
+
+def _remaining(conn):
+    return sorted(r[0] for r in conn.execute("SELECT event_id FROM events"))
+
+
+def test_chain_keeps_the_event_bridged_by_a_removed_one():
+    """A-B share catalog ids, B-C share automatic picks, A-C nothing.
+
+    Pair by pair, A beat B and B beat C: both were deleted although C shares
+    nothing with the survivor A (C may be another earthquake B bridged).
+    """
+    conn = make_db()                                        # ev_a (first pick :00) and ev_b (:01)
+    shared_bc = _auto(("X0", "X1", "X2"), 40)
+    conn.executemany("INSERT INTO picks VALUES (?, 'ev_b', ?, ?, ?, ?, ?)",
+                     [(f"pb{i}", *p) for i, p in enumerate(shared_bc)])
+    _add_event(conn, "ev_c", "2020-01-01T00:00:30",
+               shared_bc + [(None, "automatic", "Y", "S", "2020-01-01T00:00:35")])
+    conn.commit()
+
+    result = deduplicate_cross_partition_events(conn)
+
+    assert _remaining(conn) == ["ev_a", "ev_c"]
+    assert result["n_removed"] == 1
+    assert [(p["kept"]["event_id"], p["removed"]["event_id"]) for p in result["removed_pairs"]] == [("ev_a", "ev_b")]
+    assert conn.execute("SELECT COUNT(*) FROM picks WHERE event_id = 'ev_c'").fetchone()[0] == 4
+
+
+def test_triangle_keeps_only_the_best_event():
+    """Same earthquake seen by three jobs: each pair shares picks, one event stays."""
+    conn = make_db()
+    conn.execute("DELETE FROM picks")
+    conn.execute("DELETE FROM origins")
+    conn.execute("DELETE FROM events")
+    shared = _auto(("X0", "X1", "X2"), 10)
+    for ev, first in (("ev_a", 0), ("ev_b", 3), ("ev_c", 5)):
+        _add_event(conn, ev, "2020-01-01T00:00:00",
+                   shared + [(None, "automatic", f"F{ev}", "P", f"2020-01-01T00:00:{first:02d}")])
+    conn.commit()
+
+    result = deduplicate_cross_partition_events(conn)
+
+    assert _remaining(conn) == ["ev_a"]
+    assert result["n_removed"] == 2
+    assert {(p["kept"]["event_id"], p["removed"]["event_id"]) for p in result["removed_pairs"]} == {
+        ("ev_a", "ev_b"), ("ev_a", "ev_c")}
