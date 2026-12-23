@@ -1205,6 +1205,7 @@ def dbclust2pyocto(
                 pick_err_hard=associator_cfg.ps_coherence_pick_err_hard,
                 pick_err_soft=associator_cfg.ps_coherence_pick_err_soft,
                 external_candidates=pre_filter_unassigned,
+                keep_manual=associator_cfg.ps_coherence_keep_manual,
             )
             cleaned_clusters.append(kept)
             ps_incoherent_dropped_ids.update(id(p) for p in dropped)
@@ -2630,6 +2631,7 @@ def filter_incoherent_ps_pairs(
     pick_err_hard: float = 0.5,
     pick_err_soft: float = 1.0,
     external_candidates: Optional[List[Phase]] = None,
+    keep_manual: bool = True,
 ) -> Tuple[List[Phase], List[Phase]]:
     """Drop same-station P/S picks whose local S-P delay is incompatible with
     the station's distance to a PyOcto event origin.
@@ -2673,7 +2675,10 @@ def filter_incoherent_ps_pairs(
     that station by coincidence. Only a shared event_id proves the two picks
     are really a pair; on a mismatch the *assigned* pick alone is dropped
     (the external candidate was never claimed by this origin, so there is
-    nothing else to drop from it here).
+    nothing else to drop from it here), unless `keep_manual` is set and
+    either pick is manual: human-validated catalog picks are then kept (they
+    are evidence of a real catalog event, and the mismatch may only reflect
+    a wrong PyOcto assignment — 2026-12-23, ISTerre2017wmmfkh).
 
     Returns (kept, dropped) — `kept`/`dropped` only ever contain picks from
     `cluster_phases`, never from `external_candidates`.
@@ -2763,14 +2768,23 @@ def filter_incoherent_ps_pairs(
                     if mismatch is None:
                         continue
                     sp_observed, sp_min, sp_max, epi_km = mismatch
+                    manual = keep_manual and (
+                        pick.evaluation == "manual"
+                        or ext_pick.evaluation == "manual"
+                    )
                     logger.info(
                         f"P-S coherence (hard, external): {station_code} "
                         f"S-P observed={sp_observed:.2f}s, expected "
                         f"{sp_min:.2f}-{sp_max:.2f}s at epi {epi_km:.0f}km "
                         f"(event_id={pick.event_id}) -> "
-                        "dropping assigned pick."
+                        + (
+                            "manual catalog pick kept (not dropped)."
+                            if manual
+                            else "dropping assigned pick."
+                        )
                     )
-                    dropped_ids.add(id(pick))
+                    if not manual:
+                        dropped_ids.add(id(pick))
                     break
 
     kept, dropped = [], []

@@ -1387,6 +1387,15 @@ class Associator:
     ps_coherence_pick_err_hard: float = 0.5
     # Absolute S-P pick error (s) for unconfirmed/automatic pairs
     ps_coherence_pick_err_soft: float = 1.0
+    # On the "hard, external" P-S coherence check (filter_incoherent_ps_pairs
+    # pass 2), keep manual catalog picks instead of dropping them on a
+    # geometric mismatch. Manual picks are human-validated evidence of a real
+    # catalog event: dropping them against a possibly wrong PyOcto origin
+    # destroyed the evidence of ISTerre2017wmmfkh (2026-12-23, cannibalized
+    # by a phantom origin 38 s early and 150 km away; the 2 manual P picks
+    # were dropped, the real event never formed). Set to False to restore
+    # the historical drop behavior (A/B bench comparisons).
+    ps_coherence_keep_manual: bool = True
     # PyOcto splits a cluster's picks into time blocks of this length (s) and
     # processes them in parallel (n_threads). PyOcto's default (1200 s) is
     # longer than any DBClust window (~850 s), so each cluster is one block
