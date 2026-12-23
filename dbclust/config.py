@@ -578,11 +578,17 @@ class ClusterConfig:
     eventid_shared_min_picks_per_cluster: Optional[int] = None
     # Event-ID merge guard: minimum number of distinct shared event_ids.
     eventid_shared_min_distinct_ids: int = 2
-    # Event-ID merge guard on PyOcto clusters: refuse a merge driven by a shared
-    # event_id only (fewer than min_picks_common common picks) when the pseudo
-    # travel time between the two PyOcto prelocations,
-    # sqrt(dt_origin^2 + (epicentral_distance / average_velocity)^2), exceeds
-    # this value (s). None = disabled.
+    # Event-ID merge guard on PyOcto clusters, for a merge driven by a shared
+    # event_id only (fewer than min_picks_common common picks):
+    # - refused when the picks are moveout-INCOMPATIBLE, whatever the
+    #   prelocation separation (two clusters whose picks cannot come from a
+    #   single wavefront are distinct earthquakes; co-located repeaters have
+    #   close prelocations but incompatible moveout -- without this veto one
+    #   mis-associated catalog pick merges two distinct events);
+    # - otherwise refused when the pseudo travel time between the two PyOcto
+    #   prelocations, sqrt(dt_origin^2 + (epicentral_distance /
+    #   average_velocity)^2), exceeds this value (s), unless the picks are
+    #   moveout-compatible. None = disabled.
     # Not comparable with max_search_dist: that one bounds the pseudo travel
     # time between two *picks*, which spread over the network aperture, hence
     # a large value. Two prelocations of the same earthquake only differ by the
@@ -596,7 +602,9 @@ class ClusterConfig:
     # The overrule needs at least eventid_merge_moveout_min_picks checkable
     # picks on each side and a fraction of compatible pairs of at least
     # eventid_merge_moveout_min_fraction; otherwise the refusal stands.
-    # The moveout never vetoes a merge whose prelocations are close.
+    # Symmetrically, a close prelocation is not proof of one earthquake:
+    # moveout-INCOMPATIBLE picks veto the merge even when the prelocations
+    # are close (co-located repeaters).
     eventid_merge_moveout_min_fraction: float = 0.95  # 0.9 re-merged 3 real events (validated on 52 windows)
     eventid_merge_moveout_min_picks: int = 3
     eventid_merge_moveout_vp: float = 6.0  # km/s, P bound (independent from leiden_vp)

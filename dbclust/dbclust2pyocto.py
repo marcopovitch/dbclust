@@ -1836,10 +1836,16 @@ class EventIdMergeGuard:
     """Guard on PyOcto cluster merges driven by a shared event_id only.
 
     Decision (see ClusterConfig.eventid_merge_* for the parameters):
-      - prelocations close (pseudo travel time <= max_tt_s) or missing: merge;
+      - picks moveout-incompatible (verdict MOVEOUT_INCOMPATIBLE): refuse,
+        whatever the prelocation separation. Two clusters whose picks cannot
+        come from a single wavefront are distinct earthquakes; co-located
+        repeaters are the typical case (prelocations close, tt small, but
+        cross-pair delays exceed d/v). Without this veto a single
+        mis-associated catalog pick merges two distinct events.
+      - otherwise, prelocations close (pseudo travel time <= max_tt_s) or
+        missing: merge;
       - prelocations far: merge only if the picks are moveout-compatible
-        (verdict MOVEOUT_COMPATIBLE), refuse otherwise. The moveout never
-        vetoes a merge whose prelocations are close.
+        (verdict MOVEOUT_COMPATIBLE), refuse otherwise.
     """
 
     max_tt_s: float
@@ -1863,17 +1869,25 @@ class EventIdMergeGuard:
         return MOVEOUT_INCOMPATIBLE, details
 
     def decide(self, c1, c2, preloc1, preloc2) -> Tuple[bool, str]:
-        """(merge allowed, details for the log)."""
+        """(merge allowed, details for the log).
+
+        The moveout verdict is computed for every event-id-only merge and is
+        decisive when INCOMPATIBLE (see the class docstring); otherwise the
+        prelocation pseudo-TT decides as before. A missing prelocation keeps
+        the historical always-merge shortcut.
+        """
         sep = preloc_pseudo_tt(preloc1, preloc2, self.average_velocity)
         if sep is None:
             return True, "no prelocation"
         dist_km, dt_s, tt_s = sep
         details = f"preloc dist: {dist_km:.1f} km, dt: {dt_s:.1f} s, tt: {tt_s:.1f} s"
+        verdict, moveout = self.moveout_verdict(c1, c2)
+        details += f"; {moveout}: {verdict}"
+        if verdict == MOVEOUT_INCOMPATIBLE:
+            return False, details + f" (max {self.max_tt_s} s)"
         if tt_s <= self.max_tt_s:
             return True, details
-        verdict, moveout = self.moveout_verdict(c1, c2)
-        details += f" (max {self.max_tt_s} s); {moveout}: {verdict}"
-        return verdict == MOVEOUT_COMPATIBLE, details
+        return verdict == MOVEOUT_COMPATIBLE, details + f" (max {self.max_tt_s} s)"
 
 
 def eventid_merge_guard_from(myclust) -> Optional[EventIdMergeGuard]:

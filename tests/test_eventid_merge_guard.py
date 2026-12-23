@@ -134,11 +134,47 @@ def test_moveout_s_against_p_is_undetermined():
 
 # --- decision table ---------------------------------------------------------
 
-def test_decision_close_preloc_merges_even_if_incompatible():
+def test_decision_close_preloc_incompatible_moveout_refuses():
+    """The moveout vetoes a merge whose prelocations are close: two clusters
+    whose picks cannot come from a single wavefront are distinct earthquakes,
+    whatever the prelocation separation."""
     a = _event(6, 45.0, 6.0, T0)
     b = _event(4, 45.0, 6.1, T0 + 60, start=10)
+    allowed, details = _guard().decide(a, b, *CLOSE)
+    assert not allowed and MOVEOUT_INCOMPATIBLE in details
+
+
+def test_decision_co_located_repeaters_refused():
+    """sihex2017BV40XINmLg (2017-11-17 21:24, found 2026-12-23): E1 and E2 at
+    the same place, 11.5 s apart. Prelocations 0 km / dt 11.5 s give
+    tt = 11.5 s < max_tt_s, so the old guard merged them on one shared
+    event_id pick; the moveout of two distinct wavefronts is incompatible
+    and now vetoes the merge."""
+    a = _event(6, 45.0, 6.0, T0)
+    b = _event(4, 45.0, 6.05, T0 + 11.5, start=10)
+    repeaters = (_preloc(45.0, 6.0, T0), _preloc(45.001, 6.001, T0 + 11.5))
+    _, _, tt_s = preloc_pseudo_tt(*repeaters, 5.0)
+    assert tt_s < 30.0
+    allowed, details = _guard().decide(a, b, *repeaters)
+    assert not allowed and MOVEOUT_INCOMPATIBLE in details
+
+
+def test_decision_close_preloc_compatible_still_merges():
+    """Fragments of one earthquake: close prelocations and moveout-compatible
+    picks still merge."""
+    a = _event(6, 45.0, 6.0, T0)
+    b = _event(4, 45.0, 6.5, T0, start=10)
     allowed, _ = _guard().decide(a, b, *CLOSE)
-    assert allowed  # the moveout never vetoes a close prelocation
+    assert allowed
+
+
+def test_decision_close_preloc_undetermined_still_merges():
+    """Too few checkable picks to judge: the historical close-preloc merge
+    stands (the veto needs a firm INCOMPATIBLE verdict)."""
+    a = _event(8, 45.0, 6.0, T0)
+    b = _event(2, 45.0, 6.5, T0 + 60, start=10)
+    allowed, _ = _guard().decide(a, b, *CLOSE)
+    assert allowed
 
 
 def test_decision_missing_preloc_merges():
@@ -184,6 +220,22 @@ def test_cluster_merge_far_but_compatible_is_kept():
     big, small = _two_clusters_sharing_an_event_id(0)
     merged, _ = cluster_merge([list(big), list(small)], list(FAR), 2,
                               eventid_shared_min_distinct_ids=1, guard=_guard())
+    assert len(merged) == 1
+
+
+def test_cluster_merge_co_located_repeaters_are_refused():
+    """The sihex2017BV40XINmLg bug at the cluster_merge level: two clusters
+    sharing one event_id, prelocations ~0 km / 11.5 s apart (tt < max_tt_s),
+    moveout incompatible -> not merged. With the guard disabled the historical
+    behaviour (merged) is kept."""
+    big = _event(6, 45.0, 6.0, T0, event_id="E1", agency="RENASS")
+    small = _event(4, 45.0, 6.05, T0 + 11.5, event_id="E1", agency="RENASS", start=10)
+    repeaters = [_preloc(45.0, 6.0, T0), _preloc(45.001, 6.001, T0 + 11.5)]
+    merged, _ = cluster_merge([list(big), list(small)], repeaters, 2,
+                              eventid_shared_min_distinct_ids=1, guard=_guard())
+    assert len(merged) == 2
+    merged, _ = cluster_merge([list(big), list(small)], repeaters, 2,
+                              eventid_shared_min_distinct_ids=1, guard=None)
     assert len(merged) == 1
 
 
