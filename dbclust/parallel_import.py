@@ -359,33 +359,35 @@ def detect_suspicious_duplicates(
             ev_picks[ev].append((sta, phase or '', ptime, mode))
 
     # Step 2: for each candidate pair, count stations with auto/manual conflict in memory
-    suspicious = []
-    for ev1, ev2, t1, t2, lat1, lon1, ph1, lat2, lon2, ph2, dt_s, dist_km in origin_pairs:
-        picks1 = ev_picks.get(ev1, [])
-        picks2 = ev_picks.get(ev2, [])
-
-        # Build lookup: (station, phase) → times for auto picks in ev1
-        auto1: dict = defaultdict(list)
-        for sta, phase, ptime, mode in picks1:
+    def _conflict_stations(auto_picks, manual_picks) -> set:
+        """Stations where a manual pick lies within max_pick_dt_s of an automatic pick of the same phase."""
+        auto: dict = defaultdict(list)    # (station, phase) → times of the automatic picks
+        for sta, phase, ptime, mode in auto_picks:
             if mode == 'automatic':
-                auto1[(sta, phase)].append(ptime)
-
-        # Count stations where ev2 has a manual pick close to ev1's auto pick
-        n_conflict = 0
-        seen_stations = set()
-        for sta, phase, ptime, mode in picks2:
-            if mode != 'manual' or sta in seen_stations:
+                auto[(sta, phase)].append(ptime)
+        stations = set()
+        for sta, phase, ptime, mode in manual_picks:
+            if mode != 'manual' or sta in stations:
                 continue
-            for t_auto in auto1.get((sta, phase), []):
+            for t_auto in auto.get((sta, phase), []):
                 try:
                     delta = abs((datetime.fromisoformat(ptime.replace("Z", "+00:00")) -
                                  datetime.fromisoformat(t_auto.replace("Z", "+00:00"))).total_seconds())
                 except Exception:
                     delta = abs(float(ptime) - float(t_auto)) if ptime and t_auto else 999
                 if delta < max_pick_dt_s:
-                    n_conflict += 1
-                    seen_stations.add(sta)
+                    stations.add(sta)
                     break
+        return stations
+
+    suspicious = []
+    for ev1, ev2, t1, t2, lat1, lon1, ph1, lat2, lon2, ph2, dt_s, dist_km in origin_pairs:
+        picks1 = ev_picks.get(ev1, [])
+        picks2 = ev_picks.get(ev2, [])
+        # Both orientations: the automatic picks may be in either event (the
+        # pair order is only event_id order, so checking ev1 automatic vs ev2
+        # manual missed the conflict whenever the manual event had the smaller id).
+        n_conflict = len(_conflict_stations(picks1, picks2) | _conflict_stations(picks2, picks1))
 
         if n_conflict < min_conflict_stations:
             continue

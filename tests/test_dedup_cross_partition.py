@@ -125,3 +125,27 @@ def test_triangle_keeps_only_the_best_event():
     assert result["n_removed"] == 2
     assert {(p["kept"]["event_id"], p["removed"]["event_id"]) for p in result["removed_pairs"]} == {
         ("ev_a", "ev_b"), ("ev_a", "ev_c")}
+
+
+def test_suspicious_duplicates_found_in_both_orientations():
+    """The automatic picks may be in either event of the pair (pairs are ordered by event_id)."""
+    from dbclust.parallel_import import detect_suspicious_duplicates
+
+    for auto_ev, manual_ev in (("evA", "evB"), ("evB", "evA")):
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            """
+            CREATE TABLE picks (event_id, station_name, phase_hint, pick_time, evaluation_mode);
+            CREATE TABLE origins (event_id, time, latitude, longitude, used_phase_count, preferred);
+            """
+        )
+        conn.executemany("INSERT INTO origins VALUES (?,?,?,?,?,?)", [
+            ("evA", "2014-07-09T10:00:00Z", 48.00, 7.00, 9, 1),
+            ("evB", "2014-07-09T10:00:02Z", 48.01, 7.01, 8, 1),
+        ])
+        for sta in ("S1", "S2"):
+            conn.execute("INSERT INTO picks VALUES (?,?,'P','2014-07-09T10:00:05.0Z','automatic')", (auto_ev, sta))
+            conn.execute("INSERT INTO picks VALUES (?,?,'P','2014-07-09T10:00:05.1Z','manual')", (manual_ev, sta))
+
+        suspicious = detect_suspicious_duplicates(conn)
+        assert [s["n_conflict_stations"] for s in suspicious] == [2], (auto_ev, manual_ev)
