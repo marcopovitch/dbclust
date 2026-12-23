@@ -4207,6 +4207,169 @@ def apply_spectrocnn_event_type(
     return result
 
 
+# Columns of events written by set_event_type, as an event_type decisions CSV holds them
+# (dbclust-postproc `postproc event-type decide`).
+SET_EVENT_TYPE_COLUMNS = (
+    "event_type", "event_type_source", "event_type_consensus", "event_type_certainty",
+    "event_type_agencies_json", "spectrocnn_run_id", "spectrocnn_class", "spectrocnn_noise_rule",
+    "spectrocnn_fake_reason", "spectrocnn_doubt_reason", "spectrocnn_probability", "spectrocnn_certainty",
+    "spectrocnn_station_count",
+)
+EVENT_TYPE_CERTAINTIES = ("known", "suspected")
+
+
+def _decisions_errors(df: pd.DataFrame, cursor: sqlite3.Cursor) -> list[str]:
+    """Reasons to refuse a decisions table (empty list: it can be written)."""
+    from obspy.core.event.header import EventType
+
+    errors = []
+    dup = df["event_id"][df["event_id"].duplicated()]
+    if len(dup):
+        errors.append(f"{len(dup)} duplicated event_id, e.g. {dup.iloc[0]}")
+    known_types = set(EventType)
+    bad = sorted(set(df["event_type"].dropna()) - known_types)
+    if bad:
+        errors.append(f"event_type not in QuakeML: {bad}")
+    bad = sorted(set(df["event_type_certainty"].dropna()) - set(EVENT_TYPE_CERTAINTIES))
+    if bad:
+        errors.append(f"event_type_certainty not in {EVENT_TYPE_CERTAINTIES}: {bad}")
+    n_bad_json, bad_agency_types = 0, set()
+    for v in df["event_type_agencies_json"].dropna():
+        try:
+            agencies = json.loads(v)
+        except ValueError:
+            agencies = None
+        if not isinstance(agencies, dict):
+            n_bad_json += 1
+            continue
+        # every agency value becomes a row of event_type_agencies: it must be a QuakeML event type
+        bad_agency_types.update(json.dumps(t) for t in agencies.values()
+                                if not isinstance(t, str) or t not in known_types)
+    if n_bad_json:
+        errors.append(f"{n_bad_json} event_type_agencies_json values are not a JSON object")
+    if bad_agency_types:
+        errors.append(f"event_type_agencies_json agency types not in QuakeML: {sorted(bad_agency_types)}")
+    runs = {r[0] for r in cursor.execute("SELECT run_id FROM spectrocnn_runs")}
+    bad = sorted(set(df["spectrocnn_run_id"].dropna()) - runs)
+    if bad:
+        errors.append(f"spectrocnn_run_id not in spectrocnn_runs: {bad}")
+    return errors
+
+
+def set_event_type(
+    conn: sqlite3.Connection,
+    decisions_csv: str,
+    dry_run: bool = True,
+    report_csv: Optional[str] = None,
+) -> dict:
+    """Write event_type decisions made elsewhere into events; decides nothing (dry run by default).
+
+    `decisions_csv` holds one row per event: `event_id` and every column of SET_EVENT_TYPE_COLUMNS (other
+    columns are ignored). Each listed event gets these columns exactly as given, an empty cell writing NULL;
+    events not listed are left alone. The table event_type_agencies of a listed event is rebuilt from its
+    event_type_agencies_json ({agency: event_type}). Refused as a whole, before any write, if an event_id is
+    duplicated or not in the database, or a value is invalid (event_type outside QuakeML's list, certainty not
+    known/suspected, JSON not an object or an agency type outside QuakeML's list, spectrocnn_run_id not imported).
+    The report CSV is written before the commit, so a report that cannot be written leaves the database unchanged.
+    """
+    df = pd.read_csv(decisions_csv, dtype=str, keep_default_na=False, na_values=[""])
+    missing = [c for c in ("event_id", *SET_EVENT_TYPE_COLUMNS) if c not in df.columns]
+    if missing:
+        raise ValueError(f"{decisions_csv}: missing columns {missing}")
+    df = df[["event_id", *SET_EVENT_TYPE_COLUMNS]]
+    for c in ("spectrocnn_probability", "spectrocnn_certainty"):
+        df[c] = pd.to_numeric(df[c], errors="raise")
+    df["spectrocnn_station_count"] = pd.to_numeric(df["spectrocnn_station_count"], errors="raise").astype("Int64")
+    df = df.astype(object).where(df.notna(), None)
+
+    cursor = conn.cursor()
+    errors = _decisions_errors(df, cursor)
+    if errors:
+        raise ValueError(f"{decisions_csv}: " + "; ".join(errors))
+
+    agency_rows = []
+    for e, j in zip(df["event_id"], df["event_type_agencies_json"]):
+        if j is not None:
+            agency_rows.extend((e, a, t) for a, t in json.loads(j).items())
+    sets = ", ".join(f"{c} = d.{c}" for c in SET_EVENT_TYPE_COLUMNS)
+    try:
+        cursor.execute("BEGIN TRANSACTION")
+        cursor.execute("DROP TABLE IF EXISTS temp.event_type_decisions")
+        cursor.execute(
+            "CREATE TEMP TABLE event_type_decisions (event_id TEXT PRIMARY KEY, "
+            + ", ".join(SET_EVENT_TYPE_COLUMNS) + ")"
+        )
+        cursor.executemany(
+            f"INSERT INTO temp.event_type_decisions VALUES ({', '.join('?' * (1 + len(SET_EVENT_TYPE_COLUMNS)))})",
+            df.itertuples(index=False, name=None),
+        )
+        unknown = cursor.execute(
+            "SELECT COUNT(*), MIN(d.event_id) FROM temp.event_type_decisions d "
+            "LEFT JOIN events e ON e.event_id = d.event_id WHERE e.event_id IS NULL"
+        ).fetchone()
+        if unknown[0]:
+            raise ValueError(f"{decisions_csv}: {unknown[0]} event_id not in the database, e.g. {unknown[1]}")
+        before = {(r[0] or "NULL"): r[1]
+                  for r in cursor.execute("SELECT event_type, COUNT(*) FROM events GROUP BY event_type")}
+        changes = pd.read_sql_query(
+            """SELECT e.event_id, e.event_type AS old_event_type, d.event_type AS new_event_type,
+                      e.event_type_source AS old_source, d.event_type_source AS new_source
+               FROM events e JOIN temp.event_type_decisions d ON d.event_id = e.event_id
+               WHERE e.event_type IS NOT d.event_type""",
+            conn,
+        )
+        # Written before the commit: a report that cannot be written leaves the database unchanged.
+        if report_csv:
+            changes.to_csv(report_csv, index=False)
+        cursor.execute(f"UPDATE events SET {sets} FROM temp.event_type_decisions d "
+                       "WHERE events.event_id = d.event_id")
+        cursor.execute(
+            "DELETE FROM event_type_agencies WHERE event_id IN (SELECT event_id FROM temp.event_type_decisions)"
+        )
+        cursor.executemany(
+            "INSERT INTO event_type_agencies (event_id, agency_name, event_type) VALUES (?, ?, ?)", agency_rows
+        )
+        cursor.execute("DROP TABLE temp.event_type_decisions")
+        if dry_run:
+            conn.rollback()
+        else:
+            conn.commit()
+    except Exception as e:
+        logger.error(f"Error in set_event_type: {e}")
+        try:
+            conn.rollback()
+        except Exception as rollback_error:
+            logger.error(f"Error during rollback: {rollback_error}")
+        raise
+
+    crosstab = (changes.assign(old=changes["old_event_type"].fillna("NULL"),
+                               new=changes["new_event_type"].fillna("NULL"))
+                .groupby(["old", "new"]).size().to_dict())
+    # Every listed event_id exists and is unique (checked above): derive the counts instead of rescanning events.
+    not_listed = sum(before.values()) - len(df)
+    after = dict(before)
+    for (old, new), c in crosstab.items():
+        after[old] -= c
+        after[new] = after.get(new, 0) + c
+    after = {t: c for t, c in after.items() if c}
+    result = {
+        "dry_run": dry_run,
+        "decisions": len(df),
+        "events_not_listed": not_listed,
+        "n_changed": len(changes),
+        "event_type_before": before,
+        "event_type_after": after,
+        "crosstab": crosstab,
+        "event_type_agencies_rows": len(agency_rows),
+    }
+    print(f"  set event_type ({'DRY RUN, nothing written' if dry_run else 'committed'}) from {decisions_csv}:")
+    print(f"    {len(df)} events written, {not_listed} not listed (left alone), "
+          f"{len(changes)} event_type changes, {len(agency_rows)} event_type_agencies rows")
+    for (old, new), c in sorted(crosstab.items(), key=lambda x: -x[1]):
+        print(f"      {old} -> {new}: {c}")
+    return result
+
+
 def add_compute_localization_quality(conn: sqlite3.Connection) -> None:
     """
     Compute localization quality info and add it to the event table.
@@ -4785,6 +4948,7 @@ def apply_database_enhancements(args) -> None:
                 args.add_silence_score,
                 args.add_spectrocnn_run,
                 args.apply_spectrocnn_event_type,
+                args.set_event_type,
                 args.add_magnitude_run,
                 args.set_preferred_magnitude,
                 args.add_noise_score,
@@ -4843,6 +5007,8 @@ def apply_database_enhancements(args) -> None:
                     import_traces=not args.no_spectrocnn_traces,
                 )
             if args.apply_spectrocnn_event_type:
+                logger.warning("--apply-spectrocnn-event-type is deprecated: decide event_type with "
+                               "dbclust-postproc (postproc event-type decide) and write it with --set-event-type")
                 print("Applying spectrocnn event_type...")
                 apply_spectrocnn_event_type(
                     conn,
@@ -4854,6 +5020,14 @@ def apply_database_enhancements(args) -> None:
                 )
                 if args.commit_event_type:
                     print_discrimination_stats(conn)
+            if args.set_event_type:
+                print("Setting event_type from a decisions CSV...")
+                set_event_type(
+                    conn,
+                    args.set_event_type,
+                    dry_run=not args.commit_event_type,
+                    report_csv=args.event_type_report,
+                )
 
             if args.add_localization_quality:
                 print("Computing localization quality...")
@@ -4932,6 +5106,7 @@ def apply_database_enhancements(args) -> None:
                     args.add_silence_score,
                     args.add_spectrocnn_run,
                     args.apply_spectrocnn_event_type,
+                    args.set_event_type,
                     args.add_magnitude_run,
                     args.set_preferred_magnitude,
                     args.add_noise_score,
@@ -5365,7 +5540,8 @@ def parse_arguments() -> argparse.Namespace:
     )
     enhancement_group.add_argument(
         "--apply-spectrocnn-event-type", action="store_true",
-        help="Step B: write the spectrocnn v20 class into events (dry run unless "
+        help="Deprecated: use --set-event-type with the decisions of dbclust-postproc "
+        "(`postproc event-type decide`). Step B: write the spectrocnn v20 class into events (dry run unless "
         "--commit-event-type). Run it AFTER --add-event-type-enrichment, which overwrites "
         "event_type with the old 2-class SPECTROCNN value.",
     )
@@ -5383,8 +5559,18 @@ def parse_arguments() -> argparse.Namespace:
         "2-class model.",
     )
     enhancement_group.add_argument(
+        "--set-event-type", type=validate_file_exists, metavar="DECISIONS_CSV",
+        help="Write event_type decisions made elsewhere (dbclust-postproc `postproc event-type decide`): "
+        "for every event of the CSV, event_type*, spectrocnn_* columns and event_type_agencies rows exactly "
+        "as given; decides nothing. Dry run unless --commit-event-type.",
+    )
+    enhancement_group.add_argument(
+        "--event-type-report", metavar="CSV",
+        help="With --set-event-type: write one row per event whose event_type changes.",
+    )
+    enhancement_group.add_argument(
         "--commit-event-type", action="store_true",
-        help="With --apply-spectrocnn-event-type: actually write (default: dry run).",
+        help="With --apply-spectrocnn-event-type or --set-event-type: actually write (default: dry run).",
     )
     enhancement_group.add_argument(
         "--spectrocnn-report", metavar="CSV",
@@ -5505,8 +5691,14 @@ def parse_arguments() -> argparse.Namespace:
 
     if (args.add_spectrocnn_run or args.apply_spectrocnn_event_type) and not args.spectrocnn_run_id:
         parser.error("--spectrocnn-run-id is required with --add-spectrocnn-run and --apply-spectrocnn-event-type")
-    if args.commit_event_type and not args.apply_spectrocnn_event_type:
-        parser.error("--commit-event-type requires --apply-spectrocnn-event-type")
+    if args.commit_event_type and not (args.apply_spectrocnn_event_type or args.set_event_type):
+        parser.error("--commit-event-type requires --apply-spectrocnn-event-type or --set-event-type")
+    if args.apply_spectrocnn_event_type and args.set_event_type:
+        parser.error("--apply-spectrocnn-event-type and --set-event-type both write event_type: choose one")
+    if args.add_event_type_enrichment and args.set_event_type:
+        parser.error("--add-event-type-enrichment and --set-event-type both write event_type: choose one")
+    if args.event_type_report and not args.set_event_type:
+        parser.error("--event-type-report requires --set-event-type")
     if (args.add_magnitude_run or args.set_preferred_magnitude) and not args.magnitude_run_id:
         parser.error("--magnitude-run-id is required with --add-magnitude-run and --set-preferred-magnitude")
     if args.commit_magnitude and not (args.add_magnitude_run or args.set_preferred_magnitude):
@@ -5552,6 +5744,7 @@ def parse_arguments() -> argparse.Namespace:
                 args.add_silence_score,
                 args.add_spectrocnn_run,
                 args.apply_spectrocnn_event_type,
+                args.set_event_type,
                 args.add_magnitude_run,
                 args.set_preferred_magnitude,
                 args.add_noise_score,
@@ -5764,6 +5957,7 @@ def main():
             args.add_silence_score,
             args.add_spectrocnn_run,
             args.apply_spectrocnn_event_type,
+            args.set_event_type,
             args.add_magnitude_run,
             args.set_preferred_magnitude,
             args.add_noise_score,
@@ -5824,6 +6018,7 @@ def main():
             "add_silence_score": args.add_silence_score,
             "add_spectrocnn_run": args.add_spectrocnn_run,
             "apply_spectrocnn_event_type": args.apply_spectrocnn_event_type,
+            "set_event_type": args.set_event_type,
             "add_magnitude_run": args.add_magnitude_run,
             "set_preferred_magnitude": args.set_preferred_magnitude,
             "add_noise_score": args.add_noise_score,
