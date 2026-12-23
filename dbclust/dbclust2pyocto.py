@@ -1345,7 +1345,10 @@ def dbclust2pyocto(
             # before returning — myclust.preloc may be None (no PyOcto prelocs
             # were ever produced on this path), in which case there is nothing
             # for the fusion to keep aligned, so skip it.
-            if _apply_moveout_refusion(myclust, myclust.clusters, myclust.preloc):
+            if _apply_moveout_refusion(
+                myclust, myclust.clusters, myclust.preloc,
+                associator_cfg.pick_match_tolerance,
+            ):
                 myclust.n_clusters = len(myclust.clusters)
             return myclust
         return None
@@ -1408,7 +1411,10 @@ def dbclust2pyocto(
         # same list object as newclust.clusters (assigned above; aggregate mutates
         # it in place and never changes the cluster count), so fusing it and
         # refreshing n_clusters yields a valid, fragment-free partial.
-        n_fused = _apply_moveout_refusion(myclust, pyocto_clusters, pyocto_preloc)
+        n_fused = _apply_moveout_refusion(
+            myclust, pyocto_clusters, pyocto_preloc,
+            associator_cfg.pick_match_tolerance,
+        )
         if n_fused:
             # a fusion shrinks newclust.clusters but
             # clusters_stability was only ever set to the pre-fusion
@@ -1440,7 +1446,28 @@ def dbclust2pyocto(
     # far stations). Runs before the cluster count is taken so a fusion is
     # reflected in newclust.n_clusters. Only meaningful when the moveout
     # filter was active.
-    _apply_moveout_refusion(myclust, pyocto_clusters, pyocto_preloc)
+    _apply_moveout_refusion(
+        myclust, pyocto_clusters, pyocto_preloc,
+        associator_cfg.pick_match_tolerance,
+    )
+
+    # Cross-event P-S coherence: an S pick held by a cluster whose preloc is
+    # too far for the observed S-P delay (with an earlier same-station P
+    # outside the cluster) is foreign to that cluster — typically a local
+    # event's S stolen by a teleseism-train origin. Dropped picks rejoin the
+    # orphan pool below and can be re-attached by reserve consolidation.
+    filter_cross_event_ps_picks(
+        pyocto_clusters,
+        pyocto_preloc,
+        all_picks_list,
+        associator_cfg.zlim,
+        vp=myclust.apparent_vp,
+        vs=myclust.apparent_vs,
+        epi_err_km=associator_cfg.ps_coherence_epi_err_km,
+        vel_err=associator_cfg.ps_coherence_vel_err,
+        pick_err_hard=associator_cfg.ps_coherence_pick_err_hard,
+        pick_err_soft=associator_cfg.ps_coherence_pick_err_soft,
+    )
 
     # A local split rebuilds pyocto_clusters/pyocto_preloc as new lists:
     # newclust.preloc (assigned above) would point at the old one. Re-point it
@@ -1519,7 +1546,10 @@ def _inherit_parent_stability_and_ops(myclust, newclust) -> None:
 
 
 def _apply_moveout_refusion(
-    myclust, clusters: List[List[Phase]], prelocs: Optional[List[dict]]
+    myclust,
+    clusters: List[List[Phase]],
+    prelocs: Optional[List[dict]],
+    pick_match_tolerance: float,
 ) -> int:
     """Re-fuse Leiden moveout fragments in ``clusters``, if the moveout filter
     was active for ``myclust``. Returns the number of fusions performed (0 if
@@ -1531,6 +1561,10 @@ def _apply_moveout_refusion(
     MultipleEventIDsWithSameAgencyError exception path, and the normal
     success path), so a future change to how/when re-fusion runs only needs
     to be made once.
+
+    ``pick_match_tolerance`` is the associator's current tolerance: it bounds
+    the preloc separation (pseudo-travel time) below which two PyOcto events
+    can be fragments of one physical event.
     """
     if prelocs is None:
         return 0
@@ -1543,6 +1577,8 @@ def _apply_moveout_refusion(
         *moveout_vps,
         min_station_count=myclust.min_station_count,
         max_search_dist=myclust.max_search_dist,
+        vmean=myclust.average_velocity,
+        max_origin_tt_s=pick_match_tolerance,
     )
 
 
@@ -1580,6 +1616,8 @@ def _refuse_fragment_events(
     vs: float,
     min_station_count: int,
     max_search_dist: float,
+    vmean: float,
+    max_origin_tt_s: float,
     station_ratio_max: float = 0.35,
     min_pairs_checked: int = 3,
 ) -> int:
@@ -1609,11 +1647,23 @@ def _refuse_fragment_events(
         max_search_dist: the pseudo-travel-time edge threshold (seconds) the
             clustering step itself uses to decide whether two picks could
             plausibly belong to the same event (``Clusterize.max_search_dist``).
-            Reused here, instead of a separate hardcoded value, as the origin
-            time compatibility bound: two events are only merge-candidates if
-            their preloc origin times are at least as close as that same
-            threshold, since anything farther apart wouldn't have been
-            considered the same event by the clustering step either.
+            Used here as the linkability veto in cross_moveout_ok(): a cross
+            pair beyond that threshold was never an edge in the clustering
+            graph, so the moveout filter cannot have been what split it.
+        vmean: the clustering's average velocity (km/s,
+            ``Clusterize.average_velocity``), used for the pseudo-travel-time
+            metric between two prelocs and between two picks.
+        max_origin_tt_s: origin-separation bound (seconds of pseudo-travel
+            time between the two prelocs, ``preloc_pseudo_tt``). Two
+            fragments of one physical event share their origin within
+            location error, so this must be a tight, time-scale value — the
+            pipeline's pick_match_tolerance — not max_search_dist: the latter
+            is a pick-pair search radius whose distance term accommodates
+            inter-station moveout (hundreds of km), which is meaningless
+            between two origins of the same event. Reusing it there (commit
+            a94df95, previously a hardcoded 10 s) let a fragment whose
+            preloc was 29 s and ~230 km away from the target's be fused into
+            it (2022-07-24 ghost event, sihex2022BeSTFlfJTw).
 
     Design note (all remaining tunables were previously independent magic
     numbers; each is now either derived from an existing config value above,
@@ -1624,9 +1674,12 @@ def _refuse_fragment_events(
           2 * min_station_count respectively, so they track the pipeline's
           own definition of "enough stations for a credible event" instead
           of drifting independently from it.
-        - max_origin_diff_s (used to be a hardcoded 10.0s): replaced by
-          max_search_dist directly (see Args above) instead of an
-          unrelated fixed number of seconds.
+        - max_origin_diff_s (used to be a hardcoded 10.0s, then briefly
+          max_search_dist): replaced by max_origin_tt_s, the pick_match_tolerance
+          applied to the preloc pseudo-travel-time separation (see Args above).
+          max_search_dist is a pick-pair search radius, not an origin
+          separation scale — preloc_pseudo_tt's own docstring states origin
+          separations are not comparable to it.
         - min_compat_fraction (used to be a configurable-looking float
           always called with 1.0): removed. cross_moveout_ok() now always
           requires every checked cross pair to be compatible — the
@@ -1639,7 +1692,6 @@ def _refuse_fragment_events(
     """
     frag_max_st = min_station_count + 1
     target_min_st = 2 * min_station_count
-    max_origin_diff_s = max_search_dist
     max_rounds = len(clusters)
 
     def stations(cluster: List[Phase]) -> set:
@@ -1653,9 +1705,23 @@ def _refuse_fragment_events(
     def cross_moveout_ok(a: List[Phase], b: List[Phase]) -> Tuple[bool, int, int]:
         """(compatible, n_ok, n_checked) over P-P / S-S cross pairs.
 
-        P-S pairs are exempt (the moveout filter also leaves them unbounded).
-        STRICT: every checked pair must satisfy the moveout bound — no slack,
-        no fraction. (see design note above: min_compat_fraction used to
+        P-S pairs are exempt (the moveout filter also leaves them unbounded:
+        leiden.py documents that a station-pair bound on P-S is too
+        restrictive, the valid Δt range depending on the source position
+        relative to both stations).
+
+        Every checked pair must satisfy BOTH bounds:
+          - linkability: pseudo_tt = hypot(dt, d/vmean) <= max_search_dist.
+            The clustering graph only ever contains edges below that
+            threshold (leiden.py), so a cross pair beyond it was never
+            linkable and the moveout filter cannot have been what split it.
+            Without this veto the moveout bound dt <= d/v is trivially
+            satisfied between distant stations (d/vs > 100 s), which is how
+            an all-S fragment ~390 km from the target's S picks passed with
+            fraction 1.00 (2022-07-24 ghost event, sihex2022BeSTFlfJTw).
+          - the phase moveout bound: dt <= d/vp (P-P) or dt <= d/vs (S-S).
+        STRICT: every checked pair must satisfy them — no slack, no
+        fraction. (see design note above: min_compat_fraction used to
         make this a configurable threshold, but every caller passed 1.0, so
         the fraction bookkeeping was complexity with no exercised behavior;
         this now short-circuits on the first incompatible pair instead of
@@ -1685,6 +1751,10 @@ def _refuse_fragment_events(
                     continue
                 d = _haversine_km(la1, lo1, la2, lo2)
                 dt = abs(float(pa.time) - float(pb.time))
+                if math.hypot(dt, d / vmean) > max_search_dist:
+                    # Never linkable in the clustering graph: the moveout
+                    # filter cannot have split this pair (see docstring).
+                    return False, n_ok, n_checked
                 n_checked += 1
                 if dt <= d / v:
                     n_ok += 1
@@ -1712,7 +1782,6 @@ def _refuse_fragment_events(
             # left alone.
             if any(p.event_id for p in clusters[i]):
                 continue
-            t_i = small_preloc["time"].timestamp()
             for j in range(n_clusters):
                 if j == i or len(clusters[j]) < 2 * len(clusters[i]):
                     continue
@@ -1725,7 +1794,12 @@ def _refuse_fragment_events(
                 large_preloc = prelocs[j]
                 if not large_preloc or not large_preloc.get("time"):
                     continue
-                if abs(t_i - large_preloc["time"].timestamp()) > max_origin_diff_s:
+                sep = preloc_pseudo_tt(small_preloc, large_preloc, vmean)
+                if sep is None or sep[2] > max_origin_tt_s:
+                    # Origins too far apart in pseudo-travel time to be
+                    # fragments of one physical event (see Args): fragments
+                    # of a single event share their origin within location
+                    # error, not within the pick-pair search radius.
                     continue
                 ok, n_ok, n_pairs = cross_moveout_ok(clusters[i], clusters[j])
                 if not ok:
@@ -1735,7 +1809,8 @@ def _refuse_fragment_events(
                     f"({len(small_stations)} stations) into {len(clusters[j])} picks "
                     f"({n_large} stations); cross-pair moveout fraction={n_ok / n_pairs:.2f} "
                     f"({n_ok}/{n_pairs}); "
-                    f"origin dt={abs(t_i - large_preloc['time'].timestamp()):.2f}s"
+                    f"origin separation tt={sep[2]:.2f}s (dt={sep[1]:.2f}s, "
+                    f"dist={sep[0]:.1f}km)"
                 )
                 clusters[j] = _dedup_picks_prefer_event_id(clusters[j] + clusters[i])
                 clusters.pop(i)
@@ -2723,6 +2798,123 @@ def filter_incoherent_ps_pairs(
         else:
             kept.append(p)
     return kept, dropped
+
+
+def filter_cross_event_ps_picks(
+    clusters: List[List[Phase]],
+    prelocs: List[dict],
+    all_picks: List[Phase],
+    zlim: Tuple[float, float],
+    vp: float,
+    vs: float,
+    epi_err_km: float = 10.0,
+    vel_err: float = 0.15,
+    pick_err_hard: float = 0.5,
+    pick_err_soft: float = 1.0,
+) -> int:
+    """Drop S picks that a same-station earlier P proves foreign to their
+    cluster (cross-event P-S coherence, "S too early" direction only).
+
+    PyOcto assigns at most one P and one S per station and per event, so a
+    same-station pair split across two events is never checked by
+    filter_incoherent_ps_pairs (which only sees one event's picks plus
+    unassigned external candidates, hard confidence only). That blind spot
+    let a teleseism-train origin steal the S picks of real local events
+    whose P picks went to another event (2022-07-24 window: the ghost
+    cluster held the MT.SZB / FR.JAUF / FR.ISO / XX.VRNN S picks while
+    their P picks belonged to the south-Alpine event or stayed unassigned).
+
+    Rule: for an S pick p of cluster i (preloc available) and a same-station
+    P pick q NOT in cluster i (another cluster or unassigned) with
+    t_q < t_p (causal), compute the S-P geometry against i's preloc with
+    _ps_geometry_mismatch. Veto (drop p from i) only when the observed S-P
+    is below the expected minimum — the S arrives too early for i's origin,
+    the signature of a stolen pick held by a too-distant origin.
+
+    Directional on purpose:
+      - only S picks are vetted, never P picks: a P in i with an external
+        earlier S says nothing about the P (the S is foreign to i by
+        construction), and prelocs can be bad enough that the symmetric
+        rule would strip good P picks (the south-Alpine cluster's PyOcto
+        preloc sits ~200 km from its real source in the 2022-07-24 window);
+      - only the "too early" direction vetoes: multiplets (same location,
+        origins shifted by dt) produce S-P delays that are too LATE, never
+        too early, so they are never vetoed; local events have sp_min ~ 0
+        and are practically never vetoed either.
+    Pairs from the same agency with different event_ids are skipped (the
+    agency itself distinguished two events). Dropped picks leave their
+    cluster and rejoin the orphan pool, where reserve consolidation can
+    re-attach them to the event that really owns them. Clusters are
+    modified in place; the cluster count is unchanged so prelocs stay
+    aligned. Returns the number of picks dropped.
+    """
+    if vp <= 0 or vs <= 0:
+        return 0
+    sp_inv = 1.0 / vs - 1.0 / vp
+
+    def preloc_latlon(preloc) -> Optional[Tuple[float, float]]:
+        if not preloc:
+            return None
+        try:
+            return float(preloc["latitude"]), float(preloc["longitude"])
+        except (TypeError, KeyError, ValueError):
+            return None
+
+    latlons = [preloc_latlon(pr) for pr in prelocs]
+
+    # cluster index of each pick (None = unassigned)
+    cluster_of: Dict[int, Optional[int]] = {}
+    for i, cluster in enumerate(clusters):
+        for p in cluster:
+            cluster_of[id(p)] = i
+
+    # station -> P picks (potential external partners)
+    p_by_station: Dict[str, List[Phase]] = defaultdict(list)
+    for p in all_picks:
+        if p.coord is not None and p.is_p():
+            p_by_station[f"{p.network}.{p.station}"].append(p)
+
+    dropped: set = set()
+    for i, cluster in enumerate(clusters):
+        latlon = latlons[i] if i < len(latlons) else None
+        if latlon is None:
+            continue
+        for p in cluster:
+            if not p.is_s() or p.coord is None or id(p) in dropped:
+                continue
+            station_code = f"{p.network}.{p.station}"
+            for q in p_by_station.get(station_code, ()):
+                if cluster_of.get(id(q)) == i:
+                    continue  # own cluster: handled by filter_incoherent_ps_pairs
+                if q.time >= p.time:
+                    continue  # causal: the P must precede the S
+                confidence = _ps_pair_confidence(q, p)
+                if confidence is None:
+                    continue  # same agency, different event_ids
+                pick_err = pick_err_hard if confidence == "hard" else pick_err_soft
+                mismatch = _ps_geometry_mismatch(
+                    q, p, latlon[0], latlon[1], zlim, sp_inv,
+                    epi_err_km, vel_err, pick_err,
+                )
+                if mismatch is None:
+                    continue
+                sp_observed, sp_min, _sp_max, epi_km = mismatch
+                if sp_observed >= sp_min:
+                    continue  # only veto an S arriving too EARLY (see docstring)
+                logger.info(
+                    f"P-S coherence (cross-event): {station_code} S pick at "
+                    f"{p.time} in cluster {i} arrives too early for its preloc "
+                    f"(S-P={sp_observed:.2f}s < expected min {sp_min:.2f}s at "
+                    f"epi {epi_km:.0f}km; external P at {q.time}) -> dropping "
+                    f"the S pick from cluster {i}."
+                )
+                dropped.add(id(p))
+                break
+    if not dropped:
+        return 0
+    for i, cluster in enumerate(clusters):
+        clusters[i] = [p for p in cluster if id(p) not in dropped]
+    return len(dropped)
 
 
 def pyocto_station_id(p: Phase) -> str:

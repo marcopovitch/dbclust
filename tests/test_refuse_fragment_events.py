@@ -60,19 +60,27 @@ def _station_ring(n, t0, start_idx=0):
     ]
 
 
+def _preloc(t, lat, lon):
+    """Preloc dict with the keys preloc_pseudo_tt needs (time, latitude,
+    longitude) — real prelocs from get_events_list carry all three."""
+    return {
+        "time": datetime.datetime.fromtimestamp(t),
+        "latitude": lat,
+        "longitude": lon,
+    }
+
+
 def test_fragment_fuses_into_compatible_larger_event():
     """A small, moveout-compatible fragment must be fused into the larger
     event it split off from."""
     large = _station_ring(10, T0)
     small = _station_ring(3, T0, start_idx=10)
     clusters = [small, large]
-    prelocs = [
-        {"time": datetime.datetime.fromtimestamp(T0 + 0.05)},
-        {"time": datetime.datetime.fromtimestamp(T0)},
-    ]
+    prelocs = [_preloc(T0 + 0.05, 0.06, 0.06), _preloc(T0, 0.0, 0.0)]
 
     n_fused = _refuse_fragment_events(
-        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0
+        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
+        vmean=5.0, max_origin_tt_s=5.0,
     )
 
     assert n_fused == 1
@@ -91,13 +99,11 @@ def test_distinct_nearby_event_is_not_fused():
         for i in range(3)
     ]
     clusters = [distinct, large]
-    prelocs = [
-        {"time": datetime.datetime.fromtimestamp(T0 + 50)},
-        {"time": datetime.datetime.fromtimestamp(T0)},
-    ]
+    prelocs = [_preloc(T0 + 50, 5.0, 5.0), _preloc(T0, 0.0, 0.0)]
 
     n_fused = _refuse_fragment_events(
-        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0
+        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
+        vmean=5.0, max_origin_tt_s=5.0,
     )
 
     assert n_fused == 0
@@ -110,13 +116,11 @@ def test_fragment_larger_than_frag_max_st_is_not_fused():
     large = _station_ring(10, T0)
     not_a_fragment = _station_ring(10, T0, start_idx=10)
     clusters = [not_a_fragment, large]
-    prelocs = [
-        {"time": datetime.datetime.fromtimestamp(T0)},
-        {"time": datetime.datetime.fromtimestamp(T0)},
-    ]
+    prelocs = [_preloc(T0, 0.05, 0.05), _preloc(T0, 0.0, 0.0)]
 
     n_fused = _refuse_fragment_events(
-        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0
+        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
+        vmean=5.0, max_origin_tt_s=5.0,
     )
 
     assert n_fused == 0
@@ -131,13 +135,11 @@ def test_too_few_cross_pairs_blocks_fusion():
     # min_pairs_checked=3 threshold.
     single = [FakePhase("XX", "ST99", "P", FakeTime(T0), 0.0, 0.0)]
     clusters = [single, large]
-    prelocs = [
-        {"time": datetime.datetime.fromtimestamp(T0)},
-        {"time": datetime.datetime.fromtimestamp(T0)},
-    ]
+    prelocs = [_preloc(T0, 0.0, 0.0), _preloc(T0, 0.0, 0.0)]
 
     n_fused = _refuse_fragment_events(
-        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0
+        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
+        vmean=5.0, max_origin_tt_s=5.0,
     )
 
     assert n_fused == 0
@@ -146,9 +148,97 @@ def test_too_few_cross_pairs_blocks_fusion():
 
 def test_empty_clusters_is_a_noop():
     n_fused = _refuse_fragment_events(
-        [], [], vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0
+        [], [], vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
+        vmean=5.0, max_origin_tt_s=5.0,
     )
     assert n_fused == 0
+
+
+def _teleseism_target(t0, o_lat, o_lon):
+    """12-station target cluster (6 P + 6 S) east/north of a preloc at
+    (o_lat, o_lon, t0), picks consistent with that origin (vp=6, vs=3.5)."""
+    target = []
+    for i in range(6):
+        lat = o_lat + 0.5 + 0.1 * i
+        lon = o_lon + 0.5 + 0.1 * i
+        d = _haversine_km(o_lat, o_lon, lat, lon)
+        target.append(FakePhase("FR", f"TP{i}", "P", FakeTime(t0 + d / 6.0), lat, lon))
+        target.append(FakePhase("FR", f"TS{i}", "S", FakeTime(t0 + d / 3.5), lat, lon))
+    return target
+
+
+def test_distant_origin_fragment_is_not_fused():
+    """Regression — 2022-07-24 ghost event (sihex2022BeSTFlfJTw).
+
+    The moveout re-fusion fused a 4-pick all-S fragment (Massif Central
+    stations) into a teleseism cluster although their preloc origins were
+    29.07 s and ~175 km apart: the origin bound was max_search_dist (70 s,
+    a pick-pair search radius whose distance term accommodates inter-station
+    moveout, not an origin-separation scale), and the S-S cross pairs ~250 km
+    apart satisfied dt <= d/vs trivially (run log: fraction 1.00, 60/60).
+    The origin separation bound (preloc pseudo-TT <= max_origin_tt_s) must
+    block the fusion.
+    """
+    t0 = T0
+    o_lat, o_lon = 44.98, 5.19  # target preloc (teleseism-mimicking origin)
+    target = _teleseism_target(t0, o_lat, o_lon)
+    # Fragment: 4 S picks at Massif Central stations ~175-230 km west, with
+    # times fitting the TARGET preloc (vs ~3.65) — the stolen picks.
+    frag_stations = [(45.58, 2.92), (45.59, 2.89), (45.57, 2.92), (45.39, 2.56)]
+    fragment = [
+        FakePhase("XX", f"FS{i}", "S",
+                  FakeTime(t0 + _haversine_km(o_lat, o_lon, la, lo) / 3.65), la, lo)
+        for i, (la, lo) in enumerate(frag_stations)
+    ]
+    clusters = [fragment, target]
+    prelocs = [
+        _preloc(t0 + 29.07, 45.6, 2.9),  # fragment preloc (the real MC event)
+        _preloc(t0, o_lat, o_lon),        # target preloc
+    ]
+
+    n_fused = _refuse_fragment_events(
+        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=4,
+        max_search_dist=70.0, vmean=5.0, max_origin_tt_s=5.0,
+    )
+
+    assert n_fused == 0
+    assert len(clusters) == 2
+
+
+def test_unlinkable_cross_pairs_block_fusion_despite_close_origins():
+    """Regression — linkability veto in cross_moveout_ok.
+
+    With preloc origins nearly identical (pseudo-TT well below
+    max_origin_tt_s), same-phase cross pairs whose pseudo-TT exceeds
+    max_search_dist were never edges in the clustering graph: the moveout
+    filter cannot have been what split them, and dt <= d/v alone is
+    trivially true at large distances (d/vs > 100 s). They must veto the
+    fusion even though the moveout bound passes.
+    """
+    t0 = T0
+    o_lat, o_lon = 44.98, 5.19
+    target = _teleseism_target(t0, o_lat, o_lon)
+    # Fragment: 4 S picks ~400 km west; times close enough to the target's
+    # S picks that dt <= d/vs holds (moveout bound passes) but pseudo-TT
+    # exceeds max_search_dist (linkability veto fires).
+    frag_stations = [(45.5, 1.0), (45.6, 1.1), (45.4, 0.9), (45.55, 1.05)]
+    fragment = [
+        FakePhase("XX", f"FS{i}", "S", FakeTime(t0 + 30.0 + 0.1 * i), la, lo)
+        for i, (la, lo) in enumerate(frag_stations)
+    ]
+    clusters = [fragment, target]
+    prelocs = [
+        _preloc(t0 + 0.5, o_lat + 0.01, o_lon + 0.01),
+        _preloc(t0, o_lat, o_lon),
+    ]
+
+    n_fused = _refuse_fragment_events(
+        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=4,
+        max_search_dist=70.0, vmean=5.0, max_origin_tt_s=5.0,
+    )
+
+    assert n_fused == 0
+    assert len(clusters) == 2
 
 
 def test_dedup_prefers_pick_with_event_id_regardless_of_order():
