@@ -94,3 +94,28 @@ def test_query_events_json_times_are_utc(db_path):
 
     assert code == 200
     assert all(ev["time"].endswith("Z") and "T" in ev["time"] for ev in payload["events"])
+
+
+# Audit 2026-12-21 #8/#9: a negative cap answered 413 "limit<=-1"; a zero or
+# negative waveform window returned one sample per trace.
+@pytest.mark.parametrize("kw", [
+    {"max_events": -1},
+    {"waveforms_window_s": 0.0},
+    {"waveforms_window_s": -5.0},
+    {"waveforms_window_s": 121.0},
+])
+def test_create_app_refuses_invalid_settings(db_path, kw):
+    with pytest.raises(ValueError):
+        create_app(db_path, **kw)
+
+
+@pytest.mark.parametrize("argv", [["--max-events", "-1"], ["--waveforms-window", "0"],
+                                  ["--waveforms-window", "200"]])
+def test_cli_refuses_invalid_settings(db_path, monkeypatch, capsys, argv):
+    from fdsnws import server
+
+    monkeypatch.setattr("sys.argv", ["fdsnws-server", "--db", db_path, *argv])
+    monkeypatch.setattr(server.uvicorn, "run", lambda *a, **k: pytest.fail("server started"))
+    with pytest.raises(SystemExit):
+        server.main()
+    assert "must be" in capsys.readouterr().err
