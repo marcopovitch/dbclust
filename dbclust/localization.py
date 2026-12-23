@@ -2727,8 +2727,24 @@ class NllLoc(object):
                 # depth/distance constraint).
                 if ps_with_both == 0:
                     rms = o.quality.standard_error if o.quality else None
+                    # The low-RMS override is only trustworthy for a genuinely
+                    # P-only event (no S phase at any station). A mixed event
+                    # (P and S phases but no station holding both) has no local
+                    # depth/distance constraint either, and its low RMS is
+                    # typically manufactured by the pass-3 MAD filter
+                    # amputating the incoherent picks — waving those through on
+                    # RMS alone is how teleseism-train ghosts get accepted
+                    # (2022-07-24 window, sihex2022BeSTFjA_EQ: ghost accepted
+                    # with ps=0/11, 3 P + 8 S, RMS 0.52 s).
+                    station_phases, _reserve_s = _station_phase_sets_with_reserve(
+                        e, o.arrivals, self.reserve_ps_count_weight
+                    )
+                    n_s_stations = sum(
+                        1 for phases in station_phases.values() if "S" in phases
+                    )
                     if (
-                        self.p_only_max_rms is not None
+                        n_s_stations == 0
+                        and self.p_only_max_rms is not None
                         and rms is not None
                         and rms < self.p_only_max_rms
                     ):
@@ -2739,11 +2755,20 @@ class NllLoc(object):
                             f"— next filters still apply"
                         )
                     else:
-                        reason = (
-                            f"stations with P and S ({ps_with_both}) < "
-                            f"{self.min_station_with_P_and_S} (no P+S station at all, "
-                            f"RMS={rms} >= {self.p_only_max_rms}s)"
-                        )
+                        if n_s_stations > 0:
+                            reason = (
+                                f"stations with P and S ({ps_with_both}) < "
+                                f"{self.min_station_with_P_and_S} (no P+S station "
+                                f"at all but {n_s_stations} station(s) with S "
+                                f"phases: p_only_max_rms override reserved for "
+                                f"truly P-only events)"
+                            )
+                        else:
+                            reason = (
+                                f"stations with P and S ({ps_with_both}) < "
+                                f"{self.min_station_with_P_and_S} (no P+S station at all, "
+                                f"RMS={rms} >= {self.p_only_max_rms}s)"
+                            )
                         logger.warning(f"Rejected | {summary} | reason: {reason}")
                         _record_rejection(reason)
                         continue
