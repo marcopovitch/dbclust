@@ -2811,6 +2811,7 @@ def filter_cross_event_ps_picks(
     vel_err: float = 0.15,
     pick_err_hard: float = 0.5,
     pick_err_soft: float = 1.0,
+    severity_factor: float = 0.5,
 ) -> int:
     """Drop S picks that a same-station earlier P proves foreign to their
     cluster (cross-event P-S coherence, "S too early" direction only).
@@ -2840,7 +2841,14 @@ def filter_cross_event_ps_picks(
       - only the "too early" direction vetoes: multiplets (same location,
         origins shifted by dt) produce S-P delays that are too LATE, never
         too early, so they are never vetoed; local events have sp_min ~ 0
-        and are practically never vetoed either.
+        and are practically never vetoed either;
+      - severity_factor: the veto fires only when the observed S-P is below
+        severity_factor * sp_min. Marginal mismatches (preloc error,
+        picking error) are left alone — the close_in_time bench showed
+        false positives at ratios 0.76-0.94 (FR.CARF 19.3 s vs min 25.3 s,
+        FR.PAND 2.09 s vs min 2.22 s) that degraded real events, while
+        every confirmed theft of the 2022-07-24 window sits at ratio
+        0.12-0.43 (S-P 1.0-3.6 s vs min 13-19 s).
     Pairs from the same agency with different event_ids are skipped (the
     agency itself distinguished two events). Dropped picks leave their
     cluster and rejoin the orphan pool, where reserve consolidation can
@@ -2899,14 +2907,14 @@ def filter_cross_event_ps_picks(
                 if mismatch is None:
                     continue
                 sp_observed, sp_min, _sp_max, epi_km = mismatch
-                if sp_observed >= sp_min:
-                    continue  # only veto an S arriving too EARLY (see docstring)
+                if sp_observed >= severity_factor * sp_min:
+                    continue  # only veto a SEVERE too-early S (see docstring)
                 logger.info(
                     f"P-S coherence (cross-event): {station_code} S pick at "
                     f"{p.time} in cluster {i} arrives too early for its preloc "
-                    f"(S-P={sp_observed:.2f}s < expected min {sp_min:.2f}s at "
-                    f"epi {epi_km:.0f}km; external P at {q.time}) -> dropping "
-                    f"the S pick from cluster {i}."
+                    f"(S-P={sp_observed:.2f}s < {severity_factor:.2f} x expected min "
+                    f"{sp_min:.2f}s at epi {epi_km:.0f}km; external P at {q.time}) -> "
+                    f"dropping the S pick from cluster {i}."
                 )
                 dropped.add(id(p))
                 break

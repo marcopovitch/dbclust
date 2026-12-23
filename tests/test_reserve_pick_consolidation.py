@@ -690,6 +690,16 @@ def test_mixed_ps0_low_rms_not_rescued_by_p_only_override(caplog):
     origin.quality.standard_error = 0.05
     assert len(loc.get_catalog_from_results([Catalog(events=[event])])) == 1
 
+    # control: mixed ps=0 but catalog-anchored (known event_id support,
+    # like every other override in this loop) -> override still applies
+    from obspy.core.event import CreationInfo
+
+    event, origin = build_final_event(loc, native_ps=0, reserve_ps=0, p_only=3, s_only=2)
+    origin.quality.standard_error = 0.05
+    for p in event.picks:
+        p.creation_info = CreationInfo(author="quakeml:cea.ldg/event/83807")
+    assert len(loc.get_catalog_from_results([Catalog(events=[event])])) == 1
+
 
 def test_small_event_max_rms_gate():
     from obspy import Catalog

@@ -98,6 +98,22 @@ def test_unassigned_external_p_also_vetted():
     assert clusters[0] == []
 
 
+def test_marginal_mismatch_not_vetoed():
+    """Severity factor: an S-P just below the expected minimum (ratio 0.68
+    here) is left alone — bench false positives sat at ratios 0.76-0.94.
+    Only severe mismatches (ratio < 0.5) veto."""
+    s_pick = FakePhase("XX", "STA", "S", FakeTime(T0 + 20), STA_LAT, STA_LON)
+    p_pick = FakePhase("XX", "STA", "P", FakeTime(T0 + 13), STA_LAT, STA_LON)
+    # sp_min ~ 10.2 s at epi ~111 km; observed S-P = 7 s -> ratio 0.68
+    n, clusters = _run(
+        [[s_pick], [p_pick]],
+        [_preloc(FAR_LAT, FAR_LON), _preloc(STA_LAT, STA_LON)],
+        [s_pick, p_pick],
+    )
+    assert n == 0
+    assert clusters[0] == [s_pick]
+
+
 def test_too_late_direction_not_vetoed():
     """Multiplet protection: an external P much earlier (S-P far above the
     expected maximum) is the 'too late' direction — never vetoed, so

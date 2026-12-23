@@ -2735,7 +2735,9 @@ class NllLoc(object):
                     # amputating the incoherent picks — waving those through on
                     # RMS alone is how teleseism-train ghosts get accepted
                     # (2022-07-24 window, sihex2022BeSTFjA_EQ: ghost accepted
-                    # with ps=0/11, 3 P + 8 S, RMS 0.52 s).
+                    # with ps=0/11, 3 P + 8 S, RMS 0.52 s). Catalog-anchored
+                    # events keep the historical behavior (known event_id
+                    # support), like every other override in this loop.
                     station_phases, _reserve_s = _station_phase_sets_with_reserve(
                         e, o.arrivals, self.reserve_ps_count_weight
                     )
@@ -2743,7 +2745,7 @@ class NllLoc(object):
                         1 for phases in station_phases.values() if "S" in phases
                     )
                     if (
-                        n_s_stations == 0
+                        (n_s_stations == 0 or event_ids_in_picks)
                         and self.p_only_max_rms is not None
                         and rms is not None
                         and rms < self.p_only_max_rms
