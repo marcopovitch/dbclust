@@ -40,18 +40,36 @@ def _pair(evaluation):
     return p, s
 
 
-def _run(s_assigned, p_external, keep_manual):
+def _run(s_assigned, p_external, keep_manual, protected_event_ids=None):
     """S assigned to the far phantom origin, P external (unassigned)."""
     return filter_incoherent_ps_pairs(
         [s_assigned], FAR_LAT, FAR_LON, ZLIM, vp=6.0, vs=3.5,
         external_candidates=[p_external], keep_manual=keep_manual,
+        protected_event_ids=protected_event_ids,
     )
 
 
-def test_manual_pair_kept_on_mismatch():
-    """Manual catalog picks are not dropped on the hard external check."""
+def test_manual_pair_kept_on_mismatch_when_protected():
+    """Manual pick of a RARE (protected) event_id is kept on mismatch."""
     p, s = _pair("manual")
-    kept, dropped = _run(s, p, keep_manual=True)
+    kept, dropped = _run(s, p, keep_manual=True, protected_event_ids={"evt1"})
+    assert dropped == []
+    assert kept == [s]
+
+
+def test_manual_pair_of_well_covered_event_dropped():
+    """Manual pick of a well-covered (non-protected) event_id keeps the
+    historical drop — the real event holds other copies elsewhere."""
+    p, s = _pair("manual")
+    kept, dropped = _run(s, p, keep_manual=True, protected_event_ids=set())
+    assert kept == []
+    assert dropped == [s]
+
+
+def test_manual_pair_kept_when_no_guard_provided():
+    """protected_event_ids=None disables the guard (unguarded keep)."""
+    p, s = _pair("manual")
+    kept, dropped = _run(s, p, keep_manual=True, protected_event_ids=None)
     assert dropped == []
     assert kept == [s]
 
@@ -59,7 +77,7 @@ def test_manual_pair_kept_on_mismatch():
 def test_keep_manual_false_restores_historical_drop():
     """ps_coherence_keep_manual=False restores the pre-2026-12-23 behavior."""
     p, s = _pair("manual")
-    kept, dropped = _run(s, p, keep_manual=False)
+    kept, dropped = _run(s, p, keep_manual=False, protected_event_ids={"evt1"})
     assert kept == []
     assert dropped == [s]
 
@@ -68,6 +86,6 @@ def test_automatic_picks_still_dropped():
     """The exemption is manual-only: automatic picks carrying an event_id
     keep the historical drop behavior."""
     p, s = _pair("automatic")
-    kept, dropped = _run(s, p, keep_manual=True)
+    kept, dropped = _run(s, p, keep_manual=True, protected_event_ids={"evt1"})
     assert kept == []
     assert dropped == [s]

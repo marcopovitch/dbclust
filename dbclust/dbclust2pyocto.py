@@ -906,6 +906,31 @@ def dbclust2pyocto(
         clusters_to_process.append(myclust.noise)
     n_first_pass_clusters = len(clusters_to_process)  # only first-pass clusters generate a second pass
 
+    # Cross-cluster "last evidence" guard for the P-S coherence check
+    # (filter_incoherent_ps_pairs pass 2): per catalog event_id, count in how
+    # many first-pass clusters it has picks and how many DISTINCT picks carry
+    # it in the window. A manual pick of a RARE event_id (bounds in config)
+    # is kept on a geometric mismatch — it may be the last evidence of a real
+    # catalog event (ISTerre2017wmmfkh, 2026-12-23). Manual picks of
+    # well-covered event_ids keep the historical drop: dropping them from a
+    # phantom cluster is safe because the real event holds other copies
+    # (avoids the ICGC/89701 A->B regression of the unguarded keep).
+    _eid_clusters: Dict[str, set] = defaultdict(set)
+    _eid_keys: Dict[str, set] = defaultdict(set)
+    for _ci, _c in enumerate(clusters_to_process[:n_first_pass_clusters]):
+        for _p in _c:
+            if _p.event_id:
+                _eid_clusters[_p.event_id].add(_ci)
+                _eid_keys[_p.event_id].add(
+                    (_p.network, _p.station, _p.phase, str(_p.time))
+                )
+    protected_event_ids = {
+        eid
+        for eid in _eid_clusters
+        if len(_eid_clusters[eid]) <= associator_cfg.ps_coherence_protect_max_clusters
+        and len(_eid_keys[eid]) <= associator_cfg.ps_coherence_protect_max_picks
+    }
+
     # The loop over clusters is split in three steps so that the only
     # expensive one, PyOcto's associate() (C++, releases the GIL, runs on a
     # single core for a short cluster — see PERF_pyocto_tolerance_search.md),
@@ -1206,6 +1231,7 @@ def dbclust2pyocto(
                 pick_err_soft=associator_cfg.ps_coherence_pick_err_soft,
                 external_candidates=pre_filter_unassigned,
                 keep_manual=associator_cfg.ps_coherence_keep_manual,
+                protected_event_ids=protected_event_ids,
             )
             cleaned_clusters.append(kept)
             ps_incoherent_dropped_ids.update(id(p) for p in dropped)
@@ -2632,6 +2658,7 @@ def filter_incoherent_ps_pairs(
     pick_err_soft: float = 1.0,
     external_candidates: Optional[List[Phase]] = None,
     keep_manual: bool = True,
+    protected_event_ids: Optional[set] = None,
 ) -> Tuple[List[Phase], List[Phase]]:
     """Drop same-station P/S picks whose local S-P delay is incompatible with
     the station's distance to a PyOcto event origin.
@@ -2678,7 +2705,10 @@ def filter_incoherent_ps_pairs(
     nothing else to drop from it here), unless `keep_manual` is set and
     either pick is manual: human-validated catalog picks are then kept (they
     are evidence of a real catalog event, and the mismatch may only reflect
-    a wrong PyOcto assignment — 2026-12-23, ISTerre2017wmmfkh).
+    a wrong PyOcto assignment — 2026-12-23, ISTerre2017wmmfkh). When
+    `protected_event_ids` is provided, the keep applies only to those rare
+    event_ids ("last evidence" guard); manual picks of well-covered event_ids
+    keep the historical drop.
 
     Returns (kept, dropped) — `kept`/`dropped` only ever contain picks from
     `cluster_phases`, never from `external_candidates`.
@@ -2772,6 +2802,10 @@ def filter_incoherent_ps_pairs(
                         pick.evaluation == "manual"
                         or ext_pick.evaluation == "manual"
                     )
+                    if manual and protected_event_ids is not None:
+                        # "Last evidence" guard: only rare event_ids are
+                        # protected; well-covered ones keep the historical drop.
+                        manual = pick.event_id in protected_event_ids
                     logger.info(
                         f"P-S coherence (hard, external): {station_code} "
                         f"S-P observed={sp_observed:.2f}s, expected "
