@@ -1864,23 +1864,29 @@ MOVEOUT_COMPATIBLE = "compatible"
 MOVEOUT_INCOMPATIBLE = "incompatible"
 MOVEOUT_UNDETERMINED = "undetermined"
 
+# Ratio dt / (d / v) above which a single moveout violation is severe: the
+# delay exceeds twice the inter-station travel time, impossible for one
+# wavefront (see EventIdMergeGuard.moveout_verdict).
+MOVEOUT_SEVERE_PAIR_RATIO = 2.0
 
-def clusters_moveout_fraction(
-    c1: List[Phase], c2: List[Phase], vp: float, vs: float
-) -> Tuple[Optional[float], int, int, int]:
-    """Moveout compatibility of two clusters' picks.
+
+def _moveout_pair_stats(c1: List[Phase], c2: List[Phase], vp: float, vs: float) -> dict:
+    """Checked same-family cross-pair moveout statistics between two clusters.
 
     For each cross pair of picks of the same family (P-P, S-S) recorded at
-    stations d km apart, one wavefront cannot be seen with a delay larger than
-    the travel time between the stations: |dt| <= d / v. Picks of a single
-    earthquake satisfy it; two earthquakes with different origin times violate
-    it for many pairs. P-S pairs and same-station pairs (< 1 km) are not
-    checked. Each cluster is subsampled (stride, by time) to
-    EVENTID_MERGE_MOVEOUT_MAX_PICKS picks per family.
+    stations d km apart (>= 1 km), one wavefront cannot be seen with a delay
+    larger than the travel time between the stations: |dt| <= d / v. The
+    ratio dt / (d / v) is <= 1 for compatible pairs; violations just above 1
+    are marginal (velocity-model mismatch — the bound uses vp/vs while real
+    Pg/Sg can be slower — and pick noise), violations far above 1 mean the
+    two picks cannot come from a single wavefront (distinct origin times).
+    P-S pairs and same-station pairs (< 1 km) are not checked. Each cluster
+    is subsampled (stride, by time) to EVENTID_MERGE_MOVEOUT_MAX_PICKS picks
+    per family.
 
-    Returns:
-        (fraction of compatible pairs or None if no pair, number of pairs,
-        picks of c1 in at least one checked pair, same for c2)
+    Returns a dict with: ratios (flat numpy array of dt / (d / v) over every
+    checked pair), n_ok, n_pairs, n_used1, n_used2 (picks of each cluster
+    appearing in at least one checked pair).
     """
     def sample(cluster, family):
         picks = sorted(
@@ -1893,7 +1899,8 @@ def clusters_moveout_fraction(
         step = max(1, math.ceil(len(picks) / EVENTID_MERGE_MOVEOUT_MAX_PICKS))
         return picks[::step]
 
-    n_pairs = n_ok = n_used1 = n_used2 = 0
+    ratios = []
+    n_ok = n_pairs = n_used1 = n_used2 = 0
     for family, v in (("P", vp), ("S", vs)):
         a, b = sample(c1, family), sample(c2, family)
         if not a or not b:
@@ -1912,7 +1919,61 @@ def clusters_moveout_fraction(
         n_ok += int((checked & (dt <= dist / v)).sum())
         n_used1 += int(checked.any(axis=1).sum())
         n_used2 += int(checked.any(axis=0).sum())
-    return (n_ok / n_pairs if n_pairs else None), n_pairs, n_used1, n_used2
+        if checked.any():
+            ratios.append((dt[checked] / (dist[checked] / v)).ravel())
+    return {
+        "ratios": np.concatenate(ratios) if ratios else np.array([]),
+        "n_ok": n_ok,
+        "n_pairs": n_pairs,
+        "n_used1": n_used1,
+        "n_used2": n_used2,
+    }
+
+
+def clusters_moveout_fraction(
+    c1: List[Phase], c2: List[Phase], vp: float, vs: float
+) -> Tuple[Optional[float], int, int, int]:
+    """Moveout compatibility of two clusters' picks.
+
+    For each cross pair of picks of the same family (P-P, S-S) recorded at
+    stations d km apart, one wavefront cannot be seen with a delay larger than
+    the travel time between the stations: |dt| <= d / v. Picks of a single
+    earthquake satisfy it; two earthquakes with different origin times violate
+    it for many pairs. P-S pairs and same-station pairs (< 1 km) are not
+    checked. Each cluster is subsampled (stride, by time) to
+    EVENTID_MERGE_MOVEOUT_MAX_PICKS picks per family.
+
+    Returns:
+        (fraction of compatible pairs or None if no pair, number of pairs,
+        picks of c1 in at least one checked pair, same for c2)
+    """
+    stats = _moveout_pair_stats(c1, c2, vp, vs)
+    n_pairs = stats["n_pairs"]
+    if not n_pairs:
+        return None, 0, stats["n_used1"], stats["n_used2"]
+    return stats["n_ok"] / n_pairs, n_pairs, stats["n_used1"], stats["n_used2"]
+
+
+def clusters_moveout_severity(c1: List[Phase], c2: List[Phase], vp: float, vs: float) -> dict:
+    """Severity of the moveout violations between two clusters' picks.
+
+    Companion of clusters_moveout_fraction: where the fraction says HOW MANY
+    cross pairs violate the moveout bound, this says HOW BADLY they violate
+    it (ratio dt / (d / v) over the bound of 1). Returns a dict with n_pairs,
+    n_viol, median_viol, max_viol (None when no violation) and n_gt2 (pairs
+    with ratio > 2, i.e. delays more than twice the inter-station travel
+    time — impossible for a single wavefront).
+    """
+    stats = _moveout_pair_stats(c1, c2, vp, vs)
+    ratios = stats["ratios"]
+    viol = ratios[ratios > 1.0]
+    return {
+        "n_pairs": stats["n_pairs"],
+        "n_viol": int(viol.size),
+        "median_viol": float(np.median(viol)) if viol.size else None,
+        "max_viol": float(viol.max()) if viol.size else None,
+        "n_gt2": int((ratios > 2.0).sum()),
+    }
 
 
 @dataclass
@@ -1920,12 +1981,21 @@ class EventIdMergeGuard:
     """Guard on PyOcto cluster merges driven by a shared event_id only.
 
     Decision (see ClusterConfig.eventid_merge_* for the parameters):
-      - picks moveout-incompatible (verdict MOVEOUT_INCOMPATIBLE): refuse,
-        whatever the prelocation separation. Two clusters whose picks cannot
-        come from a single wavefront are distinct earthquakes; co-located
-        repeaters are the typical case (prelocations close, tt small, but
-        cross-pair delays exceed d/v). Without this veto a single
-        mis-associated catalog pick merges two distinct events.
+      - picks moveout-incompatible AND severe (verdict MOVEOUT_INCOMPATIBLE:
+        a pair with ratio dt/(d/v) > 2, or a median violating ratio above
+        severe_median_ratio): refuse, whatever the prelocation separation.
+        Two clusters whose picks cannot come from a single wavefront are
+        distinct earthquakes; co-located repeaters are the typical case
+        (prelocations close, tt small, but cross-pair delays far exceed
+        d/v). Without this veto a single mis-associated catalog pick merges
+        two distinct events.
+      - picks below min_fraction but only MARGINALLY (verdict degrades to
+        MOVEOUT_UNDETERMINED): the violations are within velocity-model
+        mismatch and pick noise, the picks remain consistent with one
+        wavefront — the prelocation separation decides like any undetermined
+        verdict (fragments of one event re-fuse when their prelocations are
+        close; e.g. the 2014-07-09 02:45 fragments of sihex2014BP25s02j7Q,
+        refused at fraction 0.88-0.94 with median violating ratio 1.02-1.04).
       - otherwise, prelocations close (pseudo travel time <= max_tt_s) or
         missing: merge;
       - prelocations far: merge only if the picks are moveout-compatible
@@ -1938,19 +2008,50 @@ class EventIdMergeGuard:
     vs: float = 3.5
     min_fraction: float = 0.95
     min_picks: int = 3
+    severe_median_ratio: float = 1.5
 
     def moveout_verdict(self, c1: List[Phase], c2: List[Phase]) -> Tuple[str, str]:
-        """(verdict, details for the log)."""
-        frac, n_pairs, n1, n2 = clusters_moveout_fraction(c1, c2, self.vp, self.vs)
+        """(verdict, details for the log).
+
+        Below min_fraction, the incompatibility vetoes the merge only when
+        it is SEVERE: at least one checked pair with ratio dt/(d/v) > 2
+        ( MOVEOUT_SEVERE_PAIR_RATIO, a delay beyond twice the inter-station
+        travel time — impossible for a single wavefront) or a median
+        violating ratio above severe_median_ratio. Marginal violations
+        (ratio just above 1: velocity-model mismatch, pick noise) leave the
+        picks consistent with a single wavefront, so the verdict degrades to
+        UNDETERMINED and the prelocation separation decides (allowed when
+        close, refused when far). Bench evidence in
+        ClusterConfig.eventid_merge_moveout_severe_median.
+        """
+        stats = _moveout_pair_stats(c1, c2, self.vp, self.vs)
+        n_pairs = stats["n_pairs"]
+        frac = (stats["n_ok"] / n_pairs) if n_pairs else None
+        ratios = stats["ratios"]
+        viol = ratios[ratios > 1.0]
+        n_gt2 = int((ratios > MOVEOUT_SEVERE_PAIR_RATIO).sum())
+        med_viol = float(np.median(viol)) if viol.size else None
+        if viol.size:
+            sev = (
+                f"; viol {int(viol.size)}/{n_pairs}"
+                f" med={med_viol:.2f}"
+                f" max={float(viol.max()):.2f}"
+                f" gt2={n_gt2}"
+            )
+        else:
+            sev = f"; viol 0/{n_pairs}"
         details = (
             f"moveout {('n/a' if frac is None else f'{frac:.2f}')} on {n_pairs} pairs, "
-            f"{n1}/{n2} checkable picks"
+            f"{stats['n_used1']}/{stats['n_used2']} checkable picks{sev}"
         )
-        if frac is None or min(n1, n2) < self.min_picks:
+        if frac is None or min(stats["n_used1"], stats["n_used2"]) < self.min_picks:
             return MOVEOUT_UNDETERMINED, details
         if frac >= self.min_fraction:
             return MOVEOUT_COMPATIBLE, details
-        return MOVEOUT_INCOMPATIBLE, details
+        severe = n_gt2 > 0 or (med_viol is not None and med_viol > self.severe_median_ratio)
+        if severe:
+            return MOVEOUT_INCOMPATIBLE, details
+        return MOVEOUT_UNDETERMINED, details + " (marginal)"
 
     def decide(self, c1, c2, preloc1, preloc2) -> Tuple[bool, str]:
         """(merge allowed, details for the log).
@@ -1986,6 +2087,9 @@ def eventid_merge_guard_from(myclust) -> Optional[EventIdMergeGuard]:
         vs=myclust.eventid_merge_moveout_vs,
         min_fraction=myclust.eventid_merge_moveout_min_fraction,
         min_picks=myclust.eventid_merge_moveout_min_picks,
+        severe_median_ratio=getattr(
+            myclust, "eventid_merge_moveout_severe_median", 1.5
+        ),
     )
 
 

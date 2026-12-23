@@ -701,6 +701,72 @@ def test_mixed_ps0_low_rms_not_rescued_by_p_only_override(caplog):
     assert len(loc.get_catalog_from_results([Catalog(events=[event])])) == 1
 
 
+def _with_stability(event, stability: float):
+    import json
+    from obspy.core.event import Comment
+
+    event.comments.append(Comment(text=json.dumps({"cluster_stability": stability})))
+    return event
+
+
+def test_mixed_ps0_rescued_by_score_and_stability(caplog):
+    """A mixed ps=0 event (no catalog event_id) is rescued when it is large
+    enough (station_score >= min_station_with_P_and_S_score_override) AND its
+    cluster is coherent enough (cluster_stability >= ps0_mixed_min_stability),
+    with a low NLL RMS. Bench evidence (2026-12-26, day 2014-07-09): the three
+    real events lost by the 990f4e2 gate score 8.0-11.5 with stability
+    0.119-0.219; the teleseism-train ghost scores 7.0/0.148 and the dubious
+    Q=E close_in_time events score 8.0-8.5 with stability 0.080-0.086."""
+    from obspy import Catalog
+
+    loc = gate_locator(
+        min_station_with_P_and_S=2,
+        min_station_with_P_and_S_score_override=8.0,
+        ps0_mixed_min_stability=0.10,
+    )
+    # 8 P-only + 2 S-only stations -> score 8.0, stability 0.12, low RMS
+    event, origin = build_final_event(loc, native_ps=0, reserve_ps=0, p_only=8, s_only=2)
+    origin.quality.standard_error = 0.05  # < p_only_max_rms=0.1
+    _with_stability(event, 0.12)
+    logging.disable(logging.NOTSET)
+    try:
+        with caplog.at_level(logging.WARNING, logger="dbclust.localization"):
+            final = loc.get_catalog_from_results([Catalog(events=[event])])
+    finally:
+        logging.disable(logging.WARNING)
+    assert len(final) == 1
+    assert "mixed ps=0, overridden by score" in caplog.text
+
+    # same event but stability below the floor -> rejected
+    event, origin = build_final_event(loc, native_ps=0, reserve_ps=0, p_only=8, s_only=2)
+    origin.quality.standard_error = 0.05
+    _with_stability(event, 0.08)
+    assert len(loc.get_catalog_from_results([Catalog(events=[event])])) == 0
+
+    # ghost shape (3 P + 8 S -> score 7.0 < 8.0) even with decent stability
+    event, origin = build_final_event(loc, native_ps=0, reserve_ps=0, p_only=3, s_only=8)
+    origin.quality.standard_error = 0.05
+    _with_stability(event, 0.148)
+    assert len(loc.get_catalog_from_results([Catalog(events=[event])])) == 0
+
+    # good score and stability but RMS above p_only_max_rms -> rejected
+    event, origin = build_final_event(loc, native_ps=0, reserve_ps=0, p_only=8, s_only=2)
+    origin.quality.standard_error = 0.5  # >= p_only_max_rms=0.1
+    _with_stability(event, 0.12)
+    assert len(loc.get_catalog_from_results([Catalog(events=[event])])) == 0
+
+    # override disabled (ps0_mixed_min_stability=0.0) -> historical rejection
+    loc_off = gate_locator(
+        min_station_with_P_and_S=2,
+        min_station_with_P_and_S_score_override=8.0,
+        ps0_mixed_min_stability=0.0,
+    )
+    event, origin = build_final_event(loc_off, native_ps=0, reserve_ps=0, p_only=8, s_only=2)
+    origin.quality.standard_error = 0.05
+    _with_stability(event, 0.12)
+    assert len(loc_off.get_catalog_from_results([Catalog(events=[event])])) == 0
+
+
 def test_small_event_max_rms_gate():
     from obspy import Catalog
 

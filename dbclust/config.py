@@ -604,11 +604,30 @@ class ClusterConfig:
     # eventid_merge_moveout_min_fraction; otherwise the refusal stands.
     # Symmetrically, a close prelocation is not proof of one earthquake:
     # moveout-INCOMPATIBLE picks veto the merge even when the prelocations
-    # are close (co-located repeaters).
+    # are close (co-located repeaters) — but only when the violations are
+    # SEVERE (see eventid_merge_moveout_severe_median). Marginal violations
+    # (ratio dt/(d/v) just above 1) come from velocity-model mismatch (the
+    # bound uses vp/vs while real Pg/Sg can be slower) and pick noise: the
+    # picks are still consistent with a single wavefront, so the merge
+    # decision falls back to the prelocation separation (allowed when close,
+    # refused when far), like an undetermined verdict.
     eventid_merge_moveout_min_fraction: float = 0.95  # 0.9 re-merged 3 real events (validated on 52 windows)
     eventid_merge_moveout_min_picks: int = 3
     eventid_merge_moveout_vp: float = 6.0  # km/s, P bound (independent from leiden_vp)
     eventid_merge_moveout_vs: float = 3.5  # km/s, S bound (independent from leiden_vs)
+    # Severity threshold on the moveout violations of an event-id-only merge
+    # whose compatible fraction is below eventid_merge_moveout_min_fraction.
+    # The incompatibility vetoes the merge (whatever the prelocation
+    # separation) only when it is severe: at least one checked pair with
+    # ratio dt/(d/v) > 2 (delay beyond twice the inter-station travel time,
+    # impossible for a single wavefront) OR a median violating ratio above
+    # this value. Bench evidence 2026-12-26 (day 2014-07-09 + close_in_time +
+    # 2017-11-17 repeater repro): the 02:45 fragments of sihex2014BP25s02j7Q
+    # refused at fraction 0.88-0.94 have median 1.02-1.04, max <= 1.66 and
+    # zero pair above 2 — marginal, merge allowed again; distinct-event
+    # merges (repeaters, teleseism trains) show pairs above 2 or median
+    # above 1.5 — veto kept.
+    eventid_merge_moveout_severe_median: float = 1.5
     
     # Clustering algorithm: "hdbscan" (default) or "leiden"
     # Leiden uses graph community detection (CPM objective) instead of density-based
@@ -657,6 +676,19 @@ class ClusterConfig:
     # If score >= this value, the cluster is sent to NLL even with few P+S stations.
     # 0.0 = disabled. Typical: 8.0 (e.g. event with 9 P-only stations → score ≈ 10.0).
     min_station_with_P_and_S_score_override: float = 0.0
+    # Post-NLL: minimum cluster stability to rescue a MIXED ps=0 event (P and S
+    # phases but no station holding both, no catalog event_id in its picks) that
+    # also clears min_station_with_P_and_S_score_override and p_only_max_rms.
+    # 0.0 = disabled (mixed ps=0 events are always rejected).
+    # Bench evidence 2026-12-26 (day 2014-07-09 + close_in_time, main vs
+    # fix/eventid-merge-moveout): the three real mixed ps=0 events lost by the
+    # 990f4e2 gate (sihex2014BP2-9lDMSw, sihex2014BP3BWc-9cQ,
+    # sihex2014BP3Bzld_rQ) score 8.0-11.5 with stability 0.119-0.219, while the
+    # 2022-07-24 teleseism-train ghost (sihex2022BeSTFjA_EQ, 3 P + 8 S) scores
+    # 7.0/0.148 and the dubious Q=E close_in_time events (2019-09-24 00:57:18
+    # and 00:59:59) score 8.0-8.5 with stability 0.080-0.086. score >= 8.0 AND
+    # stability >= 0.10 separates all nine labelled cases cleanly.
+    ps0_mixed_min_stability: float = 0.0
     # Post-NLL: accept an event with no P+S station at all if its NLL RMS is
     # below this value (s). null = such events are always rejected.
     p_only_max_rms: Optional[float] = 1.0

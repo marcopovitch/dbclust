@@ -660,6 +660,7 @@ def nllloc_kwargs_from_config(cfg: DBClustConfig) -> dict:
         min_station_with_P_and_S_stability_override=cfg.cluster.min_station_with_P_and_S_stability_override,
         min_station_with_P_and_S_score_override=cfg.cluster.min_station_with_P_and_S_score_override,
         p_only_max_rms=cfg.cluster.p_only_max_rms,
+        ps0_mixed_min_stability=cfg.cluster.ps0_mixed_min_stability,
         small_event_max_station_count=cfg.cluster.small_event_max_station_count,
         small_event_max_rms=cfg.cluster.small_event_max_rms,
         min_ps_ratio=cfg.cluster.min_ps_ratio,

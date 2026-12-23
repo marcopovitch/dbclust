@@ -585,6 +585,7 @@ class NllLoc(object):
         min_station_with_P_and_S_stability_override: float = 0.0,  # bypass P+S check if cluster_stability exceeds this (0 = disabled)
         min_station_with_P_and_S_score_override: float = 0.0,  # bypass P+S check if station_score exceeds this (0 = disabled)
         p_only_max_rms: Optional[float] = 1.0,  # accept events with no P+S station if NLL RMS < this (s) (None = always reject)
+        ps0_mixed_min_stability: float = 0.0,  # rescue mixed ps=0 events (no catalog event_id) with score >= min_station_with_P_and_S_score_override and cluster_stability >= this (0 = disabled)
         small_event_max_station_count: int = 4,  # events with at most this many used stations are "small"
         small_event_max_rms: Optional[float] = None,  # reject small events whose NLL RMS exceeds this (s) (None = disabled)
         min_ps_ratio: Optional[float] = None,  # Minimum S/P pick ratio (None = disabled)
@@ -637,6 +638,7 @@ class NllLoc(object):
         self.min_station_with_P_and_S_stability_override = min_station_with_P_and_S_stability_override
         self.min_station_with_P_and_S_score_override = min_station_with_P_and_S_score_override
         self.p_only_max_rms = p_only_max_rms
+        self.ps0_mixed_min_stability = ps0_mixed_min_stability
         self.small_event_max_station_count = small_event_max_station_count
         self.small_event_max_rms = small_event_max_rms
         self.double_pass = double_pass
@@ -2744,16 +2746,42 @@ class NllLoc(object):
                     n_s_stations = sum(
                         1 for phases in station_phases.values() if "S" in phases
                     )
-                    if (
-                        (n_s_stations == 0 or event_ids_in_picks)
-                        and self.p_only_max_rms is not None
+                    rms_ok = (
+                        self.p_only_max_rms is not None
                         and rms is not None
                         and rms < self.p_only_max_rms
-                    ):
+                    )
+                    if (n_s_stations == 0 or event_ids_in_picks) and rms_ok:
                         logger.warning(
                             f"Passed (override) | {summary} | "
                             f"reason: no P+S station, overridden by NLL "
                             f"RMS={rms:.3f}s < {self.p_only_max_rms}s "
+                            f"— next filters still apply"
+                        )
+                    elif (
+                        n_s_stations > 0
+                        and not event_ids_in_picks
+                        and rms_ok
+                        and self.ps0_mixed_min_stability > 0.0
+                        and cluster_stability is not None
+                        and cluster_stability >= self.ps0_mixed_min_stability
+                        and self.min_station_with_P_and_S_score_override > 0.0
+                        and station_score >= self.min_station_with_P_and_S_score_override
+                    ):
+                        # Mixed ps=0 event rescued by size + cluster coherence:
+                        # enough P-equivalent stations to pin the epicenter and
+                        # a dense enough clustering graph for the picks to be a
+                        # single wavefront. RMS alone is not trusted here (the
+                        # pass-3 MAD filter can manufacture it); the score and
+                        # stability conditions are what separate the real mixed
+                        # ps=0 events from the teleseism-train ghosts (bench
+                        # evidence in ClusterConfig.ps0_mixed_min_stability).
+                        logger.warning(
+                            f"Passed (override) | {summary} | "
+                            f"reason: mixed ps=0, overridden by score "
+                            f"({station_score:g} >= {self.min_station_with_P_and_S_score_override}) "
+                            f"and stability ({cluster_stability:.3f} >= "
+                            f"{self.ps0_mixed_min_stability}) "
                             f"— next filters still apply"
                         )
                     else:
@@ -2765,6 +2793,15 @@ class NllLoc(object):
                                 f"phases: p_only_max_rms override reserved for "
                                 f"truly P-only events)"
                             )
+                            if (
+                                self.ps0_mixed_min_stability > 0.0
+                                and not event_ids_in_picks
+                            ):
+                                reason += (
+                                    f"; mixed ps=0 override needs score >= "
+                                    f"{self.min_station_with_P_and_S_score_override} "
+                                    f"and stability >= {self.ps0_mixed_min_stability}"
+                                )
                         else:
                             reason = (
                                 f"stations with P and S ({ps_with_both}) < "
