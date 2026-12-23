@@ -136,20 +136,25 @@ docker run -it --rm \
     -v /path/to/your/data:/data \
     -w /app \
     dbclust \
-    python -m dbclust --config /path/to/your/config.yml
+    dbclust -c /path/to/your/config.yml
 ```
 
 ### Docker Compose
 
 Use and modify the `docker-compose.yml` file to run DBClust in a Docker container.
 
-For the dbclust application, you can use:
+The `dbclust` service starts an interactive shell (`command: /usr/bin/bash`), not the
+pipeline: `docker-compose up -d dbclust` alone exits at once without processing anything.
+Run the pipeline in it:
 
 ```bash
-docker-compose up -d dbclust
+docker-compose run --rm dbclust dbclust -c /data/of/dbclust-of-docker.yml
 ```
 
-and use your browser to access the ray.io dashboard at `http://localhost:8265`.
+or set `command: dbclust -c <config.yml>` in `docker-compose.yml` (the commented line) to
+have `docker-compose up -d dbclust` run it.
+
+While the pipeline runs with Ray, its dashboard is at `http://localhost:8265`.
 
 For the fdsnws service, use:
 
