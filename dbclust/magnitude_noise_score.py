@@ -35,6 +35,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from dbclust.sqlite_uri import sqlite_ro_uri
+
 logger = logging.getLogger(__name__)
 
 STATION_COLUMNS = ["event_id", "distance_km", "amplitude_mm", "period_s", "snr", "window_begin", "window_end",
@@ -145,7 +147,7 @@ def read_station_features(path: str) -> pd.DataFrame:
 
 def read_labels(db: str) -> pd.DataFrame:
     """event_id, time, event_type, fake_reason of every event (preferred origin), database opened read-only."""
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    con = sqlite3.connect(sqlite_ro_uri(db), uri=True)
     try:
         return pd.read_sql(
             "SELECT e.event_id, o.time, e.event_type, e.spectrocnn_fake_reason AS fake_reason "

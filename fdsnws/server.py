@@ -30,6 +30,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from dbclust.constants import KM_PER_DEGREE
 from dbclust.datetime_utils import iso_to_sqlite  # noqa: F401 (re-exported)
+from dbclust.sqlite_uri import sqlite_ro_uri
 from dbclust.inject_spatialite import create_safe_connection, load_spatialite
 
 from fdsnws.export_csv import generate_csv_response
@@ -358,7 +359,7 @@ def create_app(
         threadpool instead of stalling the single asyncio event loop that
         every other request (including unrelated ones) shares.
         """
-        conn = create_safe_connection(f"file:{db_path}?mode=ro", uri=True)
+        conn = create_safe_connection(sqlite_ro_uri(db_path), uri=True)
         try:
             cursor = conn.execute(
                 """
@@ -509,7 +510,7 @@ def create_app(
             logging.getLogger().setLevel(logging.DEBUG)
 
         #conn = get_db_connection()
-        conn = create_safe_connection(f"file:{db_path}?mode=ro", uri=True)
+        conn = create_safe_connection(sqlite_ro_uri(db_path), uri=True)
         try:
             spatialite_ok = load_spatialite(conn)
             where = ["1=1"]
@@ -781,7 +782,7 @@ def main():
     try:
         # sqlite3's `with conn:` only manages the transaction (commit/
         # rollback), not closing the connection - wrap it in closing() too.
-        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(sqlite_ro_uri(db_path), uri=True)) as conn:
             cursor = conn.cursor()
             # Check for the presence of the event_coordinates table
             cursor.execute(

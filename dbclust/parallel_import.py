@@ -20,6 +20,8 @@ from pathlib import Path
 from obspy import read_events
 from tqdm import tqdm  # Used only in parallel_import(), not in merge_databases()
 
+from dbclust.sqlite_uri import sqlite_ro_uri
+
 from dbclust.inject_spatialite import (
     create_schema,
     ensure_required_columns_exist,
@@ -520,7 +522,7 @@ def merge_databases(temp_db_paths, final_db_path, enable_quakeml=False, overlap_
             logger.info(f"Merging database {i+1}/{n_total}: {temp_db_path}")
             
             # Open a separate read-only connection to the temp database
-            temp_conn = sqlite3.connect(f"file:{temp_db_path}?mode=ro", uri=True, timeout=60)
+            temp_conn = sqlite3.connect(sqlite_ro_uri(temp_db_path), uri=True, timeout=60)
             temp_cursor = temp_conn.cursor()
             
             try:
