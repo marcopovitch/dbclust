@@ -1943,6 +1943,9 @@ def export_sqlite_to_quakeml(
         start_time (str, optional): Start time for filtering events. Defaults to None.
         end_time (str, optional): End time for filtering events. Defaults to None.
     """
+    if event_ids and (start_time or end_time):
+        # The ids select the events: bounds would be ignored, refuse them.
+        raise ValueError("event_ids and start_time/end_time cannot be combined")
     # Write to a temp file renamed at the end: an export interrupted by an
     # error never leaves a truncated QuakeML (no closing tags) behind.
     tmp_file = f"{output_file}.{os.getpid()}.tmp"
@@ -1980,34 +1983,26 @@ def export_sqlite_to_quakeml(
                     for row in rows:
                         n_skipped += not process_quakeml_row(row, f, namespaces)
             else:
-                # If no event_ids are provided, process all data in the table
-                # count the number of events
-                count_query = (
-                    """
-                    SELECT COUNT(*) FROM event_coordinates as e WHERE e.time >= ? AND e.time < ?;
-                    """
-                    if start_time and end_time
-                    else "SELECT COUNT(*) FROM quakeml;"
-                )
-                cursor.execute(
-                    count_query, (start_time, end_time) if start_time and end_time else ()
-                )
-                row = cursor.fetchone()
+                # Each bound given applies on its own (one bound alone used to
+                # export the whole catalogue).
+                conditions, params = [], []
+                if start_time:
+                    conditions.append("e.time >= ?")
+                    params.append(start_time)
+                if end_time:
+                    conditions.append("e.time < ?")
+                    params.append(end_time)
+                if conditions:
+                    from_where = ("FROM quakeml q JOIN event_coordinates e ON q.event_id = e.event_id "
+                                  "WHERE " + " AND ".join(conditions))
+                else:
+                    from_where = "FROM quakeml q"
+
+                row = cursor.execute(f"SELECT COUNT(*) {from_where}", params).fetchone()
                 count = row[0] if row else 0
                 logger.info(f"Processing {count} events from {start_time} to {end_time}")
 
-                query = (
-                    """
-                    SELECT q.data FROM quakeml q JOIN event_coordinates e ON q.event_id = e.event_id
-                    WHERE e.time >= ? AND e.time < ?;
-                    """
-                    if start_time and end_time
-                    else "SELECT q.data FROM quakeml q;"
-                )
-
-                for row in cursor.execute(
-                    query, (start_time, end_time) if start_time and end_time else ()
-                ):
+                for row in cursor.execute(f"SELECT q.data {from_where}", params):
                     n_skipped += not process_quakeml_row(row, f, namespaces)
 
             # Close the eventParameters tag and the root tag
@@ -5490,6 +5485,9 @@ def parse_arguments() -> argparse.Namespace:
         parser.error("--event-id-csv requires --export-quakeml")
     if (args.start_time or args.end_time) and not args.export_quakeml:
         parser.error("Time range requires --export-quakeml")
+    if (args.event_id or args.event_id_csv) and (args.start_time or args.end_time):
+        parser.error("--event-id/--event-id-csv select the events: they cannot be combined with "
+                     "--start-time/--end-time")
 
     if (args.add_spectrocnn_run or args.apply_spectrocnn_event_type) and not args.spectrocnn_run_id:
         parser.error("--spectrocnn-run-id is required with --add-spectrocnn-run and --apply-spectrocnn-event-type")
