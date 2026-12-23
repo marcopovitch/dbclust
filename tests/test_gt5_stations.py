@@ -108,3 +108,47 @@ def test_db_ps_duplicates_do_not_reach_ten_stations():
     compute_gt5_score(conn)
     status, n150 = conn.execute("SELECT gt5_status, num_stations_150km FROM origins").fetchone()
     assert n150 == 6 and status == 0  # 12 arrivals used to pass ">= 10 stations"
+
+
+# Audit 2026-12-21 #1: injectdb --gallacher-gt5 (SQL) and the injection (ObsPy)
+# gave different CPQ/status for one event: the SQL path took every arrival (a P+S
+# station twice, distant stations in the CPQ) and stored counts/gap/distance.
+import pytest  # noqa: E402
+from obspy.core.event import OriginUncertainty  # noqa: E402
+
+from dbclust.inject_spatialite import compute_gallacher_gt5_score  # noqa: E402
+
+
+@pytest.mark.parametrize("stations", [
+    # the audit probe: five local stations at 5 km and one at 300 km
+    [(f"L{i}", i * 72.0, 5.0, "PS") for i in range(5)] + [("FAR", 10.0, 300.0, "P")],
+    # passes every criterion
+    [(f"L{i}", i * 60.0, 5.0 + 10 * i, "PS") for i in range(6)] + [("FAR", 200.0, 300.0, "P")],
+    # clustered azimuths, P only
+    [(f"L{i}", i * 15.0, 40.0, "P") for i in range(6)] + [("FAR", 30.0, 260.0, "P")],
+])
+def test_gallacher_sql_matches_obspy(stations):
+    origin = _origin(stations)
+    origin.origin_uncertainty = OriginUncertainty(horizontal_uncertainty=2000.0)
+    expected, details = compute_gallacher_gt5_score_obspy(origin)
+
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        """
+        CREATE TABLE origins (id TEXT, preferred INTEGER, depth REAL, depth_type TEXT, erh REAL,
+            cpq REAL, gallacher_gt5_status INTEGER);
+        CREATE TABLE picks (id TEXT, station_name TEXT);
+        CREATE TABLE arrivals (origin_id TEXT, pick_id TEXT, name TEXT,
+            azimuth REAL, distance REAL, time_weight REAL);
+        """
+    )
+    conn.execute("INSERT INTO origins VALUES ('o1', 1, 5000.0, NULL, 2.0, NULL, NULL)")
+    for i, (code, az, dist_km, phases) in enumerate(stations):
+        conn.execute("INSERT INTO picks VALUES (?, ?)", (code, f"FR.{code}"))
+        for ph in phases:
+            conn.execute("INSERT INTO arrivals VALUES ('o1', ?, ?, ?, ?, 1.0)",
+                         (code, ph, az, dist_km / KM_PER_DEGREE))
+    compute_gallacher_gt5_score(conn)
+    cpq, status = conn.execute("SELECT cpq, gallacher_gt5_status FROM origins").fetchone()
+    assert status == int(expected)
+    assert cpq == pytest.approx(details["cpq"])

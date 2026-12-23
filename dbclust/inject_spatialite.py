@@ -62,8 +62,9 @@ from dbclust.constants import KM_PER_DEGREE
 from dbclust.db import validate_sql_identifier
 from dbclust.gap import compute_azimuthal_gap
 from dbclust.gap import compute_secondary_azimuthal_gap
-from dbclust.gt5 import compute_cpq
+from dbclust.gt5 import _stations_from_arrivals
 from dbclust.gt5 import compute_gallacher_gt5_score_obspy
+from dbclust.gt5 import gallacher_gt5_from_stations
 from dbclust.magnitude_run import add_magnitude_run
 from dbclust.magnitude_run import ensure_magnitude_schema
 from dbclust.magnitude_run import MAGNITUDE_TABLES_SQL
@@ -4690,91 +4691,40 @@ def compute_gallacher_gt5_score(conn: sqlite3.Connection) -> None:
     logger.info("Computing Gallacher GT5 metrics for all events...")
     cursor = conn.cursor()
 
-    # Get all preferred origins with relevant fields
-    cursor.execute(
-        """
-        SELECT id, num_stations_10km, num_stations_150km,
-               secondary_azimuthal_gap, maximum_distance, depth,
-               depth_type, erh
-        FROM origins WHERE preferred = 1
-        """
+    # Same metrics as the injection (gt5.compute_gallacher_gt5_score_obspy):
+    # one entry per station of the defining arrivals, CPQ and secondary gap on
+    # the stations within 150 km. Before, CPQ took every arrival (a P+S
+    # station twice, distant stations included) and the counts, gap and
+    # maximum distance came from stored columns computed otherwise, so one
+    # event could get two different statuses. Only the error ellipse differs:
+    # the database keeps erh, not the semi-major axis of the QuakeML.
+    logger.warning(
+        "Gallacher GT5 recomputed from the database: criterion 6 (error ellipse <= 5 km) uses erh, "
+        "not the semi-major axis of the QuakeML used at injection. erh = sqrt(CovXX + CovYY) is at "
+        "least the semi-major axis, so this recomputation is stricter on that criterion: an event "
+        "may lose a GT5 status it got at injection. The other criteria are computed as at injection."
     )
+    cursor.execute("SELECT id, depth, depth_type, erh FROM origins WHERE preferred = 1")
     origins = cursor.fetchall()
 
-    for row in origins:
-        (
-            origin_id,
-            num_stations_10km,
-            num_stations_150km,
-            secondary_gap,
-            max_distance_deg,
-            depth_m,
-            depth_type,
-            erh,
-        ) = row
-
-        # Get arrivals with azimuth, distance and phase info
+    for origin_id, depth_m, depth_type, erh in origins:
         # station_name contains "NET.STA" as stored at injection time
         cursor.execute(
             """
-            SELECT a.azimuth, a.distance, a.name, p.station_name
+            SELECT p.station_name, a.azimuth, a.distance, a.name
             FROM arrivals a
             JOIN picks p ON a.pick_id = p.id
             WHERE a.origin_id = ? AND a.time_weight > 0
-              AND a.azimuth IS NOT NULL AND a.distance IS NOT NULL
             """,
             (origin_id,),
         )
-        arrivals = cursor.fetchall()
-
-        if len(arrivals) < 3:
-            cursor.execute(
-                "UPDATE origins SET cpq = NULL, gallacher_gt5_status = 0 WHERE id = ?",
-                (origin_id,),
-            )
-            continue
-
-        azimuths = [a[0] for a in arrivals]
-        distances_km = [a[1] * KM_PER_DEGREE for a in arrivals]
-
-        # Stations with both P and S (station_name is "NET.STA")
-        stations_with_p = set()
-        stations_with_s = set()
-        for _, _, phase, station_name in arrivals:
-            if phase and station_name:
-                ph = phase.upper()
-                if ph.startswith("P"):
-                    stations_with_p.add(station_name)
-                elif ph.startswith("S"):
-                    stations_with_s.add(station_name)
-        num_stations_both_ps = len(stations_with_p & stations_with_s)
-
-        cpq = compute_cpq(azimuths)
-
-        # Recompute station counts from arrivals if DB values are missing
-        # Distinct stations, like the injection counts (a P+S station counts once)
-        def _n_stations_within(km):
-            return len({a[3] for a in arrivals if a[1] * KM_PER_DEGREE <= km})
-
-        n10 = num_stations_10km if num_stations_10km is not None else _n_stations_within(10)
-        n150 = num_stations_150km if num_stations_150km is not None else _n_stations_within(150)
-
-        depth_km = depth_m / 1000.0 if depth_m is not None else None
-        depth_is_fixed = False
-        if depth_type:
-            dt = str(depth_type).lower()
-            depth_is_fixed = "operator" in dt or "fixed" in dt
-
-        gallacher_gt5 = all([
-            n150 >= 5,
-            cpq is not None and cpq >= 0.4,
-            secondary_gap is not None and secondary_gap <= 210,
-            (n10 >= 1) or (num_stations_both_ps >= 5),
-            max_distance_deg is not None and max_distance_deg >= 2.0,
-            erh is not None and erh <= 5.0,
-            depth_km is not None and not depth_is_fixed,
-            depth_km is not None and depth_km <= 35.0,
-        ])
+        gallacher_gt5, details = gallacher_gt5_from_stations(
+            _stations_from_arrivals(cursor.fetchall()),
+            erh,
+            depth_m / 1000.0 if depth_m is not None else None,
+            depth_type,
+        )
+        cpq = details.get("cpq")
 
         cursor.execute(
             "UPDATE origins SET cpq = ?, gallacher_gt5_status = ? WHERE id = ?",
