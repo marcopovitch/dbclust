@@ -80,7 +80,7 @@ def test_fragment_fuses_into_compatible_larger_event():
 
     n_fused = _refuse_fragment_events(
         clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
-        vmean=5.0, max_origin_tt_s=5.0,
+        vmean=5.0,
     )
 
     assert n_fused == 1
@@ -103,7 +103,7 @@ def test_distinct_nearby_event_is_not_fused():
 
     n_fused = _refuse_fragment_events(
         clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
-        vmean=5.0, max_origin_tt_s=5.0,
+        vmean=5.0,
     )
 
     assert n_fused == 0
@@ -120,7 +120,7 @@ def test_fragment_larger_than_frag_max_st_is_not_fused():
 
     n_fused = _refuse_fragment_events(
         clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
-        vmean=5.0, max_origin_tt_s=5.0,
+        vmean=5.0,
     )
 
     assert n_fused == 0
@@ -139,7 +139,7 @@ def test_too_few_cross_pairs_blocks_fusion():
 
     n_fused = _refuse_fragment_events(
         clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
-        vmean=5.0, max_origin_tt_s=5.0,
+        vmean=5.0,
     )
 
     assert n_fused == 0
@@ -149,7 +149,7 @@ def test_too_few_cross_pairs_blocks_fusion():
 def test_empty_clusters_is_a_noop():
     n_fused = _refuse_fragment_events(
         [], [], vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
-        vmean=5.0, max_origin_tt_s=5.0,
+        vmean=5.0,
     )
     assert n_fused == 0
 
@@ -172,11 +172,10 @@ def test_distant_origin_fragment_is_not_fused():
 
     The moveout re-fusion fused a 4-pick all-S fragment (Massif Central
     stations) into a teleseism cluster although their preloc origins were
-    29.07 s and ~175 km apart: the origin bound was max_search_dist (70 s,
-    a pick-pair search radius whose distance term accommodates inter-station
-    moveout, not an origin-separation scale), and the S-S cross pairs ~250 km
-    apart satisfied dt <= d/vs trivially (run log: fraction 1.00, 60/60).
-    The origin separation bound (preloc pseudo-TT <= max_origin_tt_s) must
+    29.07 s apart: the origin bound was max_search_dist (70 s, a pick-pair
+    search radius, not an origin-separation scale), and the S-S cross pairs
+    ~250 km apart satisfied dt <= d/vs trivially (run log: fraction 1.00,
+    60/60). The origin dt bound (REFUSION_MAX_ORIGIN_DT_S = 10 s) must
     block the fusion.
     """
     t0 = T0
@@ -198,7 +197,7 @@ def test_distant_origin_fragment_is_not_fused():
 
     n_fused = _refuse_fragment_events(
         clusters, prelocs, vp=6.0, vs=3.5, min_station_count=4,
-        max_search_dist=70.0, vmean=5.0, max_origin_tt_s=5.0,
+        max_search_dist=70.0, vmean=5.0,
     )
 
     assert n_fused == 0
@@ -209,7 +208,7 @@ def test_unlinkable_cross_pairs_block_fusion_despite_close_origins():
     """Regression — linkability veto in cross_moveout_ok.
 
     With preloc origins nearly identical (pseudo-TT well below
-    max_origin_tt_s), same-phase cross pairs whose pseudo-TT exceeds
+    max_origin_dt_s), same-phase cross pairs whose pseudo-TT exceeds
     max_search_dist were never edges in the clustering graph: the moveout
     filter cannot have been what split them, and dt <= d/v alone is
     trivially true at large distances (d/vs > 100 s). They must veto the
@@ -234,7 +233,7 @@ def test_unlinkable_cross_pairs_block_fusion_despite_close_origins():
 
     n_fused = _refuse_fragment_events(
         clusters, prelocs, vp=6.0, vs=3.5, min_station_count=4,
-        max_search_dist=70.0, vmean=5.0, max_origin_tt_s=5.0,
+        max_search_dist=70.0, vmean=5.0,
     )
 
     assert n_fused == 0

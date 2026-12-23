@@ -1345,10 +1345,7 @@ def dbclust2pyocto(
             # before returning — myclust.preloc may be None (no PyOcto prelocs
             # were ever produced on this path), in which case there is nothing
             # for the fusion to keep aligned, so skip it.
-            if _apply_moveout_refusion(
-                myclust, myclust.clusters, myclust.preloc,
-                associator_cfg.pick_match_tolerance,
-            ):
+            if _apply_moveout_refusion(myclust, myclust.clusters, myclust.preloc):
                 myclust.n_clusters = len(myclust.clusters)
             return myclust
         return None
@@ -1411,10 +1408,7 @@ def dbclust2pyocto(
         # same list object as newclust.clusters (assigned above; aggregate mutates
         # it in place and never changes the cluster count), so fusing it and
         # refreshing n_clusters yields a valid, fragment-free partial.
-        n_fused = _apply_moveout_refusion(
-            myclust, pyocto_clusters, pyocto_preloc,
-            associator_cfg.pick_match_tolerance,
-        )
+        n_fused = _apply_moveout_refusion(myclust, pyocto_clusters, pyocto_preloc)
         if n_fused:
             # a fusion shrinks newclust.clusters but
             # clusters_stability was only ever set to the pre-fusion
@@ -1446,10 +1440,7 @@ def dbclust2pyocto(
     # far stations). Runs before the cluster count is taken so a fusion is
     # reflected in newclust.n_clusters. Only meaningful when the moveout
     # filter was active.
-    _apply_moveout_refusion(
-        myclust, pyocto_clusters, pyocto_preloc,
-        associator_cfg.pick_match_tolerance,
-    )
+    _apply_moveout_refusion(myclust, pyocto_clusters, pyocto_preloc)
 
     # Cross-event P-S coherence: an S pick held by a cluster whose preloc is
     # too far for the observed S-P delay (with an earlier same-station P
@@ -1549,7 +1540,6 @@ def _apply_moveout_refusion(
     myclust,
     clusters: List[List[Phase]],
     prelocs: Optional[List[dict]],
-    pick_match_tolerance: float,
 ) -> int:
     """Re-fuse Leiden moveout fragments in ``clusters``, if the moveout filter
     was active for ``myclust``. Returns the number of fusions performed (0 if
@@ -1561,10 +1551,6 @@ def _apply_moveout_refusion(
     MultipleEventIDsWithSameAgencyError exception path, and the normal
     success path), so a future change to how/when re-fusion runs only needs
     to be made once.
-
-    ``pick_match_tolerance`` is the associator's current tolerance: it bounds
-    the preloc separation (pseudo-travel time) below which two PyOcto events
-    can be fragments of one physical event.
     """
     if prelocs is None:
         return 0
@@ -1578,7 +1564,6 @@ def _apply_moveout_refusion(
         min_station_count=myclust.min_station_count,
         max_search_dist=myclust.max_search_dist,
         vmean=myclust.average_velocity,
-        max_origin_tt_s=pick_match_tolerance,
     )
 
 
@@ -1609,6 +1594,16 @@ def _moveout_fusion_params(myclust) -> Optional[Tuple[float, float]]:
     return (float(vp), float(vs))
 
 
+# Origin-time bound (seconds, pure dt between the two prelocs) for the
+# moveout fragment re-fusion (_refuse_fragment_events). Bench evidence
+# (2026-12-26, day 2014-07-09 + close_in_time vs 298e422): legitimate
+# fragment fusions observed at dt = 3.1-9.2 s, teleseism-ghost fusions at
+# dt = 29-46 s — cleanly separated by this value, which also restores the
+# pre-a94df95 hardcoded bound that a94df95 had replaced by max_search_dist
+# (70 s, 7x looser, the value that let the 2022-07-24 ghost assemble).
+REFUSION_MAX_ORIGIN_DT_S = 10.0
+
+
 def _refuse_fragment_events(
     clusters: List[List[Phase]],
     prelocs: List[dict],
@@ -1617,7 +1612,7 @@ def _refuse_fragment_events(
     min_station_count: int,
     max_search_dist: float,
     vmean: float,
-    max_origin_tt_s: float,
+    max_origin_dt_s: float = REFUSION_MAX_ORIGIN_DT_S,
     station_ratio_max: float = 0.35,
     min_pairs_checked: int = 3,
 ) -> int:
@@ -1652,18 +1647,23 @@ def _refuse_fragment_events(
             graph, so the moveout filter cannot have been what split it.
         vmean: the clustering's average velocity (km/s,
             ``Clusterize.average_velocity``), used for the pseudo-travel-time
-            metric between two prelocs and between two picks.
-        max_origin_tt_s: origin-separation bound (seconds of pseudo-travel
-            time between the two prelocs, ``preloc_pseudo_tt``). Two
-            fragments of one physical event share their origin within
-            location error, so this must be a tight, time-scale value — the
-            pipeline's pick_match_tolerance — not max_search_dist: the latter
-            is a pick-pair search radius whose distance term accommodates
-            inter-station moveout (hundreds of km), which is meaningless
-            between two origins of the same event. Reusing it there (commit
-            a94df95, previously a hardcoded 10 s) let a fragment whose
-            preloc was 29 s and ~230 km away from the target's be fused into
-            it (2022-07-24 ghost event, sihex2022BeSTFlfJTw).
+            linkability metric between two picks in cross_moveout_ok().
+        max_origin_dt_s: origin-time bound (seconds, pure dt between the two
+            prelocs, default ``REFUSION_MAX_ORIGIN_DT_S``). Two fragments of
+            one physical event share their origin within preloc location
+            error, so this must be a tight time-scale value — not
+            max_search_dist, which is a pick-pair search radius whose
+            distance term accommodates inter-station moveout (hundreds of
+            km), meaningless between two origins of the same event. Reusing
+            it there (commit a94df95, previously a hardcoded 10 s) let
+            fragments whose prelocs were 29-46 s apart fuse into teleseism
+            clusters (2022-07-24 ghost event, sihex2022BeSTFlfJTw; day
+            2014-07-09 fusion at dt=46.49 s). The bench (2026-12-26) shows
+            legitimate fusions at dt = 3.1-9.2 s and ghost fusions at
+            dt = 29-46 s, cleanly separated by the restored 10 s value;
+            an intermediate attempt at pick_match_tolerance (5 s, pseudo-TT)
+            blocked legitimate fusions at dt = 5.03 s and degraded a
+            catalog-anchored A event to B on close_in_time.
 
     Design note (all remaining tunables were previously independent magic
     numbers; each is now either derived from an existing config value above,
@@ -1674,12 +1674,11 @@ def _refuse_fragment_events(
           2 * min_station_count respectively, so they track the pipeline's
           own definition of "enough stations for a credible event" instead
           of drifting independently from it.
-        - max_origin_diff_s (used to be a hardcoded 10.0s, then briefly
-          max_search_dist): replaced by max_origin_tt_s, the pick_match_tolerance
-          applied to the preloc pseudo-travel-time separation (see Args above).
-          max_search_dist is a pick-pair search radius, not an origin
-          separation scale — preloc_pseudo_tt's own docstring states origin
-          separations are not comparable to it.
+        - max_origin_diff_s (hardcoded 10.0 s before a94df95, then
+          max_search_dist = 70 s, then pick_match_tolerance on the preloc
+          pseudo-TT): now max_origin_dt_s, defaulting to
+          REFUSION_MAX_ORIGIN_DT_S = 10 s — the value the bench evidence
+          supports (see Args above).
         - min_compat_fraction (used to be a configurable-looking float
           always called with 1.0): removed. cross_moveout_ok() now always
           requires every checked cross pair to be compatible — the
@@ -1794,12 +1793,13 @@ def _refuse_fragment_events(
                 large_preloc = prelocs[j]
                 if not large_preloc or not large_preloc.get("time"):
                     continue
-                sep = preloc_pseudo_tt(small_preloc, large_preloc, vmean)
-                if sep is None or sep[2] > max_origin_tt_s:
-                    # Origins too far apart in pseudo-travel time to be
-                    # fragments of one physical event (see Args): fragments
-                    # of a single event share their origin within location
-                    # error, not within the pick-pair search radius.
+                dt = abs(
+                    small_preloc["time"].timestamp()
+                    - large_preloc["time"].timestamp()
+                )
+                if dt > max_origin_dt_s:
+                    # Origins too far apart in time to be fragments of one
+                    # physical event (see Args and REFUSION_MAX_ORIGIN_DT_S).
                     continue
                 ok, n_ok, n_pairs = cross_moveout_ok(clusters[i], clusters[j])
                 if not ok:
@@ -1809,8 +1809,7 @@ def _refuse_fragment_events(
                     f"({len(small_stations)} stations) into {len(clusters[j])} picks "
                     f"({n_large} stations); cross-pair moveout fraction={n_ok / n_pairs:.2f} "
                     f"({n_ok}/{n_pairs}); "
-                    f"origin separation tt={sep[2]:.2f}s (dt={sep[1]:.2f}s, "
-                    f"dist={sep[0]:.1f}km)"
+                    f"origin dt={dt:.2f}s"
                 )
                 clusters[j] = _dedup_picks_prefer_event_id(clusters[j] + clusters[i])
                 clusters.pop(i)
