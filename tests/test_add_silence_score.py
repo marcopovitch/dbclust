@@ -106,6 +106,17 @@ def test_unknown_origin_skipped(conn, tmp_path):
     assert ids == {"o2", "o3"}
 
 
+def test_origin_of_another_event_skipped(conn, tmp_path):
+    """Audit 2026-12-21 #6: the views join on origin_id only, so ('o1', 'e2') scored e1."""
+    p = _csv(tmp_path)
+    df = pd.read_csv(p)
+    df.loc[0, "event_id"] = "e2"          # o1 belongs to e1
+    df.to_csv(p, index=False)
+    add_silence_score(conn, p)
+    rows = sorted(conn.execute("SELECT origin_id, event_id FROM silence_scores"))
+    assert rows == [("o2", "e2"), ("o3", "e3")]
+
+
 def test_fingerprint_conflict_refused_then_replace(conn, tmp_path):
     add_silence_score(conn, _csv(tmp_path, fp="fp1"))
     with pytest.raises(ValueError, match="replace-silence-scores"):

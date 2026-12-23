@@ -3505,13 +3505,26 @@ def add_silence_score(
     cursor = conn.cursor()
     has_origin_id_col = "origin_id" in df.columns
 
+    skipped_event_mismatch = 0
     if has_origin_id_col:
-        # Build set of known origin ids for validation
-        cursor.execute("SELECT id FROM origins")
-        known_origins = {r[0] for r in cursor.fetchall()}
+        # Known origins and their event: the views join silence_scores on
+        # origin_id only, so a row whose event_id is not the origin's event
+        # would score another event than the one the CSV names.
+        cursor.execute("SELECT id, event_id FROM origins")
+        origin_event = {r[0]: r[1] for r in cursor.fetchall()}
         df_matched = df[df["origin_id"].notna()].copy()
-        skipped_no_origin = int((~df_matched["origin_id"].isin(known_origins)).sum())
-        df_matched = df_matched[df_matched["origin_id"].isin(known_origins)]
+        skipped_no_origin = int((~df_matched["origin_id"].isin(origin_event)).sum())
+        df_matched = df_matched[df_matched["origin_id"].isin(origin_event)]
+        same_event = df_matched["origin_id"].map(origin_event) == df_matched["event_id"]
+        skipped_event_mismatch = int((~same_event).sum())
+        if skipped_event_mismatch:
+            bad = df_matched[~same_event].iloc[0]
+            logger.warning(
+                f"{skipped_event_mismatch} silence score row(s) skipped: origin_id of another event, "
+                f"e.g. origin {bad['origin_id']} belongs to {origin_event[bad['origin_id']]}, "
+                f"not {bad['event_id']}"
+            )
+        df_matched = df_matched[same_event]
         skipped_no_event = 0
     else:
         cursor.execute("SELECT event_id, id FROM origins WHERE preferred = 1")
@@ -3576,6 +3589,7 @@ def add_silence_score(
         + f", {n_null} with NULL score"
         + (f", {skipped_no_event} event not found" if skipped_no_event else "")
         + (f", {skipped_no_origin} origin not found" if skipped_no_origin else "")
+        + (f", {skipped_event_mismatch} origin of another event" if skipped_event_mismatch else "")
     )
     logger.info(msg)
     print(f"  {msg}")
