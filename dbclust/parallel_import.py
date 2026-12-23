@@ -20,6 +20,8 @@ from pathlib import Path
 from obspy import read_events
 from tqdm import tqdm  # Used only in parallel_import(), not in merge_databases()
 
+from dbclust.sqlite_uri import sqlite_ro_uri
+
 from dbclust.inject_spatialite import (
     create_schema,
     ensure_required_columns_exist,
@@ -48,7 +50,8 @@ def deduplicate_cross_partition_events(
     Two events are duplicates if their manual picks share >= min_shared_catalog_ids
     distinct source_event_id values. The survivor is the event whose first pick is
     the earliest (i.e. the job that saw the most picks). The loser is deleted via
-    CASCADE.
+    CASCADE. An event is deleted only as the duplicate of an event that stays: in
+    a chain A-B-C where A and C share nothing, A and C are kept and B is deleted.
 
     When the span between the earliest and latest pick (across both events'
     picks) exceeds overlap_window_s, the survivor's localisation may be
@@ -171,25 +174,42 @@ def deduplicate_cross_partition_events(
     """, event_ids_involved)
     ev_pickspan = {row[0]: (row[1], row[2]) for row in cursor.fetchall()}
 
-    # Pure-Python loop: winner/loser selection + span check
-    losers = []
+    # Survivor selection. Ranking: earliest first pick, then more phases, then
+    # event_id (the old pairwise rule: on a full tie the smaller id won).
+    # Events are taken best first: one not already removed is kept, and its
+    # duplicates not yet decided are removed. So every removed event shares
+    # picks with an event that stays. Deciding each pair on its own deleted
+    # C in a chain A-B-C (A beats B, B beats C) although B was deleted too
+    # and A and C share nothing: C may be another earthquake that B bridged.
+    def rank(ev):
+        fp, _, nph = ev_info.get(ev, (None, None, 0))
+        return (fp or "", -(nph or 0), ev)
+
+    neighbours: dict = defaultdict(dict)   # event_id → {duplicate event_id: n_shared}
     for ev1, ev2, n_shared in pairs:
-        fp1, t1, nph1 = ev_info.get(ev1, (None, None, 0))
-        fp2, t2, nph2 = ev_info.get(ev2, (None, None, 0))
+        neighbours[ev1][ev2] = n_shared
+        neighbours[ev2][ev1] = n_shared
 
-        # Earliest first pick wins; on a tie, the event with more phases
-        # (with "<=" the tie-break was never reached: ev1 always won).
-        if (fp1 or "") < (fp2 or "") or (fp1 == fp2 and (nph1 or 0) >= (nph2 or 0)):
-            winner, loser = ev1, ev2
-            t_winner, nph_winner, fp_winner = t1, nph1, fp1
-            fp_loser, nph_loser = fp2, nph2
-        else:
-            winner, loser = ev2, ev1
-            t_winner, nph_winner, fp_winner = t2, nph2, fp2
-            fp_loser, nph_loser = fp1, nph1
+    kept: set = set()
+    decisions = []                         # (winner, loser, n_shared)
+    removed: set = set()
+    for ev in sorted(neighbours, key=rank):
+        if ev in removed:
+            continue
+        kept.add(ev)
+        for other in sorted(neighbours[ev], key=rank):
+            if other not in kept and other not in removed:
+                removed.add(other)
+                decisions.append((ev, other, neighbours[ev][other]))
 
-        min1, max1 = ev_pickspan.get(ev1, (None, None))
-        min2, max2 = ev_pickspan.get(ev2, (None, None))
+    # Report + span check of each (survivor, removed) pair
+    losers = []
+    for winner, loser, n_shared in decisions:
+        fp_winner, t_winner, nph_winner = ev_info.get(winner, (None, None, 0))
+        fp_loser, _, nph_loser = ev_info.get(loser, (None, None, 0))
+
+        min1, max1 = ev_pickspan.get(winner, (None, None))
+        min2, max2 = ev_pickspan.get(loser, (None, None))
         first_pick_union = min(filter(None, [min1, min2]), default=None)
         last_pick_union  = max(filter(None, [max1, max2]), default=None)
 
@@ -339,33 +359,35 @@ def detect_suspicious_duplicates(
             ev_picks[ev].append((sta, phase or '', ptime, mode))
 
     # Step 2: for each candidate pair, count stations with auto/manual conflict in memory
-    suspicious = []
-    for ev1, ev2, t1, t2, lat1, lon1, ph1, lat2, lon2, ph2, dt_s, dist_km in origin_pairs:
-        picks1 = ev_picks.get(ev1, [])
-        picks2 = ev_picks.get(ev2, [])
-
-        # Build lookup: (station, phase) → times for auto picks in ev1
-        auto1: dict = defaultdict(list)
-        for sta, phase, ptime, mode in picks1:
+    def _conflict_stations(auto_picks, manual_picks) -> set:
+        """Stations where a manual pick lies within max_pick_dt_s of an automatic pick of the same phase."""
+        auto: dict = defaultdict(list)    # (station, phase) → times of the automatic picks
+        for sta, phase, ptime, mode in auto_picks:
             if mode == 'automatic':
-                auto1[(sta, phase)].append(ptime)
-
-        # Count stations where ev2 has a manual pick close to ev1's auto pick
-        n_conflict = 0
-        seen_stations = set()
-        for sta, phase, ptime, mode in picks2:
-            if mode != 'manual' or sta in seen_stations:
+                auto[(sta, phase)].append(ptime)
+        stations = set()
+        for sta, phase, ptime, mode in manual_picks:
+            if mode != 'manual' or sta in stations:
                 continue
-            for t_auto in auto1.get((sta, phase), []):
+            for t_auto in auto.get((sta, phase), []):
                 try:
                     delta = abs((datetime.fromisoformat(ptime.replace("Z", "+00:00")) -
                                  datetime.fromisoformat(t_auto.replace("Z", "+00:00"))).total_seconds())
                 except Exception:
                     delta = abs(float(ptime) - float(t_auto)) if ptime and t_auto else 999
                 if delta < max_pick_dt_s:
-                    n_conflict += 1
-                    seen_stations.add(sta)
+                    stations.add(sta)
                     break
+        return stations
+
+    suspicious = []
+    for ev1, ev2, t1, t2, lat1, lon1, ph1, lat2, lon2, ph2, dt_s, dist_km in origin_pairs:
+        picks1 = ev_picks.get(ev1, [])
+        picks2 = ev_picks.get(ev2, [])
+        # Both orientations: the automatic picks may be in either event (the
+        # pair order is only event_id order, so checking ev1 automatic vs ev2
+        # manual missed the conflict whenever the manual event had the smaller id).
+        n_conflict = len(_conflict_stations(picks1, picks2) | _conflict_stations(picks2, picks1))
 
         if n_conflict < min_conflict_stations:
             continue
@@ -502,7 +524,7 @@ def merge_databases(temp_db_paths, final_db_path, enable_quakeml=False, overlap_
             logger.info(f"Merging database {i+1}/{n_total}: {temp_db_path}")
             
             # Open a separate read-only connection to the temp database
-            temp_conn = sqlite3.connect(f"file:{temp_db_path}?mode=ro", uri=True, timeout=60)
+            temp_conn = sqlite3.connect(sqlite_ro_uri(temp_db_path), uri=True, timeout=60)
             temp_cursor = temp_conn.cursor()
             
             try:

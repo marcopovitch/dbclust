@@ -582,3 +582,34 @@ def test_csv_without_header_stops_before_writing(tmp_path, content):
     assert _all_stations(output) == ["A1", "B1"]
     with open(manifest_path(output), "rb") as fh:
         assert fh.read() == manifest_before
+
+
+def test_retry_after_crash_before_manifest_save_does_not_duplicate(tmp_path, monkeypatch):
+    """Audit 2026-12-21 #3: partitions are published before the manifest is saved.
+
+    A run interrupted in between left the new CSV out of the manifest; the retry
+    gave it a fresh random id, so its rows already published were kept and
+    published again (1 -> 3 rows instead of 2).
+    """
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    output = str(tmp_path / "out.pq")
+    make_csv(csv_dir / "base.csv", [default_row("2025-03-01T10:00:00")])
+    _sync(csv_dir, output)
+
+    make_csv(csv_dir / "new.csv", [default_row("2025-03-02T10:00:00", station="ST2")])
+
+    def crash(self, path):
+        raise KeyboardInterrupt("killed after publication")
+
+    with monkeypatch.context() as m:
+        m.setattr(Manifest, "save", crash)
+        with pytest.raises(KeyboardInterrupt):
+            _sync(csv_dir, output)
+    assert _all_stations(output) == ["ST1", "ST2"]     # published, manifest not saved
+
+    _sync(csv_dir, output)                                # retry with the old manifest
+    assert _all_stations(output) == ["ST1", "ST2"]
+    assert count_partition_files(output, 2025, 3) == 1
+    _sync(csv_dir, output)                                # and nothing left to do
+    assert _all_stations(output) == ["ST1", "ST2"]

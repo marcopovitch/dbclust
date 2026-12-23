@@ -30,6 +30,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from dbclust.constants import KM_PER_DEGREE
 from dbclust.datetime_utils import iso_to_sqlite  # noqa: F401 (re-exported)
+from dbclust.sqlite_uri import sqlite_ro_uri
 from dbclust.inject_spatialite import create_safe_connection, load_spatialite
 
 from fdsnws.export_csv import generate_csv_response
@@ -217,6 +218,8 @@ def _decode_and_filter_waveforms(mseed_content: bytes, filter: str, window_s: fl
 
 # Server-side cap on events per query (see create_app); 0/None disables it.
 DEFAULT_MAX_EVENTS = 50000
+# Longest waveform window, CLI default and window_s query parameter alike (s)
+MAX_WAVEFORMS_WINDOW_S = 120.0
 
 def create_app(
     db_path: str,
@@ -232,7 +235,17 @@ def create_app(
     an explicit limit at or below it, gets HTTP 413 instead of loading the
     whole catalogue in memory. The FDSN standard sets no default limit, so
     this is a server-side safety bound, not a silent truncation.
+
+    waveforms_window_s must lie in ]0, MAX_WAVEFORMS_WINDOW_S], like the
+    window_s query parameter: a zero or negative window used to return one
+    sample per trace, a plausible-looking but empty waveform.
     """
+    if max_events is not None and max_events < 0:
+        raise ValueError(f"max_events must be >= 0 (0 = no cap), not {max_events}")
+    if not 0 < waveforms_window_s <= MAX_WAVEFORMS_WINDOW_S:
+        raise ValueError(
+            f"waveforms_window_s must be in ]0, {MAX_WAVEFORMS_WINDOW_S:g}] s, not {waveforms_window_s}"
+        )
     app = FastAPI(
         debug=debug,
         title="FDSN Web Service (Spatialite)",
@@ -358,7 +371,7 @@ def create_app(
         threadpool instead of stalling the single asyncio event loop that
         every other request (including unrelated ones) shares.
         """
-        conn = create_safe_connection(f"file:{db_path}?mode=ro", uri=True)
+        conn = create_safe_connection(sqlite_ro_uri(db_path), uri=True)
         try:
             cursor = conn.execute(
                 """
@@ -388,7 +401,7 @@ def create_app(
     @app.get("/api/waveforms")
     async def get_waveforms(
         eventid: str = Query(...),
-        window_s: Optional[float] = Query(None, gt=0, le=120),
+        window_s: Optional[float] = Query(None, gt=0, le=MAX_WAVEFORMS_WINDOW_S),
         filter: str = Query("none", pattern="^(none|4-20|8-32)$"),
     ):
         """Raw per-trace waveforms for one event, decoded from spectrocnn's
@@ -509,7 +522,7 @@ def create_app(
             logging.getLogger().setLevel(logging.DEBUG)
 
         #conn = get_db_connection()
-        conn = create_safe_connection(f"file:{db_path}?mode=ro", uri=True)
+        conn = create_safe_connection(sqlite_ro_uri(db_path), uri=True)
         try:
             spatialite_ok = load_spatialite(conn)
             where = ["1=1"]
@@ -770,6 +783,11 @@ def main():
 
     # Parse arguments
     args = parser.parse_args()
+    if args.max_events < 0:
+        parser.error(f"--max-events must be >= 0 (0 = no cap), not {args.max_events}")
+    if not 0 < args.waveforms_window <= MAX_WAVEFORMS_WINDOW_S:
+        parser.error(f"--waveforms-window must be in ]0, {MAX_WAVEFORMS_WINDOW_S:g}] s, "
+                     f"not {args.waveforms_window}")
 
     # Check database path
     db_path = Path(args.db).expanduser()  # Handles ~ in paths
@@ -781,7 +799,7 @@ def main():
     try:
         # sqlite3's `with conn:` only manages the transaction (commit/
         # rollback), not closing the connection - wrap it in closing() too.
-        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(sqlite_ro_uri(db_path), uri=True)) as conn:
             cursor = conn.cursor()
             # Check for the presence of the event_coordinates table
             cursor.execute(

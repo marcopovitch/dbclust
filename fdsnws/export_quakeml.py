@@ -5,6 +5,7 @@ from datetime import datetime
 
 from fastapi.responses import StreamingResponse
 
+from dbclust.sqlite_uri import sqlite_ro_uri
 from dbclust.inject_spatialite import process_quakeml_row, create_safe_connection
 
 QUAKEML_HEADER = """<?xml version="1.0" encoding="UTF-8"?>
@@ -30,7 +31,7 @@ def generate_quake_response(event_ids, db_path):
         yield QUAKEML_HEADER
         conn = None
         try:
-            conn = create_safe_connection(f"file:{db_path}?mode=ro", uri=True)
+            conn = create_safe_connection(sqlite_ro_uri(db_path), uri=True)
             # Process event_ids in chunks
             for i in range(0, len(event_ids), MAX_EVENT_BUFF):
                 chunk = event_ids[i : i + MAX_EVENT_BUFF]

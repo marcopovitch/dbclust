@@ -62,8 +62,9 @@ from dbclust.constants import KM_PER_DEGREE
 from dbclust.db import validate_sql_identifier
 from dbclust.gap import compute_azimuthal_gap
 from dbclust.gap import compute_secondary_azimuthal_gap
-from dbclust.gt5 import compute_cpq
+from dbclust.gt5 import _stations_from_arrivals
 from dbclust.gt5 import compute_gallacher_gt5_score_obspy
+from dbclust.gt5 import gallacher_gt5_from_stations
 from dbclust.magnitude_run import add_magnitude_run
 from dbclust.magnitude_run import ensure_magnitude_schema
 from dbclust.magnitude_run import MAGNITUDE_TABLES_SQL
@@ -1942,6 +1943,9 @@ def export_sqlite_to_quakeml(
         start_time (str, optional): Start time for filtering events. Defaults to None.
         end_time (str, optional): End time for filtering events. Defaults to None.
     """
+    if event_ids and (start_time or end_time):
+        # The ids select the events: bounds would be ignored, refuse them.
+        raise ValueError("event_ids and start_time/end_time cannot be combined")
     # Write to a temp file renamed at the end: an export interrupted by an
     # error never leaves a truncated QuakeML (no closing tags) behind.
     tmp_file = f"{output_file}.{os.getpid()}.tmp"
@@ -1979,34 +1983,26 @@ def export_sqlite_to_quakeml(
                     for row in rows:
                         n_skipped += not process_quakeml_row(row, f, namespaces)
             else:
-                # If no event_ids are provided, process all data in the table
-                # count the number of events
-                count_query = (
-                    """
-                    SELECT COUNT(*) FROM event_coordinates as e WHERE e.time >= ? AND e.time < ?;
-                    """
-                    if start_time and end_time
-                    else "SELECT COUNT(*) FROM quakeml;"
-                )
-                cursor.execute(
-                    count_query, (start_time, end_time) if start_time and end_time else ()
-                )
-                row = cursor.fetchone()
+                # Each bound given applies on its own (one bound alone used to
+                # export the whole catalogue).
+                conditions, params = [], []
+                if start_time:
+                    conditions.append("e.time >= ?")
+                    params.append(start_time)
+                if end_time:
+                    conditions.append("e.time < ?")
+                    params.append(end_time)
+                if conditions:
+                    from_where = ("FROM quakeml q JOIN event_coordinates e ON q.event_id = e.event_id "
+                                  "WHERE " + " AND ".join(conditions))
+                else:
+                    from_where = "FROM quakeml q"
+
+                row = cursor.execute(f"SELECT COUNT(*) {from_where}", params).fetchone()
                 count = row[0] if row else 0
                 logger.info(f"Processing {count} events from {start_time} to {end_time}")
 
-                query = (
-                    """
-                    SELECT q.data FROM quakeml q JOIN event_coordinates e ON q.event_id = e.event_id
-                    WHERE e.time >= ? AND e.time < ?;
-                    """
-                    if start_time and end_time
-                    else "SELECT q.data FROM quakeml q;"
-                )
-
-                for row in cursor.execute(
-                    query, (start_time, end_time) if start_time and end_time else ()
-                ):
+                for row in cursor.execute(f"SELECT q.data {from_where}", params):
                     n_skipped += not process_quakeml_row(row, f, namespaces)
 
             # Close the eventParameters tag and the root tag
@@ -3509,13 +3505,26 @@ def add_silence_score(
     cursor = conn.cursor()
     has_origin_id_col = "origin_id" in df.columns
 
+    skipped_event_mismatch = 0
     if has_origin_id_col:
-        # Build set of known origin ids for validation
-        cursor.execute("SELECT id FROM origins")
-        known_origins = {r[0] for r in cursor.fetchall()}
+        # Known origins and their event: the views join silence_scores on
+        # origin_id only, so a row whose event_id is not the origin's event
+        # would score another event than the one the CSV names.
+        cursor.execute("SELECT id, event_id FROM origins")
+        origin_event = {r[0]: r[1] for r in cursor.fetchall()}
         df_matched = df[df["origin_id"].notna()].copy()
-        skipped_no_origin = int((~df_matched["origin_id"].isin(known_origins)).sum())
-        df_matched = df_matched[df_matched["origin_id"].isin(known_origins)]
+        skipped_no_origin = int((~df_matched["origin_id"].isin(origin_event)).sum())
+        df_matched = df_matched[df_matched["origin_id"].isin(origin_event)]
+        same_event = df_matched["origin_id"].map(origin_event) == df_matched["event_id"]
+        skipped_event_mismatch = int((~same_event).sum())
+        if skipped_event_mismatch:
+            bad = df_matched[~same_event].iloc[0]
+            logger.warning(
+                f"{skipped_event_mismatch} silence score row(s) skipped: origin_id of another event, "
+                f"e.g. origin {bad['origin_id']} belongs to {origin_event[bad['origin_id']]}, "
+                f"not {bad['event_id']}"
+            )
+        df_matched = df_matched[same_event]
         skipped_no_event = 0
     else:
         cursor.execute("SELECT event_id, id FROM origins WHERE preferred = 1")
@@ -3580,6 +3589,7 @@ def add_silence_score(
         + f", {n_null} with NULL score"
         + (f", {skipped_no_event} event not found" if skipped_no_event else "")
         + (f", {skipped_no_origin} origin not found" if skipped_no_origin else "")
+        + (f", {skipped_event_mismatch} origin of another event" if skipped_event_mismatch else "")
     )
     logger.info(msg)
     print(f"  {msg}")
@@ -4690,91 +4700,40 @@ def compute_gallacher_gt5_score(conn: sqlite3.Connection) -> None:
     logger.info("Computing Gallacher GT5 metrics for all events...")
     cursor = conn.cursor()
 
-    # Get all preferred origins with relevant fields
-    cursor.execute(
-        """
-        SELECT id, num_stations_10km, num_stations_150km,
-               secondary_azimuthal_gap, maximum_distance, depth,
-               depth_type, erh
-        FROM origins WHERE preferred = 1
-        """
+    # Same metrics as the injection (gt5.compute_gallacher_gt5_score_obspy):
+    # one entry per station of the defining arrivals, CPQ and secondary gap on
+    # the stations within 150 km. Before, CPQ took every arrival (a P+S
+    # station twice, distant stations included) and the counts, gap and
+    # maximum distance came from stored columns computed otherwise, so one
+    # event could get two different statuses. Only the error ellipse differs:
+    # the database keeps erh, not the semi-major axis of the QuakeML.
+    logger.warning(
+        "Gallacher GT5 recomputed from the database: criterion 6 (error ellipse <= 5 km) uses erh, "
+        "not the semi-major axis of the QuakeML used at injection. erh = sqrt(CovXX + CovYY) is at "
+        "least the semi-major axis, so this recomputation is stricter on that criterion: an event "
+        "may lose a GT5 status it got at injection. The other criteria are computed as at injection."
     )
+    cursor.execute("SELECT id, depth, depth_type, erh FROM origins WHERE preferred = 1")
     origins = cursor.fetchall()
 
-    for row in origins:
-        (
-            origin_id,
-            num_stations_10km,
-            num_stations_150km,
-            secondary_gap,
-            max_distance_deg,
-            depth_m,
-            depth_type,
-            erh,
-        ) = row
-
-        # Get arrivals with azimuth, distance and phase info
+    for origin_id, depth_m, depth_type, erh in origins:
         # station_name contains "NET.STA" as stored at injection time
         cursor.execute(
             """
-            SELECT a.azimuth, a.distance, a.name, p.station_name
+            SELECT p.station_name, a.azimuth, a.distance, a.name
             FROM arrivals a
             JOIN picks p ON a.pick_id = p.id
             WHERE a.origin_id = ? AND a.time_weight > 0
-              AND a.azimuth IS NOT NULL AND a.distance IS NOT NULL
             """,
             (origin_id,),
         )
-        arrivals = cursor.fetchall()
-
-        if len(arrivals) < 3:
-            cursor.execute(
-                "UPDATE origins SET cpq = NULL, gallacher_gt5_status = 0 WHERE id = ?",
-                (origin_id,),
-            )
-            continue
-
-        azimuths = [a[0] for a in arrivals]
-        distances_km = [a[1] * KM_PER_DEGREE for a in arrivals]
-
-        # Stations with both P and S (station_name is "NET.STA")
-        stations_with_p = set()
-        stations_with_s = set()
-        for _, _, phase, station_name in arrivals:
-            if phase and station_name:
-                ph = phase.upper()
-                if ph.startswith("P"):
-                    stations_with_p.add(station_name)
-                elif ph.startswith("S"):
-                    stations_with_s.add(station_name)
-        num_stations_both_ps = len(stations_with_p & stations_with_s)
-
-        cpq = compute_cpq(azimuths)
-
-        # Recompute station counts from arrivals if DB values are missing
-        # Distinct stations, like the injection counts (a P+S station counts once)
-        def _n_stations_within(km):
-            return len({a[3] for a in arrivals if a[1] * KM_PER_DEGREE <= km})
-
-        n10 = num_stations_10km if num_stations_10km is not None else _n_stations_within(10)
-        n150 = num_stations_150km if num_stations_150km is not None else _n_stations_within(150)
-
-        depth_km = depth_m / 1000.0 if depth_m is not None else None
-        depth_is_fixed = False
-        if depth_type:
-            dt = str(depth_type).lower()
-            depth_is_fixed = "operator" in dt or "fixed" in dt
-
-        gallacher_gt5 = all([
-            n150 >= 5,
-            cpq is not None and cpq >= 0.4,
-            secondary_gap is not None and secondary_gap <= 210,
-            (n10 >= 1) or (num_stations_both_ps >= 5),
-            max_distance_deg is not None and max_distance_deg >= 2.0,
-            erh is not None and erh <= 5.0,
-            depth_km is not None and not depth_is_fixed,
-            depth_km is not None and depth_km <= 35.0,
-        ])
+        gallacher_gt5, details = gallacher_gt5_from_stations(
+            _stations_from_arrivals(cursor.fetchall()),
+            erh,
+            depth_m / 1000.0 if depth_m is not None else None,
+            depth_type,
+        )
+        cpq = details.get("cpq")
 
         cursor.execute(
             "UPDATE origins SET cpq = ?, gallacher_gt5_status = ? WHERE id = ?",
@@ -5540,6 +5499,9 @@ def parse_arguments() -> argparse.Namespace:
         parser.error("--event-id-csv requires --export-quakeml")
     if (args.start_time or args.end_time) and not args.export_quakeml:
         parser.error("Time range requires --export-quakeml")
+    if (args.event_id or args.event_id_csv) and (args.start_time or args.end_time):
+        parser.error("--event-id/--event-id-csv select the events: they cannot be combined with "
+                     "--start-time/--end-time")
 
     if (args.add_spectrocnn_run or args.apply_spectrocnn_event_type) and not args.spectrocnn_run_id:
         parser.error("--spectrocnn-run-id is required with --add-spectrocnn-run and --apply-spectrocnn-event-type")

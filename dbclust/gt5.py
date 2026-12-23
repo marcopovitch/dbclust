@@ -194,7 +194,32 @@ def compute_gallacher_gt5_score_obspy(origin: Origin) -> Tuple[bool, dict]:
         Tuple of (bool, dict) where bool indicates if GT5 criteria are met,
         and dict contains detailed metrics.
     """
-    stations = _stations_from_arrivals(_origin_station_rows(origin))
+    # Error ellipse semi-major axis (from origin uncertainty)
+    semi_major_axis_km = None
+    if origin.origin_uncertainty:
+        if origin.origin_uncertainty.max_horizontal_uncertainty is not None:
+            semi_major_axis_km = origin.origin_uncertainty.max_horizontal_uncertainty / 1000.0
+        elif origin.origin_uncertainty.horizontal_uncertainty is not None:
+            semi_major_axis_km = origin.origin_uncertainty.horizontal_uncertainty / 1000.0
+    depth_km = origin.depth / 1000.0 if origin.depth is not None else None
+    return gallacher_gt5_from_stations(
+        _stations_from_arrivals(_origin_station_rows(origin)),
+        semi_major_axis_km,
+        depth_km,
+        origin.depth_type,
+    )
+
+
+def gallacher_gt5_from_stations(
+    stations: Dict[str, dict],
+    semi_major_axis_km: Union[float, None],
+    depth_km: Union[float, None],
+    depth_type,
+) -> Tuple[bool, dict]:
+    """Gallacher et al. (2025) GT5 criteria from the per-station metrics of
+    _stations_from_arrivals (defining arrivals only). Shared by the injection
+    (ObsPy origin) and the SQL recomputation (injectdb --gallacher-gt5), so
+    both give one result for one event."""
     local = [st for st in stations.values() if st["distance_km"] <= LOCAL_DISTANCE_KM]
     azimuths = [st["azimuth"] for st in local]
 
@@ -213,20 +238,10 @@ def compute_gallacher_gt5_score_obspy(origin: Origin) -> Tuple[bool, dict]:
     # Local stations reporting both P and S phases
     num_stations_both_ps = sum(1 for st in local if {"P", "S"} <= st["phases"])
 
-    # Error ellipse semi-major axis (from origin uncertainty)
-    semi_major_axis_km = None
-    if origin.origin_uncertainty:
-        # Try to get semi-major axis from origin uncertainty
-        if origin.origin_uncertainty.max_horizontal_uncertainty is not None:
-            semi_major_axis_km = origin.origin_uncertainty.max_horizontal_uncertainty / 1000.0
-        elif origin.origin_uncertainty.horizontal_uncertainty is not None:
-            semi_major_axis_km = origin.origin_uncertainty.horizontal_uncertainty / 1000.0
-
     # Depth resolution check
-    depth_km = origin.depth / 1000.0 if origin.depth is not None else None
     depth_is_fixed = False
-    if origin.depth_type:
-        depth_type_str = str(origin.depth_type).lower()
+    if depth_type:
+        depth_type_str = str(depth_type).lower()
         depth_is_fixed = "operator" in depth_type_str or "fixed" in depth_type_str
     depth_is_resolved = depth_km is not None and not depth_is_fixed
 
