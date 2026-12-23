@@ -90,9 +90,18 @@ def is_blank_file(path: str) -> bool:
     return True
 
 
-def new_csv_id(path: str) -> str:
-    seed = f"{path}:{datetime.now(timezone.utc).isoformat()}:{uuid.uuid4()}"
-    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+def new_csv_id(path: str, file_hash: str, taken: Set[str]) -> str:
+    """Id of a new CSV, derived from its path and content: a run interrupted
+    after publishing some partitions but before saving the manifest gives the
+    CSV the same id when retried, so its rows already published are replaced
+    instead of duplicated (a random id duplicated them). An id already held by
+    another manifest entry (a moved CSV keeps its id) is rehashed."""
+    seed = f"{path}:{file_hash}"
+    while True:
+        csv_id = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+        if csv_id not in taken:
+            return csv_id
+        seed += ":"
 
 
 @dataclass
@@ -522,9 +531,13 @@ def run_sync(
         print("Dry run: no changes written.")
         return
 
+    taken_ids = {entry["csv_id"] for entry in manifest.csv_files.values()}
+    new_hashes: Dict[str, str] = {}   # reused for the manifest: each new CSV is hashed once
     for c in new_or_changed:
         if c.csv_id is None:
-            c.csv_id = new_csv_id(c.path)
+            new_hashes[c.path] = sha256_of_file(c.path)
+            c.csv_id = new_csv_id(c.path, new_hashes[c.path], taken_ids)
+            taken_ids.add(c.csv_id)
 
     staging_root = os.path.join(output, f".staging-{uuid.uuid4().hex[:12]}")
     os.makedirs(staging_root, exist_ok=True)
@@ -616,6 +629,15 @@ def run_sync(
                 had = sum(p.get("row_count", 0) for p in (c.old_partitions or {}).values())
                 print(f"  {c.path}" + (f" (had {had} rows)" if had else ""))
 
+        # A new CSV's rows may already be in a partition published by a run
+        # interrupted before it saved the manifest: its id is the same (path +
+        # content), so drop them from the previous content before adding the
+        # staged rows again.
+        for c in new_or_changed:
+            if c.path in new_hashes:
+                for partition_key in row_counts_by_csv_id.get(c.csv_id, {}):
+                    excluded_by_partition.setdefault(partition_key, set()).add(c.csv_id)
+
         # republish every affected partition as a single file
         partition_stats: Dict[str, Tuple[int, Optional[str], Optional[str]]] = {}
         for partition_key in tqdm.tqdm(sorted(affected_partitions), desc="Republishing partitions"):
@@ -632,7 +654,7 @@ def run_sync(
         for c in new_or_changed:
             assert c.csv_id is not None  # assigned above for every new_or_changed entry
             size, mtime_ns = file_signature(c.path)
-            file_hash = sha256_of_file(c.path)
+            file_hash = new_hashes.get(c.path) or sha256_of_file(c.path)
             per_partition_counts = row_counts_by_csv_id.get(c.csv_id, {})
             manifest.csv_files[c.path] = {
                 "csv_id": c.csv_id,
