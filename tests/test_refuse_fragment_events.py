@@ -79,8 +79,7 @@ def test_fragment_fuses_into_compatible_larger_event():
     prelocs = [_preloc(T0 + 0.05, 0.06, 0.06), _preloc(T0, 0.0, 0.0)]
 
     n_fused = _refuse_fragment_events(
-        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
-        vmean=5.0,
+        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5,
     )
 
     assert n_fused == 1
@@ -102,8 +101,7 @@ def test_distinct_nearby_event_is_not_fused():
     prelocs = [_preloc(T0 + 50, 5.0, 5.0), _preloc(T0, 0.0, 0.0)]
 
     n_fused = _refuse_fragment_events(
-        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
-        vmean=5.0,
+        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5,
     )
 
     assert n_fused == 0
@@ -119,8 +117,7 @@ def test_fragment_larger_than_frag_max_st_is_not_fused():
     prelocs = [_preloc(T0, 0.05, 0.05), _preloc(T0, 0.0, 0.0)]
 
     n_fused = _refuse_fragment_events(
-        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
-        vmean=5.0,
+        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5,
     )
 
     assert n_fused == 0
@@ -138,8 +135,7 @@ def test_too_few_cross_pairs_blocks_fusion():
     prelocs = [_preloc(T0, 0.0, 0.0), _preloc(T0, 0.0, 0.0)]
 
     n_fused = _refuse_fragment_events(
-        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
-        vmean=5.0,
+        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=5,
     )
 
     assert n_fused == 0
@@ -148,8 +144,7 @@ def test_too_few_cross_pairs_blocks_fusion():
 
 def test_empty_clusters_is_a_noop():
     n_fused = _refuse_fragment_events(
-        [], [], vp=6.0, vs=3.5, min_station_count=5, max_search_dist=8.0,
-        vmean=5.0,
+        [], [], vp=6.0, vs=3.5, min_station_count=5,
     )
     assert n_fused == 0
 
@@ -197,43 +192,6 @@ def test_distant_origin_fragment_is_not_fused():
 
     n_fused = _refuse_fragment_events(
         clusters, prelocs, vp=6.0, vs=3.5, min_station_count=4,
-        max_search_dist=70.0, vmean=5.0,
-    )
-
-    assert n_fused == 0
-    assert len(clusters) == 2
-
-
-def test_unlinkable_cross_pairs_block_fusion_despite_close_origins():
-    """Regression — linkability veto in cross_moveout_ok.
-
-    With preloc origins nearly identical (pseudo-TT well below
-    max_origin_dt_s), same-phase cross pairs whose pseudo-TT exceeds
-    max_search_dist were never edges in the clustering graph: the moveout
-    filter cannot have been what split them, and dt <= d/v alone is
-    trivially true at large distances (d/vs > 100 s). They must veto the
-    fusion even though the moveout bound passes.
-    """
-    t0 = T0
-    o_lat, o_lon = 44.98, 5.19
-    target = _teleseism_target(t0, o_lat, o_lon)
-    # Fragment: 4 S picks ~400 km west; times close enough to the target's
-    # S picks that dt <= d/vs holds (moveout bound passes) but pseudo-TT
-    # exceeds max_search_dist (linkability veto fires).
-    frag_stations = [(45.5, 1.0), (45.6, 1.1), (45.4, 0.9), (45.55, 1.05)]
-    fragment = [
-        FakePhase("XX", f"FS{i}", "S", FakeTime(t0 + 30.0 + 0.1 * i), la, lo)
-        for i, (la, lo) in enumerate(frag_stations)
-    ]
-    clusters = [fragment, target]
-    prelocs = [
-        _preloc(t0 + 0.5, o_lat + 0.01, o_lon + 0.01),
-        _preloc(t0, o_lat, o_lon),
-    ]
-
-    n_fused = _refuse_fragment_events(
-        clusters, prelocs, vp=6.0, vs=3.5, min_station_count=4,
-        max_search_dist=70.0, vmean=5.0,
     )
 
     assert n_fused == 0

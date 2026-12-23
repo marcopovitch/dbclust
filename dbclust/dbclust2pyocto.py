@@ -1562,8 +1562,6 @@ def _apply_moveout_refusion(
         prelocs,
         *moveout_vps,
         min_station_count=myclust.min_station_count,
-        max_search_dist=myclust.max_search_dist,
-        vmean=myclust.average_velocity,
     )
 
 
@@ -1610,8 +1608,6 @@ def _refuse_fragment_events(
     vp: float,
     vs: float,
     min_station_count: int,
-    max_search_dist: float,
-    vmean: float,
     max_origin_dt_s: float = REFUSION_MAX_ORIGIN_DT_S,
     station_ratio_max: float = 0.35,
     min_pairs_checked: int = 3,
@@ -1639,15 +1635,6 @@ def _refuse_fragment_events(
             for a credible event (``Clusterize.min_station_count``). Used to
             derive the fragment/target size gates below instead of
             introducing independent constants — see "size gates" comment.
-        max_search_dist: the pseudo-travel-time edge threshold (seconds) the
-            clustering step itself uses to decide whether two picks could
-            plausibly belong to the same event (``Clusterize.max_search_dist``).
-            Used here as the linkability veto in cross_moveout_ok(): a cross
-            pair beyond that threshold was never an edge in the clustering
-            graph, so the moveout filter cannot have been what split it.
-        vmean: the clustering's average velocity (km/s,
-            ``Clusterize.average_velocity``), used for the pseudo-travel-time
-            linkability metric between two picks in cross_moveout_ok().
         max_origin_dt_s: origin-time bound (seconds, pure dt between the two
             prelocs, default ``REFUSION_MAX_ORIGIN_DT_S``). Two fragments of
             one physical event share their origin within preloc location
@@ -1709,22 +1696,22 @@ def _refuse_fragment_events(
         restrictive, the valid Δt range depending on the source position
         relative to both stations).
 
-        Every checked pair must satisfy BOTH bounds:
-          - linkability: pseudo_tt = hypot(dt, d/vmean) <= max_search_dist.
-            The clustering graph only ever contains edges below that
-            threshold (leiden.py), so a cross pair beyond it was never
-            linkable and the moveout filter cannot have been what split it.
-            Without this veto the moveout bound dt <= d/v is trivially
-            satisfied between distant stations (d/vs > 100 s), which is how
-            an all-S fragment ~390 km from the target's S picks passed with
-            fraction 1.00 (2022-07-24 ghost event, sihex2022BeSTFlfJTw).
-          - the phase moveout bound: dt <= d/vp (P-P) or dt <= d/vs (S-S).
-        STRICT: every checked pair must satisfy them — no slack, no
+        Every checked pair must satisfy the phase moveout bound:
+        dt <= d/vp (P-P) or dt <= d/vs (S-S). STRICT: no slack, no
         fraction. (see design note above: min_compat_fraction used to
         make this a configurable threshold, but every caller passed 1.0, so
         the fraction bookkeeping was complexity with no exercised behavior;
         this now short-circuits on the first incompatible pair instead of
         exhaustively scoring all pairs, which is both simpler and cheaper.)
+
+        Note: an earlier version also vetoed cross pairs whose pseudo-TT
+        exceeded max_search_dist ("never linkable in the clustering graph").
+        The bench showed this blocks legitimate fusions whose fragment picks
+        sit far from the target's picks (a catalog-anchored A event degraded
+        to B on close_in_time, sihex2021Bcf6Pa-zKg): the origin-dt bound
+        (REFUSION_MAX_ORIGIN_DT_S) already blocks the teleseism-ghost
+        fusions (dt = 29-46 s), so the linkability veto is redundant and
+        was removed.
 
         Also requires at least min_pairs_checked cross pairs before deciding
         compatibility. With very few pairs (e.g. a single shared station),
@@ -1750,10 +1737,6 @@ def _refuse_fragment_events(
                     continue
                 d = _haversine_km(la1, lo1, la2, lo2)
                 dt = abs(float(pa.time) - float(pb.time))
-                if math.hypot(dt, d / vmean) > max_search_dist:
-                    # Never linkable in the clustering graph: the moveout
-                    # filter cannot have split this pair (see docstring).
-                    return False, n_ok, n_checked
                 n_checked += 1
                 if dt <= d / v:
                     n_ok += 1
