@@ -1632,11 +1632,34 @@ def dbclust(
                     # Rule 1 — Window overlap zone: first_pick falls beyond next_begin.
                     # The next window will detect this event with more picks.
                     elif (not last_partition_job) and event_in_overlapped_zone:
-                        for line in format_event(event, "***D"):
-                            logger.info(line)
-                        logger.info(
-                            f"Found event in overlapped zone to be (D)eleted ({event.resource_id.id})"
+                        # Catalog-anchored events (agency event_id carried by their
+                        # picks, Phase.to_pick -> creation_info.author) are kept as a
+                        # fallback when cfg.time.keep_anchored_overlap_events is True:
+                        # Rule 1 assumes the next window re-detects the event, but
+                        # that re-detection can fail the post-NLL gate, losing the
+                        # event entirely (proof case 2026-12-23, INGV 22157411:
+                        # accepted in window 1/6 at 44.412/10.510, deleted here,
+                        # re-detected in window 2/6 as a deferred-phase mega-cluster
+                        # and rejected at the mixed ps=0 gate). Keeping the accepted
+                        # anchored version costs at most a duplicate, merged
+                        # downstream by the export dedup.
+                        anchored = cfg.time.keep_anchored_overlap_events and any(
+                            p.creation_info and p.creation_info.author
+                            for p in event.picks
                         )
+                        if anchored:
+                            for line in format_event(event, "***K"):
+                                logger.info(line)
+                            logger.info(
+                                f"Event in overlapped zone but catalog-anchored: kept as fallback "
+                                f"({event.resource_id.id}); phases still deferred for next window re-clustering"
+                            )
+                        else:
+                            for line in format_event(event, "***D"):
+                                logger.info(line)
+                            logger.info(
+                                f"Found event in overlapped zone to be (D)eleted ({event.resource_id.id})"
+                            )
 
                         src_idx = find_cluster_index_for_event(
                             event, clusters_for_deferred_search
@@ -1661,15 +1684,16 @@ def dbclust(
                                     )
                                 )
                             logger.info(
-                                f"[{job_index}] Deferred {added} cluster phases from ***D event for next window re-clustering."
+                                f"[{job_index}] Deferred {added} cluster phases from overlap-zone event for next window re-clustering."
                             )
 
-                        locator.catalog.events.remove(event)
-                        locator.nb_events = len(locator.catalog)
-                        try:
-                            clustcat.events.remove(event)
-                        except ValueError:
-                            pass
+                        if not anchored:
+                            locator.catalog.events.remove(event)
+                            locator.nb_events = len(locator.catalog)
+                            try:
+                                clustcat.events.remove(event)
+                            except ValueError:
+                                pass
 
                     # Rule 2 — Forward overlap zone (parallel mode, last window of job N):
                     # any event starting in [stop-overlap, stop] is deferred to job N+1,

@@ -493,6 +493,18 @@ class TimeConfig:
     # Duration of each time partition (one task per partition), formerly
     # time.partition_duration. Part of the resume fingerprint.
     partition_duration: str = "1D"
+    # Rule 1 (core.py window loop) deletes an accepted event whose first pick
+    # falls in the window overlap zone, on the assumption that the next window
+    # re-detects it with more picks. That re-detection can fail the post-NLL
+    # gate, losing the event entirely (proof case 2026-12-23: an INGV-anchored
+    # event accepted in window 1/6, deleted by Rule 1, re-detected in window
+    # 2/6 as a deferred-phase mega-cluster and rejected at the mixed ps=0
+    # gate). When True (default), an accepted event carrying a catalog anchor
+    # (agency event_id in its picks) is kept as a fallback instead of being
+    # deleted; its phases are still deferred for next-window re-clustering.
+    # A re-detected duplicate is merged downstream by the export dedup
+    # (deduplicate_cross_partition_events).
+    keep_anchored_overlap_events: bool = True
     # Computed by get_time_partitions(), not read from YAML
     time_partitions: Optional[List] = None
 
