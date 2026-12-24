@@ -626,22 +626,73 @@ def _event_pick_keys(event) -> set:
     return keys
 
 
-def _same_physical_event(a, b) -> bool:
+def _event_origin_time(event):
+    """Preferred origin time of an event, or None."""
+    origin = event.preferred_origin()
+    return origin.time if origin is not None else None
+
+
+def _same_physical_event(a, b, max_origin_dt_s: float) -> bool:
     """True if two accepted events are two localizations of the same event.
 
-    Used to supersede a Rule 1 ***K fallback when a later window of the same
-    partition re-detects it (***X). Either criterion suffices:
-    - the two events share at least one catalog anchor (agency event_id in
-      their picks): both claim the same catalog event;
-    - they share at least 3 picks (same station, phase family, time) covering
-      at least half of the smaller event's pick set (a re-detection with
-      somewhat different picks still supersedes).
+    Used to supersede a Rule 1 ***K fallback when a LATER window of the same
+    partition re-detects it (***X). Criteria:
+    - pick overlap: >= 3 shared picks (same station, phase family, time)
+      covering >= half of the smaller event's pick set — a re-detection with
+      somewhat different picks still supersedes;
+    - anchor only (insufficient pick overlap): the two events share at least
+      one catalog anchor (agency event_id in their picks) AND their preferred
+      origin times are within max_origin_dt_s. The origin constraint is
+      required because a single mis-associated catalog pick can tag two
+      DISTINCT events with the same event_id (2017-11-17 aftershock case):
+      without it, one event's fallback could be dropped by the other,
+      recreating the loss the ***K fallback fixes.
     """
-    if _event_anchor_ids(a) & _event_anchor_ids(b):
-        return True
     ka, kb = _event_pick_keys(a), _event_pick_keys(b)
     shared = len(ka & kb)
-    return shared >= 3 and shared >= 0.5 * min(len(ka), len(kb))
+    if shared >= 3 and shared >= 0.5 * min(len(ka), len(kb)):
+        return True
+    if not (_event_anchor_ids(a) & _event_anchor_ids(b)):
+        return False
+    ta, tb = _event_origin_time(a), _event_origin_time(b)
+    if ta is None or tb is None:
+        return False
+    return abs(ta - tb) <= max_origin_dt_s
+
+
+def _supersede_pending_fallbacks(pending, survivors, window_index, max_origin_dt_s):
+    """Supersede ***K fallbacks re-detected in the current window (***X).
+
+    pending: list of (event, creation_window_index) tuples.
+    survivors: rule-surviving events of the current window (window_index).
+    Only fallbacks created in an EARLIER window can be superseded: an event
+    of the same window is a concurrent detection, not a re-detection, and
+    must not drop the fallback (it could be a distinct event sharing a
+    mis-associated catalog anchor). Survivors may themselves be ***K
+    fallbacks created in the current window: a newer-window fallback
+    supersedes an older one.
+
+    Returns (still_pending, superseded) where superseded is a list of
+    (fallback_event, superseder_event) pairs. Pure: no catalog mutation.
+    """
+    still_pending = []
+    superseded = []
+    for fb, fb_window in pending:
+        if fb_window >= window_index:
+            still_pending.append((fb, fb_window))
+            continue
+        superseder = None
+        for ev in survivors:
+            if ev is fb:
+                continue
+            if _same_physical_event(fb, ev, max_origin_dt_s):
+                superseder = ev
+                break
+        if superseder is not None:
+            superseded.append((fb, superseder))
+        else:
+            still_pending.append((fb, fb_window))
+    return still_pending, superseded
 
 
 def nllloc_kwargs_from_config(cfg: DBClustConfig) -> dict:
@@ -1007,9 +1058,9 @@ def dbclust(
         reserve_phases: List[Phase] = []
         # Rule 1 ***K fallbacks: accepted catalog-anchored events in the
         # window overlap zone are kept in memory (excluded from intermediate
-        # flushes) until a later window of this partition re-detects them
-        # (***X supersede, _same_physical_event) or the partition's final
-        # save writes them out.
+        # flushes) until a LATER window of this partition re-detects them
+        # (***X supersede, _supersede_pending_fallbacks) or the partition's
+        # final save writes them out. List of (event, creation_window_index).
         pending_fallbacks: list = []
         i = 0
 
@@ -1697,36 +1748,9 @@ def dbclust(
                             logger.info(
                                 f"Event in overlapped zone but catalog-anchored: kept as fallback "
                                 f"({event.resource_id.id}); phases still deferred for next window re-clustering; "
-                                f"fallback held in memory until superseded or partition end"
+                                f"fallback held in memory until superseded by a later window or partition end"
                             )
-                            # A newer fallback supersedes an older pending one
-                            # for the same physical event (***X): Rule 1 can
-                            # fire again on a re-detection that lost its early
-                            # picks, and two pending fallbacks must not both
-                            # reach the final save.
-                            still = []
-                            for old in pending_fallbacks:
-                                if _same_physical_event(old, event):
-                                    try:
-                                        locator.catalog.events.remove(old)
-                                        locator.nb_events = len(locator.catalog)
-                                    except ValueError:
-                                        pass
-                                    try:
-                                        clustcat.events.remove(old)
-                                    except ValueError:
-                                        pass
-                                    for line in format_event(old, "***X"):
-                                        logger.info(line)
-                                    logger.info(
-                                        f"***K fallback superseded by newer fallback "
-                                        f"({event.resource_id.id}); older fallback dropped "
-                                        f"({old.resource_id.id})"
-                                    )
-                                else:
-                                    still.append(old)
-                            pending_fallbacks = still
-                            pending_fallbacks.append(event)
+                            pending_fallbacks.append((event, i))
                         else:
                             for line in format_event(event, "***D"):
                                 logger.info(line)
@@ -1834,39 +1858,34 @@ def dbclust(
 
             # Supersede ***K fallbacks re-detected in this window. Only
             # rule-surviving events (still in clustcat after the rules loop)
-            # can supersede; the fallback is dropped from locator.catalog and
-            # the re-detected version stays. Fallbacks not superseded remain
-            # in memory until the partition's final save.
+            # can supersede, and only fallbacks created in an EARLIER window:
+            # a same-window event is a concurrent detection, not a
+            # re-detection, and must not drop the fallback. The fallback is
+            # dropped from locator.catalog and the re-detected version stays.
             if pending_fallbacks and len(clustcat) > 0:
-                fb_ids = {id(fb) for fb in pending_fallbacks}
-                still_pending = []
-                for fb in pending_fallbacks:
-                    superseded_by = None
-                    for ev in clustcat.events:
-                        if id(ev) in fb_ids:
-                            continue
-                        if _same_physical_event(fb, ev):
-                            superseded_by = ev
-                            break
-                    if superseded_by is not None:
-                        try:
-                            locator.catalog.events.remove(fb)
-                            locator.nb_events = len(locator.catalog)
-                        except ValueError:
-                            pass
-                        try:
-                            clustcat.events.remove(fb)
-                        except ValueError:
-                            pass
-                        for line in format_event(fb, "***X"):
-                            logger.info(line)
-                        logger.info(
-                            f"***K fallback superseded by re-detection "
-                            f"({superseded_by.resource_id.id}); fallback dropped "
-                            f"({fb.resource_id.id})"
-                        )
-                    else:
-                        still_pending.append(fb)
+                still_pending, superseded = _supersede_pending_fallbacks(
+                    pending_fallbacks,
+                    list(clustcat.events),
+                    i,
+                    cfg.time.fallback_supersede_max_origin_dt_s,
+                )
+                for fb, superseder in superseded:
+                    try:
+                        locator.catalog.events.remove(fb)
+                        locator.nb_events = len(locator.catalog)
+                    except ValueError:
+                        pass
+                    try:
+                        clustcat.events.remove(fb)
+                    except ValueError:
+                        pass
+                    for line in format_event(fb, "***X"):
+                        logger.info(line)
+                    logger.info(
+                        f"***K fallback superseded by re-detection "
+                        f"({superseder.resource_id.id}); fallback dropped "
+                        f"({fb.resource_id.id})"
+                    )
                 pending_fallbacks = still_pending
 
             # Write picks probabilities and event_ids
@@ -1889,7 +1908,7 @@ def dbclust(
             last_saved_event_count += len(clustcat)
             if last_saved_event_count > cfg.catalog.event_flush_count:
                 if pending_fallbacks:
-                    fb_ids = {id(fb) for fb in pending_fallbacks}
+                    fb_ids = {id(fb) for fb, _ in pending_fallbacks}
                     flush_cat = Catalog(
                         events=[
                             e for e in locator.catalog.events if id(e) not in fb_ids

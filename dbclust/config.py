@@ -508,6 +508,15 @@ class TimeConfig:
     # fallback is superseded (***X) and dropped in favor of the new version;
     # otherwise it is written out by the partition's final save.
     keep_anchored_overlap_events: bool = True
+    # Maximum preferred-origin time difference (s) for an anchor-only ***X
+    # supersede match (Rule 1 ***K fallback re-detected in a later window):
+    # two events sharing a single catalog event_id count as the same event
+    # only if their preferred origins are this close, because one
+    # mis-associated catalog pick can tag two DISTINCT events with the same
+    # event_id (2017-11-17 aftershock case). The pick-overlap criterion
+    # (>= 3 shared picks covering >= half of the smaller pick set) does not
+    # need this constraint.
+    fallback_supersede_max_origin_dt_s: float = 5.0
     # Computed by get_time_partitions(), not read from YAML
     time_partitions: Optional[List] = None
 
