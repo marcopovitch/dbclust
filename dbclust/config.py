@@ -500,10 +500,13 @@ class TimeConfig:
     # event accepted in window 1/6, deleted by Rule 1, re-detected in window
     # 2/6 as a deferred-phase mega-cluster and rejected at the mixed ps=0
     # gate). When True (default), an accepted event carrying a catalog anchor
-    # (agency event_id in its picks) is kept as a fallback instead of being
-    # deleted; its phases are still deferred for next-window re-clustering.
-    # A re-detected duplicate is merged downstream by the export dedup
-    # (deduplicate_cross_partition_events).
+    # (agency event_id in its picks) is kept as an in-memory fallback (***K,
+    # excluded from intermediate flushes) instead of being deleted; its phases
+    # are still deferred for next-window re-clustering. If a later window of
+    # the same partition re-detects the event (shared catalog anchor, or
+    # >= 3 shared picks covering >= half of the smaller pick set), the
+    # fallback is superseded (***X) and dropped in favor of the new version;
+    # otherwise it is written out by the partition's final save.
     keep_anchored_overlap_events: bool = True
     # Computed by get_time_partitions(), not read from YAML
     time_partitions: Optional[List] = None
