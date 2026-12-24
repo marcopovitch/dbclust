@@ -228,3 +228,58 @@ if __name__ == "__main__":
     print(f"\n{len(tests) - len(failures)}/{len(tests)} passed")
     if failures:
         raise SystemExit(1)
+
+
+def test_cross_event_config_keys_defaults():
+    """The cross-event filter toggle and severity factor are exposed in the
+    Associator config with behavior-preserving defaults (user request
+    2026-12-24): enable=True keeps the historical always-on behavior,
+    severity_factor=0.5 matches the previously hardcoded value."""
+    from dataclasses import fields
+
+    from dbclust.config import Associator
+
+    fmap = {f.name: f for f in fields(Associator)}
+    assert "ps_coherence_cross_event_enable" in fmap
+    assert fmap["ps_coherence_cross_event_enable"].default is True
+    assert "ps_coherence_cross_event_severity_factor" in fmap
+    assert fmap["ps_coherence_cross_event_severity_factor"].default == 0.5
+
+
+def test_cross_event_config_keys_load_from_dict():
+    """Old configs without the new keys still load (dacite defaults), and
+    explicit values are honored."""
+    import typing
+    from dataclasses import fields, MISSING
+
+    from dacite import from_dict
+
+    from dbclust.config import Associator
+
+    data = {}
+    for f in fields(Associator):
+        if f.default is not MISSING or f.default_factory is not MISSING:
+            continue
+        # minimal dummy for required fields, by annotated type
+        t = f.type
+        if t is float:
+            data[f.name] = 1.0
+        elif t is int:
+            data[f.name] = 1
+        elif t is bool:
+            data[f.name] = True
+        elif t is str:
+            data[f.name] = "x"
+        elif typing.get_origin(t) is list:
+            args = typing.get_args(t)
+            data[f.name] = [0.0, 40.0] if args == (float,) else ["PHASENET"]
+        else:
+            data[f.name] = None  # Optional[...] and friends
+    cfg = from_dict(data_class=Associator, data=data)
+    assert cfg.ps_coherence_cross_event_enable is True
+    assert cfg.ps_coherence_cross_event_severity_factor == 0.5
+    data["ps_coherence_cross_event_enable"] = False
+    data["ps_coherence_cross_event_severity_factor"] = 0.3
+    cfg2 = from_dict(data_class=Associator, data=data)
+    assert cfg2.ps_coherence_cross_event_enable is False
+    assert cfg2.ps_coherence_cross_event_severity_factor == 0.3

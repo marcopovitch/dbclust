@@ -1461,6 +1461,18 @@ class Associator:
     # distinct picks carry it in the window.
     ps_coherence_protect_max_clusters: int = 2
     ps_coherence_protect_max_picks: int = 8
+    # Cross-event P-S coherence filter (filter_cross_event_ps_picks, "S too
+    # early" direction only): drops S picks that an earlier same-station P
+    # outside the cluster proves foreign to it (typically a local event's S
+    # stolen by a teleseism-train origin, 2022-07-24 window). Default True =
+    # active; set to False to disable the filter entirely (diagnostic / A/B
+    # bench comparisons — disabling re-opens the 2022-07-24 ghost theft mode).
+    ps_coherence_cross_event_enable: bool = True
+    # Veto severity of the cross-event filter: the veto fires only when the
+    # observed S-P is below this factor x the expected minimum S-P. 0.5 was
+    # bench-validated (false positives at ratios 0.76-0.94 degraded real
+    # events; confirmed thefts sit at 0.12-0.43). Previously hardcoded.
+    ps_coherence_cross_event_severity_factor: float = 0.5
     # PyOcto splits a cluster's picks into time blocks of this length (s) and
     # processes them in parallel (n_threads). PyOcto's default (1200 s) is
     # longer than any DBClust window (~850 s), so each cluster is one block

@@ -1474,18 +1474,21 @@ def dbclust2pyocto(
     # outside the cluster) is foreign to that cluster — typically a local
     # event's S stolen by a teleseism-train origin. Dropped picks rejoin the
     # orphan pool below and can be re-attached by reserve consolidation.
-    filter_cross_event_ps_picks(
-        pyocto_clusters,
-        pyocto_preloc,
-        all_picks_list,
-        associator_cfg.zlim,
-        vp=myclust.apparent_vp,
-        vs=myclust.apparent_vs,
-        epi_err_km=associator_cfg.ps_coherence_epi_err_km,
-        vel_err=associator_cfg.ps_coherence_vel_err,
-        pick_err_hard=associator_cfg.ps_coherence_pick_err_hard,
-        pick_err_soft=associator_cfg.ps_coherence_pick_err_soft,
-    )
+    # Gated by ps_coherence_cross_event_enable (default True = active).
+    if associator_cfg.ps_coherence_cross_event_enable:
+        filter_cross_event_ps_picks(
+            pyocto_clusters,
+            pyocto_preloc,
+            all_picks_list,
+            associator_cfg.zlim,
+            vp=myclust.apparent_vp,
+            vs=myclust.apparent_vs,
+            epi_err_km=associator_cfg.ps_coherence_epi_err_km,
+            vel_err=associator_cfg.ps_coherence_vel_err,
+            pick_err_hard=associator_cfg.ps_coherence_pick_err_hard,
+            pick_err_soft=associator_cfg.ps_coherence_pick_err_soft,
+            severity_factor=associator_cfg.ps_coherence_cross_event_severity_factor,
+        )
 
     # A local split rebuilds pyocto_clusters/pyocto_preloc as new lists:
     # newclust.preloc (assigned above) would point at the old one. Re-point it
