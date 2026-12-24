@@ -585,7 +585,7 @@ class NllLoc(object):
         min_station_with_P_and_S_stability_override: float = 0.0,  # bypass P+S check if cluster_stability exceeds this (0 = disabled)
         min_station_with_P_and_S_score_override: float = 0.0,  # bypass P+S check if station_score exceeds this (0 = disabled)
         p_only_max_rms: Optional[float] = 1.0,  # accept events with no P+S station if NLL RMS < this (s) (None = always reject)
-        ps0_mixed_min_stability: float = 0.0,  # rescue mixed ps=0 events (no catalog event_id) with score >= min_station_with_P_and_S_score_override and cluster_stability >= this (0 = disabled)
+        ps0_mixed_min_stability: float = 0.10,  # rescue mixed ps=0 events (no catalog event_id) with score >= min_station_with_P_and_S_score_override and cluster_stability >= this (0 = disabled; default = bench-validated 0.10, see ClusterConfig.ps0_mixed_min_stability)
         small_event_max_station_count: int = 4,  # events with at most this many used stations are "small"
         small_event_max_rms: Optional[float] = None,  # reject small events whose NLL RMS exceeds this (s) (None = disabled)
         min_ps_ratio: Optional[float] = None,  # Minimum S/P pick ratio (None = disabled)

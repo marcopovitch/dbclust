@@ -703,7 +703,10 @@ class ClusterConfig:
     # Post-NLL: minimum cluster stability to rescue a MIXED ps=0 event (P and S
     # phases but no station holding both, no catalog event_id in its picks) that
     # also clears min_station_with_P_and_S_score_override and p_only_max_rms.
-    # 0.0 = disabled (mixed ps=0 events are always rejected).
+    # Default 0.10 = bench-validated value (see evidence below), so configs
+    # that omit the key get the rescue instead of silently losing real
+    # mixed ps=0 events; 0.0 explicitly disables the rescue (mixed ps=0
+    # events are then always rejected).
     # Bench evidence 2026-12-26 (day 2014-07-09 + close_in_time, main vs
     # fix/eventid-merge-moveout): the three real mixed ps=0 events lost by the
     # d06b939 gate (sihex2014BP2-9lDMSw, sihex2014BP3BWc-9cQ,
@@ -712,7 +715,7 @@ class ClusterConfig:
     # 7.0/0.148 and the dubious Q=E close_in_time events (2019-09-24 00:57:18
     # and 00:59:59) score 8.0-8.5 with stability 0.080-0.086. score >= 8.0 AND
     # stability >= 0.10 separates all nine labelled cases cleanly.
-    ps0_mixed_min_stability: float = 0.0
+    ps0_mixed_min_stability: float = 0.10
     # Post-NLL: accept an event with no P+S station at all if its NLL RMS is
     # below this value (s). null = such events are always rejected.
     p_only_max_rms: Optional[float] = 1.0
