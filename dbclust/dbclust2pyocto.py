@@ -1621,7 +1621,7 @@ def _moveout_fusion_params(myclust) -> Optional[Tuple[float, float]]:
 
 # Origin-time bound (seconds, pure dt between the two prelocs) for the
 # moveout fragment re-fusion (_refuse_fragment_events). Bench evidence
-# (2026-12-26, day 2014-07-09 + close_in_time vs 298e422): legitimate
+# (2026-12-26, day 2014-07-09 + close_in_time vs 2502614): legitimate
 # fragment fusions observed at dt = 3.1-9.2 s, teleseism-ghost fusions at
 # dt = 29-46 s — cleanly separated by this value, which also restores the
 # pre-a94df95 hardcoded bound that a94df95 had replaced by max_search_dist

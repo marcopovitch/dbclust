@@ -697,7 +697,7 @@ class ClusterConfig:
     # 0.0 = disabled (mixed ps=0 events are always rejected).
     # Bench evidence 2026-12-26 (day 2014-07-09 + close_in_time, main vs
     # fix/eventid-merge-moveout): the three real mixed ps=0 events lost by the
-    # 990f4e2 gate (sihex2014BP2-9lDMSw, sihex2014BP3BWc-9cQ,
+    # d06b939 gate (sihex2014BP2-9lDMSw, sihex2014BP3BWc-9cQ,
     # sihex2014BP3Bzld_rQ) score 8.0-11.5 with stability 0.119-0.219, while the
     # 2022-07-24 teleseism-train ghost (sihex2022BeSTFjA_EQ, 3 P + 8 S) scores
     # 7.0/0.148 and the dubious Q=E close_in_time events (2019-09-24 00:57:18

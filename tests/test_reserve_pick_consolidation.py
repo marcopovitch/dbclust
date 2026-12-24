@@ -714,7 +714,7 @@ def test_mixed_ps0_rescued_by_score_and_stability(caplog):
     enough (station_score >= min_station_with_P_and_S_score_override) AND its
     cluster is coherent enough (cluster_stability >= ps0_mixed_min_stability),
     with a low NLL RMS. Bench evidence (2026-12-26, day 2014-07-09): the three
-    real events lost by the 990f4e2 gate score 8.0-11.5 with stability
+    real events lost by the d06b939 gate score 8.0-11.5 with stability
     0.119-0.219; the teleseism-train ghost scores 7.0/0.148 and the dubious
     Q=E close_in_time events score 8.0-8.5 with stability 0.080-0.086."""
     from obspy import Catalog
