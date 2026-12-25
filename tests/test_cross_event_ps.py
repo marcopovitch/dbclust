@@ -203,6 +203,41 @@ def test_same_agency_different_event_ids_skipped():
     assert clusters[0] == [s_pick]
 
 
+def test_same_event_id_external_p_skipped():
+    """ev2 regression (LDG 5014529, 2019-04-11 03:27): the external P carries the
+    SAME catalog event_id as the S (both anchored to the same agency event,
+    split across two clusters). The agency itself groups the pair, so the P
+    is not foreign — the cluster preloc is what is wrong (120 km vs true
+    ~12 km). The veto must not fire, even on a severe geometric mismatch."""
+    s_pick = FakePhase("XX", "STA", "S", FakeTime(T0 + 20), STA_LAT, STA_LON,
+                       event_id="ev1", agency="AG")
+    p_pick = FakePhase("XX", "STA", "P", FakeTime(T0 + 19), STA_LAT, STA_LON,
+                       event_id="ev1", agency="AG")
+    n, clusters = _run(
+        [[s_pick], [p_pick]],
+        [_preloc(FAR_LAT, FAR_LON), _preloc(STA_LAT, STA_LON)],
+        [s_pick, p_pick],
+    )
+    assert n == 0
+    assert clusters[0] == [s_pick]
+    assert clusters[1] == [p_pick]
+
+
+def test_event_id_on_s_only_still_vetted():
+    """Control: the same-event_id skip requires BOTH picks to carry it. An
+    external P with no event_id stays foreign -> the veto fires."""
+    s_pick = FakePhase("XX", "STA", "S", FakeTime(T0 + 20), STA_LAT, STA_LON,
+                       event_id="ev1", agency="AG")
+    p_pick = FakePhase("XX", "STA", "P", FakeTime(T0 + 19), STA_LAT, STA_LON)
+    n, clusters = _run(
+        [[s_pick], [p_pick]],
+        [_preloc(FAR_LAT, FAR_LON), _preloc(STA_LAT, STA_LON)],
+        [s_pick, p_pick],
+    )
+    assert n == 1
+    assert clusters[0] == []
+
+
 def test_missing_preloc_skips_cluster():
     s_pick = FakePhase("XX", "STA", "S", FakeTime(T0 + 20), STA_LAT, STA_LON)
     p_pick = FakePhase("XX", "STA", "P", FakeTime(T0 + 19), STA_LAT, STA_LON)

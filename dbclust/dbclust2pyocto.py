@@ -2987,7 +2987,11 @@ def filter_cross_event_ps_picks(
         every confirmed theft of the 2022-07-24 window sits at ratio
         0.12-0.43 (S-P 1.0-3.6 s vs min 13-19 s).
     Pairs from the same agency with different event_ids are skipped (the
-    agency itself distinguished two events). Dropped picks leave their
+    agency itself distinguished two events), and so are pairs sharing the
+    SAME event_id (the agency itself groups them: the external P is not
+    foreign to the S, the cluster preloc is what is wrong — ev2, LDG
+    5014529, where the veto fired on a 120 km preloc and dropped a
+    coherent manual Sg with a true S-P of 1.4 s). Dropped picks leave their
     cluster and rejoin the orphan pool, where reserve consolidation can
     re-attach them to the event that really owns them. Clusters are
     modified in place; the cluster count is unchanged so prelocs stay
@@ -3033,6 +3037,14 @@ def filter_cross_event_ps_picks(
                     continue  # own cluster: handled by filter_incoherent_ps_pairs
                 if q.time >= p.time:
                     continue  # causal: the P must precede the S
+                if q.event_id and p.event_id and q.event_id == p.event_id:
+                    # Same catalog event: the agency itself groups this P and
+                    # this S, so the external P is not foreign to the S — the
+                    # cluster preloc is what is wrong, not the pick (ev2,
+                    # LDG 5014529: the veto fired on a 120 km preloc and
+                    # dropped a coherent manual Sg whose true S-P was 1.4 s,
+                    # ~12 km from the station).
+                    continue
                 confidence = _ps_pair_confidence(q, p)
                 if confidence is None:
                     continue  # same agency, different event_ids
