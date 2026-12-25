@@ -1489,6 +1489,7 @@ def dbclust2pyocto(
             pick_err_soft=associator_cfg.ps_coherence_pick_err_soft,
             severity_factor=associator_cfg.ps_coherence_cross_event_severity_factor,
             skip_same_event_id=associator_cfg.ps_coherence_cross_event_skip_same_event_id,
+            skip_require_dominant_anchor=associator_cfg.ps_coherence_cross_event_skip_require_dominant_anchor,
         )
 
     # A local split rebuilds pyocto_clusters/pyocto_preloc as new lists:
@@ -2951,6 +2952,7 @@ def filter_cross_event_ps_picks(
     pick_err_soft: float = 1.0,
     severity_factor: float = 0.5,
     skip_same_event_id: bool = True,
+    skip_require_dominant_anchor: bool = True,
 ) -> int:
     """Drop S picks that a same-station earlier P proves foreign to their
     cluster (cross-event P-S coherence, "S too early" direction only).
@@ -2995,7 +2997,22 @@ def filter_cross_event_ps_picks(
     is wrong — ev2, LDG 5014529, where the veto fired on a 120 km preloc and
     dropped a coherent manual Sg with a true S-P of 1.4 s). With
     skip_same_event_id=False the pre-fix behavior is restored (same-event_id
-    pairs are vetted like any other). Dropped picks leave their
+    pairs are vetted like any other).
+
+    Dominant-anchor refinement (skip_require_dominant_anchor, default True):
+    the same-event_id skip additionally requires the shared event_id to be
+    the DOMINANT catalog anchor of the S pick's cluster — the event_id
+    carried by strictly the most picks of that cluster (a tie means no
+    unique dominant anchor and the skip does not apply). Rationale
+    (2019-04-29 06:14 window): a minority catalog id (fr2019badiem, 2 picks)
+    rode along in a cluster dominated by another event (fr2019badids,
+    7 picks); the same-event_id skip kept the minority Sg picks, which
+    contaminated the cluster and made pass 2 jump ~190 km away. When the
+    shared id is only a minority anchor, the agency's grouping does not
+    describe this cluster and the veto must fire. All bench-validated gains
+    of the skip (ev1/ev2/ev4, LDG 5014364) have the shared id as the unique
+    — often only — anchor of their cluster, so they are preserved.
+    Dropped picks leave their
     cluster and rejoin the orphan pool, where reserve consolidation can
     re-attach them to the event that really owns them. Clusters are
     modified in place; the cluster count is unchanged so prelocs stay
@@ -3020,6 +3037,23 @@ def filter_cross_event_ps_picks(
     for i, cluster in enumerate(clusters):
         for p in cluster:
             cluster_of[id(p)] = i
+
+    # Dominant catalog anchor of each cluster: the event_id carried by
+    # strictly the most picks (unique maximum). A tie, or no anchored pick
+    # at all, means no dominant anchor (None).
+    dominant_anchor: List[Optional[str]] = []
+    for cluster in clusters:
+        counts: Dict[str, int] = defaultdict(int)
+        for p in cluster:
+            if p.event_id:
+                counts[p.event_id] += 1
+        dominant = None
+        if counts:
+            top = max(counts.values())
+            leaders = [eid for eid, n in counts.items() if n == top]
+            if len(leaders) == 1:
+                dominant = leaders[0]
+        dominant_anchor.append(dominant)
 
     # station -> P picks (potential external partners)
     p_by_station: Dict[str, List[Phase]] = defaultdict(list)
@@ -3046,13 +3080,23 @@ def filter_cross_event_ps_picks(
                     and q.event_id
                     and p.event_id
                     and q.event_id == p.event_id
+                    and (
+                        not skip_require_dominant_anchor
+                        or p.event_id == dominant_anchor[i]
+                    )
                 ):
                     # Same catalog event: the agency itself groups this P and
                     # this S, so the external P is not foreign to the S — the
                     # cluster preloc is what is wrong, not the pick (ev2,
                     # LDG 5014529: the veto fired on a 120 km preloc and
                     # dropped a coherent manual Sg whose true S-P was 1.4 s,
-                    # ~12 km from the station).
+                    # ~12 km from the station). With
+                    # skip_require_dominant_anchor the shared id must also be
+                    # the cluster's dominant anchor: a minority id riding
+                    # along in another event's cluster does not describe this
+                    # cluster (2019-04-29: fr2019badiem Sg kept in the
+                    # fr2019badids-dominated cluster 20 made pass 2 jump
+                    # ~190 km).
                     continue
                 confidence = _ps_pair_confidence(q, p)
                 if confidence is None:

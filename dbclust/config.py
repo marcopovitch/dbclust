@@ -1484,6 +1484,18 @@ class Associator:
     # v2 recoveries, but 1 marginal E event lost (04-23) and 1 likely
     # degradation (04-29) from geometrically inconsistent catalog picks.
     ps_coherence_cross_event_skip_same_event_id: bool = True
+    # Dominant-anchor refinement of the same-event_id skip: the skip also
+    # requires the shared event_id to be the DOMINANT catalog anchor of the
+    # S pick's cluster (the id carried by strictly the most picks of that
+    # cluster; a tie = no unique dominant = skip does not apply). Fix for
+    # the 2019-04-29 06:14 regression: minority-id picks (fr2019badiem,
+    # 2 picks) rode along in a cluster dominated by another catalog event
+    # (fr2019badids, 7 picks); the unrefined skip kept them and pass 2
+    # jumped ~190 km away. The bench-validated gains of the skip
+    # (ev1/ev2/ev4, LDG 5014364) all have the shared id as the unique
+    # anchor of their cluster, so they are preserved. Default True =
+    # refined behavior; False restores the unrefined skip (A/B bench).
+    ps_coherence_cross_event_skip_require_dominant_anchor: bool = True
     # PyOcto splits a cluster's picks into time blocks of this length (s) and
     # processes them in parallel (n_threads). PyOcto's default (1200 s) is
     # longer than any DBClust window (~850 s), so each cluster is one block

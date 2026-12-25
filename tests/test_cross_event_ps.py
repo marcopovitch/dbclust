@@ -258,6 +258,94 @@ def test_event_id_on_s_only_still_vetted():
     assert clusters[0] == []
 
 
+def test_same_event_id_minority_anchor_vetoed():
+    """2019-04-29 06:14 regression (cluster 20): the S and the external P
+    share event_id evB, but the S's cluster is DOMINATED by another catalog
+    id (evA x3 vs evB x1). The shared id is a minority anchor riding along
+    in another event's cluster — the agency's grouping does not describe
+    this cluster, so the refined skip must not apply and the veto fires
+    (the kept minority Sg had made pass 2 jump ~190 km away)."""
+    s_pick = FakePhase("XX", "STA", "S", FakeTime(T0 + 20), STA_LAT, STA_LON,
+                       event_id="evB", agency="AG")
+    a1 = FakePhase("XX", "SB", "P", FakeTime(T0 + 18), STA_LAT, STA_LON,
+                   event_id="evA", agency="AG")
+    a2 = FakePhase("XX", "SC", "P", FakeTime(T0 + 18), STA_LAT, STA_LON,
+                   event_id="evA", agency="AG")
+    a3 = FakePhase("XX", "SD", "P", FakeTime(T0 + 18), STA_LAT, STA_LON,
+                   event_id="evA", agency="AG")
+    p_pick = FakePhase("XX", "STA", "P", FakeTime(T0 + 19), STA_LAT, STA_LON,
+                       event_id="evB", agency="AG")
+    n, clusters = _run(
+        [[s_pick, a1, a2, a3], [p_pick]],
+        [_preloc(FAR_LAT, FAR_LON), _preloc(STA_LAT, STA_LON)],
+        [s_pick, a1, a2, a3, p_pick],
+    )
+    assert n == 1
+    assert clusters[0] == [a1, a2, a3]   # S dropped, dominant picks kept
+    assert clusters[1] == [p_pick]
+
+
+def test_same_event_id_dominant_anchor_skipped():
+    """ev2/ev4/ev1 gains preserved: the shared event_id is the unique
+    (dominant) anchor of the S's cluster -> the skip still applies even
+    with the dominant-anchor refinement."""
+    s_pick = FakePhase("XX", "STA", "S", FakeTime(T0 + 20), STA_LAT, STA_LON,
+                       event_id="ev1", agency="AG")
+    a1 = FakePhase("XX", "SB", "S", FakeTime(T0 + 20), STA_LAT, STA_LON,
+                   event_id="ev1", agency="AG")
+    p_pick = FakePhase("XX", "STA", "P", FakeTime(T0 + 19), STA_LAT, STA_LON,
+                       event_id="ev1", agency="AG")
+    n, clusters = _run(
+        [[s_pick, a1], [p_pick]],
+        [_preloc(FAR_LAT, FAR_LON), _preloc(STA_LAT, STA_LON)],
+        [s_pick, a1, p_pick],
+    )
+    assert n == 0
+    assert clusters[0] == [s_pick, a1]
+
+
+def test_same_event_id_tie_no_dominant_anchor_vetoed():
+    """Tie policy: two catalog ids with equal pick counts in the S's
+    cluster mean no unique dominant anchor -> the skip does not apply and
+    the veto fires (conservative: an ambiguous cluster is not protected)."""
+    s_pick = FakePhase("XX", "STA", "S", FakeTime(T0 + 20), STA_LAT, STA_LON,
+                       event_id="ev1", agency="AG")
+    a1 = FakePhase("XX", "SB", "P", FakeTime(T0 + 18), STA_LAT, STA_LON,
+                   event_id="ev2", agency="AG")
+    p_pick = FakePhase("XX", "STA", "P", FakeTime(T0 + 19), STA_LAT, STA_LON,
+                       event_id="ev1", agency="AG")
+    n, clusters = _run(
+        [[s_pick, a1], [p_pick]],
+        [_preloc(FAR_LAT, FAR_LON), _preloc(STA_LAT, STA_LON)],
+        [s_pick, a1, p_pick],
+    )
+    assert n == 1
+    assert clusters[0] == [a1]
+
+
+def test_dominant_anchor_requirement_disabled_restores_unrefined_skip():
+    """With skip_require_dominant_anchor=False the unrefined skip is
+    restored: a minority-anchor same-event_id pair is skipped again
+    (A/B escape hatch, config key
+    ps_coherence_cross_event_skip_require_dominant_anchor)."""
+    s_pick = FakePhase("XX", "STA", "S", FakeTime(T0 + 20), STA_LAT, STA_LON,
+                       event_id="evB", agency="AG")
+    a1 = FakePhase("XX", "SB", "P", FakeTime(T0 + 18), STA_LAT, STA_LON,
+                   event_id="evA", agency="AG")
+    a2 = FakePhase("XX", "SC", "P", FakeTime(T0 + 18), STA_LAT, STA_LON,
+                   event_id="evA", agency="AG")
+    p_pick = FakePhase("XX", "STA", "P", FakeTime(T0 + 19), STA_LAT, STA_LON,
+                       event_id="evB", agency="AG")
+    n, clusters = _run(
+        [[s_pick, a1, a2], [p_pick]],
+        [_preloc(FAR_LAT, FAR_LON), _preloc(STA_LAT, STA_LON)],
+        [s_pick, a1, a2, p_pick],
+        skip_require_dominant_anchor=False,
+    )
+    assert n == 0
+    assert clusters[0] == [s_pick, a1, a2]
+
+
 def test_missing_preloc_skips_cluster():
     s_pick = FakePhase("XX", "STA", "S", FakeTime(T0 + 20), STA_LAT, STA_LON)
     p_pick = FakePhase("XX", "STA", "P", FakeTime(T0 + 19), STA_LAT, STA_LON)
@@ -301,6 +389,8 @@ def test_cross_event_config_keys_defaults():
     assert fmap["ps_coherence_cross_event_severity_factor"].default == 0.5
     assert "ps_coherence_cross_event_skip_same_event_id" in fmap
     assert fmap["ps_coherence_cross_event_skip_same_event_id"].default is True
+    assert "ps_coherence_cross_event_skip_require_dominant_anchor" in fmap
+    assert fmap["ps_coherence_cross_event_skip_require_dominant_anchor"].default is True
 
 
 def test_cross_event_config_keys_load_from_dict():
@@ -336,10 +426,13 @@ def test_cross_event_config_keys_load_from_dict():
     assert cfg.ps_coherence_cross_event_enable is True
     assert cfg.ps_coherence_cross_event_severity_factor == 0.5
     assert cfg.ps_coherence_cross_event_skip_same_event_id is True
+    assert cfg.ps_coherence_cross_event_skip_require_dominant_anchor is True
     data["ps_coherence_cross_event_enable"] = False
     data["ps_coherence_cross_event_severity_factor"] = 0.3
     data["ps_coherence_cross_event_skip_same_event_id"] = False
+    data["ps_coherence_cross_event_skip_require_dominant_anchor"] = False
     cfg2 = from_dict(data_class=Associator, data=data)
     assert cfg2.ps_coherence_cross_event_enable is False
     assert cfg2.ps_coherence_cross_event_severity_factor == 0.3
     assert cfg2.ps_coherence_cross_event_skip_same_event_id is False
+    assert cfg2.ps_coherence_cross_event_skip_require_dominant_anchor is False
