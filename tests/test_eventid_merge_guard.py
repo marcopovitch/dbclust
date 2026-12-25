@@ -134,11 +134,47 @@ def test_moveout_s_against_p_is_undetermined():
 
 # --- decision table ---------------------------------------------------------
 
-def test_decision_close_preloc_merges_even_if_incompatible():
+def test_decision_close_preloc_incompatible_moveout_refuses():
+    """The moveout vetoes a merge whose prelocations are close: two clusters
+    whose picks cannot come from a single wavefront are distinct earthquakes,
+    whatever the prelocation separation."""
     a = _event(6, 45.0, 6.0, T0)
     b = _event(4, 45.0, 6.1, T0 + 60, start=10)
+    allowed, details = _guard().decide(a, b, *CLOSE)
+    assert not allowed and MOVEOUT_INCOMPATIBLE in details
+
+
+def test_decision_co_located_repeaters_refused():
+    """sihex2017BV40XINmLg (2017-11-17 21:24, found 2026-12-23): E1 and E2 at
+    the same place, 11.5 s apart. Prelocations 0 km / dt 11.5 s give
+    tt = 11.5 s < max_tt_s, so the old guard merged them on one shared
+    event_id pick; the moveout of two distinct wavefronts is incompatible
+    and now vetoes the merge."""
+    a = _event(6, 45.0, 6.0, T0)
+    b = _event(4, 45.0, 6.05, T0 + 11.5, start=10)
+    repeaters = (_preloc(45.0, 6.0, T0), _preloc(45.001, 6.001, T0 + 11.5))
+    _, _, tt_s = preloc_pseudo_tt(*repeaters, 5.0)
+    assert tt_s < 30.0
+    allowed, details = _guard().decide(a, b, *repeaters)
+    assert not allowed and MOVEOUT_INCOMPATIBLE in details
+
+
+def test_decision_close_preloc_compatible_still_merges():
+    """Fragments of one earthquake: close prelocations and moveout-compatible
+    picks still merge."""
+    a = _event(6, 45.0, 6.0, T0)
+    b = _event(4, 45.0, 6.5, T0, start=10)
     allowed, _ = _guard().decide(a, b, *CLOSE)
-    assert allowed  # the moveout never vetoes a close prelocation
+    assert allowed
+
+
+def test_decision_close_preloc_undetermined_still_merges():
+    """Too few checkable picks to judge: the historical close-preloc merge
+    stands (the veto needs a firm INCOMPATIBLE verdict)."""
+    a = _event(8, 45.0, 6.0, T0)
+    b = _event(2, 45.0, 6.5, T0 + 60, start=10)
+    allowed, _ = _guard().decide(a, b, *CLOSE)
+    assert allowed
 
 
 def test_decision_missing_preloc_merges():
@@ -155,6 +191,63 @@ def test_decision_far_preloc_compatible_merges():
 def test_decision_far_preloc_incompatible_refuses():
     a, b = _event(6, 45.0, 6.0, T0), _event(4, 45.0, 6.1, T0 + 60, start=10)
     assert not _guard().decide(a, b, *FAR)[0]
+
+
+def _marginal_clusters(delta=14.0):
+    """Two 3-pick P clusters on parallel north lines 1 deg of longitude
+    apart (~78 km), b's origin delta seconds later. The cross-pair moveout
+    ratios land just above 1 (median ~1.2, max < 2): a below-min_fraction
+    fraction with only MARGINAL violations — velocity-model mismatch and
+    pick noise, not two distinct wavefronts."""
+    a = [
+        FakePhase(f"A{i}", "P", T0 + i * 33.4 / VP, 45.0 + 0.3 * i, 6.0)
+        for i in range(3)
+    ]
+    b = [
+        FakePhase(f"B{j}", "P", T0 + delta + j * 33.4 / VP, 45.0 + 0.3 * j, 7.0)
+        for j in range(3)
+    ]
+    return a, b
+
+
+def test_moveout_marginal_violations_degrade_to_undetermined():
+    """Below min_fraction but with only marginal violations (ratio just
+    above 1), the verdict degrades to UNDETERMINED instead of INCOMPATIBLE:
+    the picks remain consistent with a single wavefront, so the prelocation
+    separation decides. Bench evidence 2026-12-26: the 2014-07-09 02:45
+    fragments of sihex2014BP25s02j7Q, refused at fraction 0.88-0.94 with
+    median violating ratio 1.02-1.04 and no pair above 2."""
+    a, b = _marginal_clusters()
+    frac, n_pairs, n1, n2 = clusters_moveout_fraction(a, b, VP, 3.5)
+    assert frac is not None and frac < 0.9 and (n1, n2) == (3, 3)
+    verdict, details = _guard().moveout_verdict(a, b)
+    assert verdict == MOVEOUT_UNDETERMINED, details
+    assert "marginal" in details
+
+
+def test_decision_close_preloc_marginal_moveout_merges():
+    """Close prelocations + marginal moveout violations: the shared event_id
+    is trusted again — fragments of one event re-fuse (the 2014-07-09 02:45
+    case that the fraction-only veto split apart)."""
+    a, b = _marginal_clusters()
+    allowed, details = _guard().decide(a, b, *CLOSE)
+    assert allowed, details
+
+
+def test_decision_far_preloc_marginal_moveout_refuses():
+    """Far prelocations + marginal violations: still refused — the fraction
+    rule keeps deciding far merges, only close prelocations are relaxed."""
+    a, b = _marginal_clusters()
+    allowed, details = _guard().decide(a, b, *FAR)
+    assert not allowed, details
+
+
+def test_decision_close_preloc_severe_pair_keeps_veto():
+    """One pair beyond twice the inter-station travel time keeps the veto
+    even when prelocations are close (distinct wavefronts)."""
+    a, b = _marginal_clusters(delta=40.0)
+    allowed, details = _guard().decide(a, b, *CLOSE)
+    assert not allowed and MOVEOUT_INCOMPATIBLE in details
 
 
 def test_decision_far_preloc_undetermined_refuses():
@@ -184,6 +277,22 @@ def test_cluster_merge_far_but_compatible_is_kept():
     big, small = _two_clusters_sharing_an_event_id(0)
     merged, _ = cluster_merge([list(big), list(small)], list(FAR), 2,
                               eventid_shared_min_distinct_ids=1, guard=_guard())
+    assert len(merged) == 1
+
+
+def test_cluster_merge_co_located_repeaters_are_refused():
+    """The sihex2017BV40XINmLg bug at the cluster_merge level: two clusters
+    sharing one event_id, prelocations ~0 km / 11.5 s apart (tt < max_tt_s),
+    moveout incompatible -> not merged. With the guard disabled the historical
+    behaviour (merged) is kept."""
+    big = _event(6, 45.0, 6.0, T0, event_id="E1", agency="RENASS")
+    small = _event(4, 45.0, 6.05, T0 + 11.5, event_id="E1", agency="RENASS", start=10)
+    repeaters = [_preloc(45.0, 6.0, T0), _preloc(45.001, 6.001, T0 + 11.5)]
+    merged, _ = cluster_merge([list(big), list(small)], repeaters, 2,
+                              eventid_shared_min_distinct_ids=1, guard=_guard())
+    assert len(merged) == 2
+    merged, _ = cluster_merge([list(big), list(small)], repeaters, 2,
+                              eventid_shared_min_distinct_ids=1, guard=None)
     assert len(merged) == 1
 
 

@@ -493,6 +493,30 @@ class TimeConfig:
     # Duration of each time partition (one task per partition), formerly
     # time.partition_duration. Part of the resume fingerprint.
     partition_duration: str = "1D"
+    # Rule 1 (core.py window loop) deletes an accepted event whose first pick
+    # falls in the window overlap zone, on the assumption that the next window
+    # re-detects it with more picks. That re-detection can fail the post-NLL
+    # gate, losing the event entirely (proof case 2026-12-23: an INGV-anchored
+    # event accepted in window 1/6, deleted by Rule 1, re-detected in window
+    # 2/6 as a deferred-phase mega-cluster and rejected at the mixed ps=0
+    # gate). When True (default), an accepted event carrying a catalog anchor
+    # (agency event_id in its picks) is kept as an in-memory fallback (***K,
+    # excluded from intermediate flushes) instead of being deleted; its phases
+    # are still deferred for next-window re-clustering. If a later window of
+    # the same partition re-detects the event (shared catalog anchor, or
+    # >= 3 shared picks covering >= half of the smaller pick set), the
+    # fallback is superseded (***X) and dropped in favor of the new version;
+    # otherwise it is written out by the partition's final save.
+    keep_anchored_overlap_events: bool = True
+    # Maximum preferred-origin time difference (s) for an anchor-only ***X
+    # supersede match (Rule 1 ***K fallback re-detected in a later window):
+    # two events sharing a single catalog event_id count as the same event
+    # only if their preferred origins are this close, because one
+    # mis-associated catalog pick can tag two DISTINCT events with the same
+    # event_id (2017-11-17 aftershock case). The pick-overlap criterion
+    # (>= 3 shared picks covering >= half of the smaller pick set) does not
+    # need this constraint.
+    fallback_supersede_max_origin_dt_s: float = 5.0
     # Computed by get_time_partitions(), not read from YAML
     time_partitions: Optional[List] = None
 
@@ -578,11 +602,17 @@ class ClusterConfig:
     eventid_shared_min_picks_per_cluster: Optional[int] = None
     # Event-ID merge guard: minimum number of distinct shared event_ids.
     eventid_shared_min_distinct_ids: int = 2
-    # Event-ID merge guard on PyOcto clusters: refuse a merge driven by a shared
-    # event_id only (fewer than min_picks_common common picks) when the pseudo
-    # travel time between the two PyOcto prelocations,
-    # sqrt(dt_origin^2 + (epicentral_distance / average_velocity)^2), exceeds
-    # this value (s). None = disabled.
+    # Event-ID merge guard on PyOcto clusters, for a merge driven by a shared
+    # event_id only (fewer than min_picks_common common picks):
+    # - refused when the picks are moveout-INCOMPATIBLE, whatever the
+    #   prelocation separation (two clusters whose picks cannot come from a
+    #   single wavefront are distinct earthquakes; co-located repeaters have
+    #   close prelocations but incompatible moveout -- without this veto one
+    #   mis-associated catalog pick merges two distinct events);
+    # - otherwise refused when the pseudo travel time between the two PyOcto
+    #   prelocations, sqrt(dt_origin^2 + (epicentral_distance /
+    #   average_velocity)^2), exceeds this value (s), unless the picks are
+    #   moveout-compatible. None = disabled.
     # Not comparable with max_search_dist: that one bounds the pseudo travel
     # time between two *picks*, which spread over the network aperture, hence
     # a large value. Two prelocations of the same earthquake only differ by the
@@ -596,11 +626,32 @@ class ClusterConfig:
     # The overrule needs at least eventid_merge_moveout_min_picks checkable
     # picks on each side and a fraction of compatible pairs of at least
     # eventid_merge_moveout_min_fraction; otherwise the refusal stands.
-    # The moveout never vetoes a merge whose prelocations are close.
+    # Symmetrically, a close prelocation is not proof of one earthquake:
+    # moveout-INCOMPATIBLE picks veto the merge even when the prelocations
+    # are close (co-located repeaters) — but only when the violations are
+    # SEVERE (see eventid_merge_moveout_severe_median). Marginal violations
+    # (ratio dt/(d/v) just above 1) come from velocity-model mismatch (the
+    # bound uses vp/vs while real Pg/Sg can be slower) and pick noise: the
+    # picks are still consistent with a single wavefront, so the merge
+    # decision falls back to the prelocation separation (allowed when close,
+    # refused when far), like an undetermined verdict.
     eventid_merge_moveout_min_fraction: float = 0.95  # 0.9 re-merged 3 real events (validated on 52 windows)
     eventid_merge_moveout_min_picks: int = 3
     eventid_merge_moveout_vp: float = 6.0  # km/s, P bound (independent from leiden_vp)
     eventid_merge_moveout_vs: float = 3.5  # km/s, S bound (independent from leiden_vs)
+    # Severity threshold on the moveout violations of an event-id-only merge
+    # whose compatible fraction is below eventid_merge_moveout_min_fraction.
+    # The incompatibility vetoes the merge (whatever the prelocation
+    # separation) only when it is severe: at least one checked pair with
+    # ratio dt/(d/v) > 2 (delay beyond twice the inter-station travel time,
+    # impossible for a single wavefront) OR a median violating ratio above
+    # this value. Bench evidence 2026-12-26 (day 2014-07-09 + close_in_time +
+    # 2017-11-17 repeater repro): the 02:45 fragments of sihex2014BP25s02j7Q
+    # refused at fraction 0.88-0.94 have median 1.02-1.04, max <= 1.66 and
+    # zero pair above 2 — marginal, merge allowed again; distinct-event
+    # merges (repeaters, teleseism trains) show pairs above 2 or median
+    # above 1.5 — veto kept.
+    eventid_merge_moveout_severe_median: float = 1.5
     
     # Clustering algorithm: "hdbscan" (default) or "leiden"
     # Leiden uses graph community detection (CPM objective) instead of density-based
@@ -649,6 +700,22 @@ class ClusterConfig:
     # If score >= this value, the cluster is sent to NLL even with few P+S stations.
     # 0.0 = disabled. Typical: 8.0 (e.g. event with 9 P-only stations → score ≈ 10.0).
     min_station_with_P_and_S_score_override: float = 0.0
+    # Post-NLL: minimum cluster stability to rescue a MIXED ps=0 event (P and S
+    # phases but no station holding both, no catalog event_id in its picks) that
+    # also clears min_station_with_P_and_S_score_override and p_only_max_rms.
+    # Default 0.10 = bench-validated value (see evidence below), so configs
+    # that omit the key get the rescue instead of silently losing real
+    # mixed ps=0 events; 0.0 explicitly disables the rescue (mixed ps=0
+    # events are then always rejected).
+    # Bench evidence 2026-12-26 (day 2014-07-09 + close_in_time, main vs
+    # fix/eventid-merge-moveout): the three real mixed ps=0 events lost by the
+    # d06b939 gate (sihex2014BP2-9lDMSw, sihex2014BP3BWc-9cQ,
+    # sihex2014BP3Bzld_rQ) score 8.0-11.5 with stability 0.119-0.219, while the
+    # 2022-07-24 teleseism-train ghost (sihex2022BeSTFjA_EQ, 3 P + 8 S) scores
+    # 7.0/0.148 and the dubious Q=E close_in_time events (2019-09-24 00:57:18
+    # and 00:59:59) score 8.0-8.5 with stability 0.080-0.086. score >= 8.0 AND
+    # stability >= 0.10 separates all nine labelled cases cleanly.
+    ps0_mixed_min_stability: float = 0.10
     # Post-NLL: accept an event with no P+S station at all if its NLL RMS is
     # below this value (s). null = such events are always rejected.
     p_only_max_rms: Optional[float] = 1.0
@@ -1379,6 +1446,56 @@ class Associator:
     ps_coherence_pick_err_hard: float = 0.5
     # Absolute S-P pick error (s) for unconfirmed/automatic pairs
     ps_coherence_pick_err_soft: float = 1.0
+    # On the "hard, external" P-S coherence check (filter_incoherent_ps_pairs
+    # pass 2), manual catalog picks are kept on a geometric mismatch ONLY if
+    # their event_id is rare (see the two params below); manual picks of
+    # well-covered event_ids keep the historical drop. Manual picks are
+    # human-validated evidence of a real catalog event: dropping the last
+    # copies destroyed ISTerre2017wmmfkh (2026-12-23, cannibalized by a
+    # phantom origin), while keeping well-covered ones let a phantom steal
+    # picks from the real event (ICGC/89701 A->B regression). Set to False to
+    # restore the historical drop-all behavior (A/B bench comparisons).
+    ps_coherence_keep_manual: bool = True
+    # "Last evidence" guard bounds: an event_id is rare (protected) when at
+    # most this many first-pass clusters carry its picks AND at most this many
+    # distinct picks carry it in the window.
+    ps_coherence_protect_max_clusters: int = 2
+    ps_coherence_protect_max_picks: int = 8
+    # Cross-event P-S coherence filter (filter_cross_event_ps_picks, "S too
+    # early" direction only): drops S picks that an earlier same-station P
+    # outside the cluster proves foreign to it (typically a local event's S
+    # stolen by a teleseism-train origin, 2022-07-24 window). Default True =
+    # active; set to False to disable the filter entirely (diagnostic / A/B
+    # bench comparisons — disabling re-opens the 2022-07-24 ghost theft mode).
+    ps_coherence_cross_event_enable: bool = True
+    # Veto severity of the cross-event filter: the veto fires only when the
+    # observed S-P is below this factor x the expected minimum S-P. 0.5 was
+    # bench-validated (false positives at ratios 0.76-0.94 degraded real
+    # events; confirmed thefts sit at 0.12-0.43). Previously hardcoded.
+    ps_coherence_cross_event_severity_factor: float = 0.5
+    # Same-event_id skip of the cross-event filter: when the external P and
+    # the vetted S carry the SAME catalog event_id, the agency itself groups
+    # the pair, so the P is not foreign to the S and the veto is skipped
+    # (the cluster preloc is what is wrong). Fix for ev2 (LDG 5014529,
+    # 2019-04-11: the veto fired on a wrong 120 km preloc and dropped a
+    # coherent manual Sg, true S-P 1.4 s). Default True = fixed behavior
+    # (repo commit 7b64d0d); False restores the pre-fix veto on same-event_id
+    # pairs (A/B bench). Month 2019-04 A/B: True = +8 net events with 2 full
+    # v2 recoveries, but 1 marginal E event lost (04-23) and 1 likely
+    # degradation (04-29) from geometrically inconsistent catalog picks.
+    ps_coherence_cross_event_skip_same_event_id: bool = True
+    # Dominant-anchor refinement of the same-event_id skip: the skip also
+    # requires the shared event_id to be the DOMINANT catalog anchor of the
+    # S pick's cluster (the id carried by strictly the most picks of that
+    # cluster; a tie = no unique dominant = skip does not apply). Fix for
+    # the 2019-04-29 06:14 regression: minority-id picks (fr2019badiem,
+    # 2 picks) rode along in a cluster dominated by another catalog event
+    # (fr2019badids, 7 picks); the unrefined skip kept them and pass 2
+    # jumped ~190 km away. The bench-validated gains of the skip
+    # (ev1/ev2/ev4, LDG 5014364) all have the shared id as the unique
+    # anchor of their cluster, so they are preserved. Default True =
+    # refined behavior; False restores the unrefined skip (A/B bench).
+    ps_coherence_cross_event_skip_require_dominant_anchor: bool = True
     # PyOcto splits a cluster's picks into time blocks of this length (s) and
     # processes them in parallel (n_threads). PyOcto's default (1200 s) is
     # longer than any DBClust window (~850 s), so each cluster is one block

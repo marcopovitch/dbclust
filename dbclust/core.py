@@ -21,7 +21,7 @@ import pandas as pd
 import pyproj
 import pyproj.exceptions
 
-from obspy import UTCDateTime
+from obspy import Catalog, UTCDateTime
 
 from dbclust.clusterize import Clusterize
 from dbclust.clusterize import feed_cluster_stability
@@ -607,6 +607,94 @@ def find_cluster_index_for_event(event, clusters: List[List]) -> int:
     return best_idx
 
 
+def _event_anchor_ids(event) -> set:
+    """Catalog event_ids carried by an event's picks (creation_info.author)."""
+    return {
+        p.creation_info.author.split("/")[-1]
+        for p in event.picks
+        if p.creation_info and p.creation_info.author
+    }
+
+
+def _event_pick_keys(event) -> set:
+    """(station, phase family, time) identity of an event's picks."""
+    keys = set()
+    for p in event.picks:
+        sta = p.waveform_id["station_code"] if p.waveform_id else ""
+        phase = (p.phase_hint or "")[:1]
+        keys.add((sta, phase, p.time.datetime))
+    return keys
+
+
+def _event_origin_time(event):
+    """Preferred origin time of an event, or None."""
+    origin = event.preferred_origin()
+    return origin.time if origin is not None else None
+
+
+def _same_physical_event(a, b, max_origin_dt_s: float) -> bool:
+    """True if two accepted events are two localizations of the same event.
+
+    Used to supersede a Rule 1 ***K fallback when a LATER window of the same
+    partition re-detects it (***X). Criteria:
+    - pick overlap: >= 3 shared picks (same station, phase family, time)
+      covering >= half of the smaller event's pick set — a re-detection with
+      somewhat different picks still supersedes;
+    - anchor only (insufficient pick overlap): the two events share at least
+      one catalog anchor (agency event_id in their picks) AND their preferred
+      origin times are within max_origin_dt_s. The origin constraint is
+      required because a single mis-associated catalog pick can tag two
+      DISTINCT events with the same event_id (2017-11-17 aftershock case):
+      without it, one event's fallback could be dropped by the other,
+      recreating the loss the ***K fallback fixes.
+    """
+    ka, kb = _event_pick_keys(a), _event_pick_keys(b)
+    shared = len(ka & kb)
+    if shared >= 3 and shared >= 0.5 * min(len(ka), len(kb)):
+        return True
+    if not (_event_anchor_ids(a) & _event_anchor_ids(b)):
+        return False
+    ta, tb = _event_origin_time(a), _event_origin_time(b)
+    if ta is None or tb is None:
+        return False
+    return abs(ta - tb) <= max_origin_dt_s
+
+
+def _supersede_pending_fallbacks(pending, survivors, window_index, max_origin_dt_s):
+    """Supersede ***K fallbacks re-detected in the current window (***X).
+
+    pending: list of (event, creation_window_index) tuples.
+    survivors: rule-surviving events of the current window (window_index).
+    Only fallbacks created in an EARLIER window can be superseded: an event
+    of the same window is a concurrent detection, not a re-detection, and
+    must not drop the fallback (it could be a distinct event sharing a
+    mis-associated catalog anchor). Survivors may themselves be ***K
+    fallbacks created in the current window: a newer-window fallback
+    supersedes an older one.
+
+    Returns (still_pending, superseded) where superseded is a list of
+    (fallback_event, superseder_event) pairs. Pure: no catalog mutation.
+    """
+    still_pending = []
+    superseded = []
+    for fb, fb_window in pending:
+        if fb_window >= window_index:
+            still_pending.append((fb, fb_window))
+            continue
+        superseder = None
+        for ev in survivors:
+            if ev is fb:
+                continue
+            if _same_physical_event(fb, ev, max_origin_dt_s):
+                superseder = ev
+                break
+        if superseder is not None:
+            superseded.append((fb, superseder))
+        else:
+            still_pending.append((fb, fb_window))
+    return still_pending, superseded
+
+
 def nllloc_kwargs_from_config(cfg: DBClustConfig) -> dict:
     """Build the NllLoc(**kwargs) dict shared by the dbclust pipeline and the
     `relocate` CLI (locate.py), so both construct a locator the same way from
@@ -660,6 +748,7 @@ def nllloc_kwargs_from_config(cfg: DBClustConfig) -> dict:
         min_station_with_P_and_S_stability_override=cfg.cluster.min_station_with_P_and_S_stability_override,
         min_station_with_P_and_S_score_override=cfg.cluster.min_station_with_P_and_S_score_override,
         p_only_max_rms=cfg.cluster.p_only_max_rms,
+        ps0_mixed_min_stability=cfg.cluster.ps0_mixed_min_stability,
         small_event_max_station_count=cfg.cluster.small_event_max_station_count,
         small_event_max_rms=cfg.cluster.small_event_max_rms,
         min_ps_ratio=cfg.cluster.min_ps_ratio,
@@ -967,6 +1056,12 @@ def dbclust(
         reserve_pick_cfg = getattr(cfg, "reserve_pick", None)
         reserve_enabled = bool(reserve_pick_cfg and reserve_pick_cfg.enable)
         reserve_phases: List[Phase] = []
+        # Rule 1 ***K fallbacks: accepted catalog-anchored events in the
+        # window overlap zone are kept in memory (excluded from intermediate
+        # flushes) until a LATER window of this partition re-detects them
+        # (***X supersede, _supersede_pending_fallbacks) or the partition's
+        # final save writes them out. List of (event, creation_window_index).
+        pending_fallbacks: list = []
         i = 0
 
         # start time looping
@@ -1631,11 +1726,37 @@ def dbclust(
                     # Rule 1 — Window overlap zone: first_pick falls beyond next_begin.
                     # The next window will detect this event with more picks.
                     elif (not last_partition_job) and event_in_overlapped_zone:
-                        for line in format_event(event, "***D"):
-                            logger.info(line)
-                        logger.info(
-                            f"Found event in overlapped zone to be (D)eleted ({event.resource_id.id})"
+                        # Catalog-anchored events (agency event_id carried by their
+                        # picks, Phase.to_pick -> creation_info.author) are kept as a
+                        # fallback when cfg.time.keep_anchored_overlap_events is True:
+                        # Rule 1 assumes the next window re-detects the event, but
+                        # that re-detection can fail the post-NLL gate, losing the
+                        # event entirely (proof case 2026-12-23, INGV 22157411:
+                        # accepted in window 1/6 at 44.412/10.510, deleted here,
+                        # re-detected in window 2/6 as a deferred-phase mega-cluster
+                        # and rejected at the mixed ps=0 gate). The fallback stays
+                        # in memory (excluded from intermediate flushes) until a
+                        # later window re-detects the event (***X supersede) or the
+                        # partition's final save writes it out.
+                        anchored = cfg.time.keep_anchored_overlap_events and any(
+                            p.creation_info and p.creation_info.author
+                            for p in event.picks
                         )
+                        if anchored:
+                            for line in format_event(event, "***K"):
+                                logger.info(line)
+                            logger.info(
+                                f"Event in overlapped zone but catalog-anchored: kept as fallback "
+                                f"({event.resource_id.id}); phases still deferred for next window re-clustering; "
+                                f"fallback held in memory until superseded by a later window or partition end"
+                            )
+                            pending_fallbacks.append((event, i))
+                        else:
+                            for line in format_event(event, "***D"):
+                                logger.info(line)
+                            logger.info(
+                                f"Found event in overlapped zone to be (D)eleted ({event.resource_id.id})"
+                            )
 
                         src_idx = find_cluster_index_for_event(
                             event, clusters_for_deferred_search
@@ -1660,15 +1781,16 @@ def dbclust(
                                     )
                                 )
                             logger.info(
-                                f"[{job_index}] Deferred {added} cluster phases from ***D event for next window re-clustering."
+                                f"[{job_index}] Deferred {added} cluster phases from overlap-zone event for next window re-clustering."
                             )
 
-                        locator.catalog.events.remove(event)
-                        locator.nb_events = len(locator.catalog)
-                        try:
-                            clustcat.events.remove(event)
-                        except ValueError:
-                            pass
+                        if not anchored:
+                            locator.catalog.events.remove(event)
+                            locator.nb_events = len(locator.catalog)
+                            try:
+                                clustcat.events.remove(event)
+                            except ValueError:
+                                pass
 
                     # Rule 2 — Forward overlap zone (parallel mode, last window of job N):
                     # any event starting in [stop-overlap, stop] is deferred to job N+1,
@@ -1734,6 +1856,38 @@ def dbclust(
             else:
                 logger.info("No event found in theses clusters.")
 
+            # Supersede ***K fallbacks re-detected in this window. Only
+            # rule-surviving events (still in clustcat after the rules loop)
+            # can supersede, and only fallbacks created in an EARLIER window:
+            # a same-window event is a concurrent detection, not a
+            # re-detection, and must not drop the fallback. The fallback is
+            # dropped from locator.catalog and the re-detected version stays.
+            if pending_fallbacks and len(clustcat) > 0:
+                still_pending, superseded = _supersede_pending_fallbacks(
+                    pending_fallbacks,
+                    list(clustcat.events),
+                    i,
+                    cfg.time.fallback_supersede_max_origin_dt_s,
+                )
+                for fb, superseder in superseded:
+                    try:
+                        locator.catalog.events.remove(fb)
+                        locator.nb_events = len(locator.catalog)
+                    except ValueError:
+                        pass
+                    try:
+                        clustcat.events.remove(fb)
+                    except ValueError:
+                        pass
+                    for line in format_event(fb, "***X"):
+                        logger.info(line)
+                    logger.info(
+                        f"***K fallback superseded by re-detection "
+                        f"({superseder.resource_id.id}); fallback dropped "
+                        f"({fb.resource_id.id})"
+                    )
+                pending_fallbacks = still_pending
+
             # Write picks probabilities and event_ids
             feed_picks_probabilities(clustcat, previous_myclust.clusters)
             feed_picks_event_ids(clustcat, previous_myclust.clusters)
@@ -1747,11 +1901,27 @@ def dbclust(
             # Write distance from preferred origin and prelocalization
             clustcat = feed_distance_from_preloc_to_pref_origin(clustcat)
 
-            # Write partial qml file and clean catalog from memory
+            # Write partial qml file and clean catalog from memory.
+            # Pending ***K fallbacks are excluded from intermediate flushes:
+            # they stay in memory until superseded (***X) or written by the
+            # partition's final save.
             last_saved_event_count += len(clustcat)
             if last_saved_event_count > cfg.catalog.event_flush_count:
-                save_catalog(locator.catalog, cfg, job_index, part=i)
-                locator.catalog.clear()
+                if pending_fallbacks:
+                    fb_ids = {id(fb) for fb, _ in pending_fallbacks}
+                    flush_cat = Catalog(
+                        events=[
+                            e for e in locator.catalog.events if id(e) not in fb_ids
+                        ]
+                    )
+                    save_catalog(flush_cat, cfg, job_index, part=i)
+                    locator.catalog.events = [
+                        e for e in locator.catalog.events if id(e) in fb_ids
+                    ]
+                    locator.nb_events = len(locator.catalog)
+                else:
+                    save_catalog(locator.catalog, cfg, job_index, part=i)
+                    locator.catalog.clear()
                 gc.collect()
                 last_saved_event_count = 0
 
