@@ -1473,6 +1473,17 @@ class Associator:
     # bench-validated (false positives at ratios 0.76-0.94 degraded real
     # events; confirmed thefts sit at 0.12-0.43). Previously hardcoded.
     ps_coherence_cross_event_severity_factor: float = 0.5
+    # Same-event_id skip of the cross-event filter: when the external P and
+    # the vetted S carry the SAME catalog event_id, the agency itself groups
+    # the pair, so the P is not foreign to the S and the veto is skipped
+    # (the cluster preloc is what is wrong). Fix for ev2 (LDG 5014529,
+    # 2019-04-11: the veto fired on a wrong 120 km preloc and dropped a
+    # coherent manual Sg, true S-P 1.4 s). Default True = fixed behavior
+    # (repo commit 7b64d0d); False restores the pre-fix veto on same-event_id
+    # pairs (A/B bench). Month 2019-04 A/B: True = +8 net events with 2 full
+    # v2 recoveries, but 1 marginal E event lost (04-23) and 1 likely
+    # degradation (04-29) from geometrically inconsistent catalog picks.
+    ps_coherence_cross_event_skip_same_event_id: bool = True
     # PyOcto splits a cluster's picks into time blocks of this length (s) and
     # processes them in parallel (n_threads). PyOcto's default (1200 s) is
     # longer than any DBClust window (~850 s), so each cluster is one block

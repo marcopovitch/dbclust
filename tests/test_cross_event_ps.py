@@ -56,10 +56,10 @@ def _preloc(lat, lon):
     }
 
 
-def _run(clusters, prelocs, all_picks):
+def _run(clusters, prelocs, all_picks, **kw):
     clusters = [list(c) for c in clusters]
     n = filter_cross_event_ps_picks(
-        clusters, prelocs, all_picks, ZLIM, vp=VP, vs=VS,
+        clusters, prelocs, all_picks, ZLIM, vp=VP, vs=VS, **kw
     )
     return n, clusters
 
@@ -223,6 +223,26 @@ def test_same_event_id_external_p_skipped():
     assert clusters[1] == [p_pick]
 
 
+def test_same_event_id_skip_disabled_vetoes():
+    """With skip_same_event_id=False the pre-fix behavior is restored: the
+    same-event_id pair is vetted like any other and the veto fires on the
+    severe mismatch (A/B escape hatch, config key
+    ps_coherence_cross_event_skip_same_event_id)."""
+    s_pick = FakePhase("XX", "STA", "S", FakeTime(T0 + 20), STA_LAT, STA_LON,
+                       event_id="ev1", agency="AG")
+    p_pick = FakePhase("XX", "STA", "P", FakeTime(T0 + 19), STA_LAT, STA_LON,
+                       event_id="ev1", agency="AG")
+    n, clusters = _run(
+        [[s_pick], [p_pick]],
+        [_preloc(FAR_LAT, FAR_LON), _preloc(STA_LAT, STA_LON)],
+        [s_pick, p_pick],
+        skip_same_event_id=False,
+    )
+    assert n == 1
+    assert clusters[0] == []
+    assert clusters[1] == [p_pick]
+
+
 def test_event_id_on_s_only_still_vetted():
     """Control: the same-event_id skip requires BOTH picks to carry it. An
     external P with no event_id stays foreign -> the veto fires."""
@@ -279,6 +299,8 @@ def test_cross_event_config_keys_defaults():
     assert fmap["ps_coherence_cross_event_enable"].default is True
     assert "ps_coherence_cross_event_severity_factor" in fmap
     assert fmap["ps_coherence_cross_event_severity_factor"].default == 0.5
+    assert "ps_coherence_cross_event_skip_same_event_id" in fmap
+    assert fmap["ps_coherence_cross_event_skip_same_event_id"].default is True
 
 
 def test_cross_event_config_keys_load_from_dict():
@@ -313,8 +335,11 @@ def test_cross_event_config_keys_load_from_dict():
     cfg = from_dict(data_class=Associator, data=data)
     assert cfg.ps_coherence_cross_event_enable is True
     assert cfg.ps_coherence_cross_event_severity_factor == 0.5
+    assert cfg.ps_coherence_cross_event_skip_same_event_id is True
     data["ps_coherence_cross_event_enable"] = False
     data["ps_coherence_cross_event_severity_factor"] = 0.3
+    data["ps_coherence_cross_event_skip_same_event_id"] = False
     cfg2 = from_dict(data_class=Associator, data=data)
     assert cfg2.ps_coherence_cross_event_enable is False
     assert cfg2.ps_coherence_cross_event_severity_factor == 0.3
+    assert cfg2.ps_coherence_cross_event_skip_same_event_id is False
