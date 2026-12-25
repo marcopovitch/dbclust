@@ -11,7 +11,12 @@ script can be launched from anywhere):
       template_config : path to a base dbclust config (anchors like
                         run_id: &RUN_ID are required — see
                         notes/analyses/TEST_HARNESS_METHODOLOGY.md for patching rules)
-      dest_dir        : root directory where each window's run is written
+      dest_dir        : root directory where each window's run is written.
+                        Alceste convention (see ORGANISATION.md): typically
+                        <DATA>/runs/<campaign>__<scope>__<variant>, each
+                        window becoming a run <dest_dir>/<prefix>_<window>/
+                        with the internal structure dictated by the template
+                        (db/, tmp_db/, qml/, execution_logs/, ...).
       windows_file    : path to a CSV with header  run_id,start,end
       run_id_prefix   : prefix for generated run ids (default: basename of
                         template_config without extension)
