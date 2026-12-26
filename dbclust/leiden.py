@@ -251,11 +251,18 @@ def _log_noise_s_diagnostics(
     no_p, mismatch, tt_too_large = 0, 0, 0
     no_p_names: list[str] = []
 
+    # Station -> P-pick indices, precomputed once: the former per-pick
+    # np.where scan was O(noise_S x N).
+    p_by_station: dict = defaultdict(list)
+    for i in range(len(stations)):
+        if is_p[i]:
+            p_by_station[stations[i]].append(i)
+
     for s_idx in noise_s:
         if s_idx in ps_boosted_nodes:
             continue
         net_stn = stations[s_idx]
-        p_same = np.where((stations == net_stn) & is_p)[0]
+        p_same = p_by_station.get(net_stn, [])
         if len(p_same) == 0:
             no_p += 1
             if len(no_p_names) < 10:
@@ -409,6 +416,18 @@ def leiden_cluster(
     sigma = (max_search_dist / 2.0) if edge_weight_scale is None else edge_weight_scale
     sigma = max(sigma, 1e-6)
 
+    if resolution <= 0:
+        raise ValueError(f"leiden resolution must be > 0, got {resolution}")
+    if min_cluster_size < 1:
+        raise ValueError(f"min_cluster_size must be >= 1, got {min_cluster_size}")
+    if ps_boost_factor <= 1.0 / resolution:
+        logger.warning(
+            "leiden_ps_boost_factor (%.1f) is not >> 1/resolution (%.1f): the "
+            "P-S same-community guarantee is not enforced. Raise "
+            "ps_boost_factor or lower the resolution.",
+            ps_boost_factor, 1.0 / resolution,
+        )
+
     probas = np.clip(np.array([p.proba for p in phases], dtype=float), 0.01, 1.0)
     stations = np.array([f"{p.network}.{p.station}" for p in phases])
     is_p = np.array([p.is_p() for p in phases])
@@ -477,10 +496,13 @@ def leiden_cluster(
             community_idx += 1
 
     # --- Diagnostics and output ---
-    _log_noise_s_diagnostics(
-        phases, labels, is_s, is_p, stations, pseudo_tt, ps_same, rows, cols,
-        max_search_dist,
-    )
+    # The noise-S diagnostics cost O(noise_S x N); skip them entirely when
+    # INFO logging is disabled.
+    if logger.isEnabledFor(logging.INFO):
+        _log_noise_s_diagnostics(
+            phases, labels, is_s, is_p, stations, pseudo_tt, ps_same, rows, cols,
+            max_search_dist,
+        )
 
     stabilities = _compute_stabilities(valid_communities, rows, cols, weights_no_boost)
 
